@@ -1,7 +1,8 @@
 import { create } from 'zustand'
 import { fetchSurveyPending, submitSurveyAnswers } from '../api/research'
 import { showToast } from './toastStore'
-import { getErrorMessage, readPersistedToken } from '../api/client'
+import { getErrorMessage } from '../api/client'
+import { readPersistedToken } from './persistedAuth.js'
 import useAuthStore from './authStore'
 
 function activeSurveyAccount() {

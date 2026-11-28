@@ -1,16 +1,13 @@
+import { readPersistedAuth } from '../stores/persistedAuth.js'
 import { postResearchEvents } from '../api/research'
 import { formatResearchEvent, normalizeResearchEvent, researchQueueKey } from './eventFormat'
 
 let flushInFlight = false
 
 function currentAccount() {
-  try {
-    const state = JSON.parse(localStorage.getItem('edgewise-auth') || '{}').state || {}
-    if (state.user?.id && state.accessToken) return { id: state.user.id, token: state.accessToken, consent: state.user.researchConsent }
-  } catch {
-    // Storage is unavailable or the account is not yet known.
-  }
-  return null
+  const state = readPersistedAuth()
+  if (!state?.user?.id || !state.accessToken) return null
+  return { id: state.user.id, token: state.accessToken, consent: state.user.researchConsent }
 }
 
 function readOfflineQueue(key) {

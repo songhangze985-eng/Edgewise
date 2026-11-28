@@ -56,3 +56,7 @@ survey_engine 提供 survey_condition_matches 和 get_survey_state。统计 load
 ### 分数展示（已迁移）
 
 仪表盘、分析页、单场报告均通过 scoreGrades 取得分数对应的样式等级。70、80、90 三个分界点只在 scoreLevel 判断一次，等级文本与字母从同一行取值。保留已有函数接口、数值字符串与缺失值显示。用户跨场次成长段位仍归 userStats 管理。
+
+### 浏览器登录快照（已迁移）
+
+持久化键和 Zustand 封套读取由 stores/persistedAuth 管理。Axios、流式群面、问卷作用域和离线研究队列使用同一快照格式。研究逻辑每次读取时同时取得账号、令牌和同意记录。独立的浏览器冒烟脚本仍以字面量构造旧格式，作为外部客户端兼容样本。

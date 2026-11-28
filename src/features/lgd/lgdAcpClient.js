@@ -1,3 +1,4 @@
+import { readPersistedToken } from '../../stores/persistedAuth.js'
 import {
   AGENTS,
   RESPONSES,
@@ -10,18 +11,6 @@ import {
 } from './lgdScripts.js'
 
 export const ACP_PROTOCOL_VERSION = 'edgewise.acp.a2a.v1'
-
-function readAuthTokenSafe() {
-  try {
-    if (typeof localStorage === 'undefined') return null
-    const raw = localStorage.getItem('edgewise-auth')
-    if (!raw) return null
-    const parsed = JSON.parse(raw)
-    return parsed?.state?.accessToken || null
-  } catch {
-    return null
-  }
-}
 
 function resolveApiBaseUrl() {
   try {
@@ -282,7 +271,7 @@ export async function streamLgdAcpTurn(roomId, payload = {}, options = {}) {
 
   const safeRoom = encodeURIComponent(roomId || 'live')
   const url = `${resolveApiBaseUrl()}/lgd/rooms/${safeRoom}/stream-turn`
-  const token = readAuthTokenSafe()
+  const token = readPersistedToken()
   const headers = {
     'Content-Type': 'application/json',
     Accept: 'text/event-stream',

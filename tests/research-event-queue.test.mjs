@@ -4,6 +4,8 @@ import fs from 'node:fs'
 import vm from 'node:vm'
 import { formatResearchEvent, normalizeResearchEvent, researchQueueKey } from '../src/research/eventFormat.js'
 
+const persistedAuth = fs.readFileSync(new URL('../src/stores/persistedAuth.js', import.meta.url), 'utf8').replace(/^export /gm, '')
+
 test('an account switch cannot send a queued event with another account token', async () => {
   const data = new Map()
   const localStorage = {
@@ -23,7 +25,7 @@ test('an account switch cannot send a queued event with another account token', 
     .replace(/export /g, '')
     + '\nglobalThis.track = trackResearchEvent;'
   const context = vm.createContext({ localStorage, postResearchEvents, formatResearchEvent, normalizeResearchEvent, researchQueueKey, queueMicrotask })
-  vm.runInContext(code, context)
+  vm.runInContext(persistedAuth + '\n' + code, context)
   const setAccount = (id) => localStorage.setItem('edgewise-auth', JSON.stringify({ state: { user: { id, researchConsent: { accepted: true, acceptedAt: '2026-01-01' } }, accessToken: `${id}-token` } }))
 
   setAccount('alice')
@@ -65,7 +67,7 @@ test('a successful mixed batch reports the accepted count and rejected outcomes'
     postResearchEvents: async () => ({ accepted: 1, outcomes }),
     console: { warn: (...args) => warnings.push(args) },
   })
-  vm.runInContext(code, context)
+  vm.runInContext(persistedAuth + '\n' + code, context)
   assert.equal(await context.flush(), 1)
   assert.equal(data.has(key), false)
   assert.equal(warnings.length, 1)
@@ -93,7 +95,7 @@ test('an offline retry retains the event identifier', async () => {
   const code = fs.readFileSync(new URL('../src/research/track.js', import.meta.url), 'utf8')
     .replace(/^import .*$/gm, '').replace(/export /g, '') + '\nglobalThis.flush = flushOfflineResearchEvents;'
   const context = vm.createContext({ localStorage, postResearchEvents, formatResearchEvent, normalizeResearchEvent, researchQueueKey, queueMicrotask })
-  vm.runInContext(code, context)
+  vm.runInContext(persistedAuth + '\n' + code, context)
   assert.equal(await context.flush(), 0)
   assert.equal(await context.flush(), 1)
   assert.equal(calls[0], entry.props._client_event_id)
@@ -106,7 +108,7 @@ test('new events are not queued without active consent and a cycle start', () =>
   const code = fs.readFileSync(new URL('../src/research/track.js', import.meta.url), 'utf8')
     .replace(/^import .*$/gm, '').replace(/export /g, '') + '\nglobalThis.track = trackResearchEvent;'
   const context = vm.createContext({ localStorage, postResearchEvents: () => { throw new Error('must not send') }, formatResearchEvent, normalizeResearchEvent, researchQueueKey, queueMicrotask })
-  vm.runInContext(code, context)
+  vm.runInContext(persistedAuth + '\n' + code, context)
   context.track('report.view')
   assert.equal(data.has(researchQueueKey('alice')), false)
 })
@@ -125,7 +127,7 @@ test('only unconfirmed events survive a mixed response', async () => {
     localStorage, formatResearchEvent, normalizeResearchEvent, researchQueueKey, queueMicrotask,
     postResearchEvents: async () => ({ accepted: 1, outcomes: [{ status: 'duplicate' }, { status: 'retry' }, { status: 'rejected' }] }),
   })
-  vm.runInContext(code, context)
+  vm.runInContext(persistedAuth + '\n' + code, context)
   assert.equal(await context.flush(), 1)
   assert.deepEqual(JSON.parse(data.get(key)), [queued[1]])
 })

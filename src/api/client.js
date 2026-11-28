@@ -1,7 +1,6 @@
 import axios from 'axios'
 import { showToast } from '../stores/toastStore'
-
-const TOKEN_KEY = 'edgewise-auth'
+import { AUTH_STORAGE_KEY, readPersistedToken } from '../stores/persistedAuth.js'
 
 const SILENT_BG_PATHS = [
   '/research/events',
@@ -14,17 +13,6 @@ const SILENT_BG_PATHS = [
 function isSilentBackgroundRequest(config) {
   if (!config?.url) return false
   return SILENT_BG_PATHS.some((p) => config.url.includes(p))
-}
-
-export function readPersistedToken() {
-  try {
-    const raw = localStorage.getItem(TOKEN_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw)
-    return parsed?.state?.accessToken || null
-  } catch {
-    return null
-  }
 }
 
 const api = axios.create({
@@ -55,7 +43,7 @@ api.interceptors.response.use(
         })
         .catch(() => {
           try {
-            const raw = localStorage.getItem(TOKEN_KEY)
+            const raw = localStorage.getItem(AUTH_STORAGE_KEY)
             if (raw) {
               const parsed = JSON.parse(raw)
               parsed.state = {
@@ -64,7 +52,7 @@ api.interceptors.response.use(
                 accessToken: null,
                 isAuthenticated: false,
               }
-              localStorage.setItem(TOKEN_KEY, JSON.stringify(parsed))
+              localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(parsed))
             }
           } catch {
             /* ignore */

@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
+import { AUTH_STORAGE_KEY } from './persistedAuth.js'
 import * as authApi from '../api/auth'
 import { getErrorMessage } from '../api/client'
 
@@ -128,7 +129,7 @@ const useAuthStore = create(
       getErrorMessage,
     }),
     {
-      name: 'edgewise-auth',
+      name: AUTH_STORAGE_KEY,
       partialize: (state) => ({
         user: state.user,
         accessToken: state.accessToken,
