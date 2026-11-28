@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 from redis.asyncio import Redis
 
 from app.api.deps import get_current_admin, get_current_user, get_redis
+from app.api.uploads import read_upload_bytes
 from app.core.index_store import get_all_question_ids, index_add_question_id
 from app.core.mongo_client import mongo_store
 from app.core.redis_client import (
@@ -28,26 +29,6 @@ from app.models.schemas import (
 from app.services.document_parse import UPLOAD_TEXT_MAX_CHARS, extract_text_from_upload
 from app.services.question_record import build_question_record
 from app.services.question_text_parse import parse_questions_from_text
-
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-CHUNK_SIZE = 64 * 1024
-
-
-async def _read_upload_file_bounded(file: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
-    chunks: list[bytes] = []
-    total_size = 0
-    while True:
-        chunk = await file.read(CHUNK_SIZE)
-        if not chunk:
-            break
-        total_size += len(chunk)
-        if total_size > max_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"文件大小超过限制（最大 {max_bytes // (1024 * 1024)}MB）",
-            )
-        chunks.append(chunk)
-    return b"".join(chunks)
 
 router = APIRouter(prefix="/questions", tags=["questions"])
 
@@ -117,7 +98,7 @@ async def upload_questions_file(
     current_user: UserInDB = Depends(get_current_user),
     redis: Redis = Depends(get_redis),
 ) -> QuestionUploadResponse:
-    file_bytes = await _read_upload_file_bounded(file, MAX_UPLOAD_BYTES)
+    file_bytes = await read_upload_bytes(file)
     if not file_bytes:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

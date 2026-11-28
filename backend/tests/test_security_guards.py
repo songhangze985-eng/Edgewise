@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 from fastapi import HTTPException
 
 from app.config import INSECURE_JWT_SECRET, Settings
-from app.api.v1.resume import _read_upload_file_bounded
+from app.api.uploads import read_upload_bytes
 from app.main import app, lifespan
 from app.services.seed_service import seed_all
 
@@ -77,12 +77,15 @@ class TestSecurityGuards(unittest.IsolatedAsyncioTestCase):
                 return self._stream.read(size)
 
         small_file = MockUploadFile(b"small content")
-        result = await _read_upload_file_bounded(small_file, max_bytes=100)
+        result = await read_upload_bytes(small_file, max_bytes=100)
         self.assertEqual(result, b"small content")
+
+        boundary = b"x" * (64 * 1024 + 1)
+        self.assertEqual(await read_upload_bytes(MockUploadFile(boundary), len(boundary)), boundary)
 
         large_file = MockUploadFile(b"x" * 200)
         with self.assertRaises(HTTPException) as ctx:
-            await _read_upload_file_bounded(large_file, max_bytes=100)
+            await read_upload_bytes(large_file, max_bytes=100)
         self.assertEqual(ctx.exception.status_code, 413)
 
 
