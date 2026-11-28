@@ -22,25 +22,8 @@ from app.research.keys import (
     survey_queue_key,
     survey_shown_key,
 )
-from app.research.survey_engine import _get_state, get_current_survey_answers, load_survey_items
+from app.research.survey_engine import get_survey_state, get_current_survey_answers, load_survey_items, survey_condition_matches
 
-
-def _condition_matches(condition: str | None, auto: dict[str, Any], state: dict[str, Any]) -> bool:
-    if not condition:
-        return True
-    entry = auto.get("B1") or auto.get("entry_channel")
-    institution = auto.get("institution_id") or auto.get("I5-auto")
-    if condition.startswith("entry_channel_in:"):
-        allowed = condition.split(":", 1)[1].split(",")
-        return str(entry) in allowed
-    if condition.startswith("entry_channel_eq:"):
-        expected = condition.split(":", 1)[1]
-        return str(entry) == expected
-    if condition == "institution_id_present":
-        return bool(institution)
-    if condition == "entry_channel_eq:agent OR agent_used":
-        return str(entry) == "agent" or state.get("agent_used") is True
-    return True
 
 TRIGGER_ROWS = [
     ("consent_granted", "① 同意后前测"),
@@ -100,7 +83,7 @@ async def load_cohort(redis: Redis, filters: StatsFilters) -> tuple[list[dict[st
 
         survey = await get_current_survey_answers(redis, user_id, consent)
 
-        state = await _get_state(redis, user_id)
+        state = await get_survey_state(redis, user_id)
 
         row: dict[str, Any] = {
             "user_id": user_id,
@@ -230,7 +213,7 @@ async def trigger_stats_for_user(
     eligible = 1
     for item_id in item_ids:
         definition = item_defs.get(item_id)
-        if definition and not _condition_matches(definition.get("condition"), auto, state):
+        if definition and not survey_condition_matches(definition.get("condition"), auto, state):
             eligible = 0
             break
     queued = await redis.zscore(survey_queue_key(user_id), item_ids[0]) if item_ids else None

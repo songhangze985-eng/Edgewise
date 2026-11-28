@@ -59,7 +59,7 @@ def _items_by_trigger(trigger: str) -> list[dict[str, Any]]:
     return [item for item in load_survey_items() if item.get("trigger") == trigger]
 
 
-async def _get_state(redis: Redis, user_id: str) -> dict[str, Any]:
+async def get_survey_state(redis: Redis, user_id: str) -> dict[str, Any]:
     raw = await redis.hgetall(survey_state_key(user_id))
     state: dict[str, Any] = {}
     for key, val in raw.items():
@@ -173,7 +173,7 @@ async def _update_queue(
             return changed
 
 
-def _condition_matches(condition: str | None, auto: dict[str, Any], state: dict[str, Any]) -> bool:
+def survey_condition_matches(condition: str | None, auto: dict[str, Any], state: dict[str, Any]) -> bool:
     if not condition:
         return True
     entry = auto.get("B1") or auto.get("entry_channel")
@@ -216,7 +216,7 @@ async def _is_answered_or_declined(redis: Redis, user_id: str, item_id: str) -> 
             await redis.hset(survey_hash_key(user_id), item_id, json.dumps(answer, ensure_ascii=False))
     if _answer_matches_cycle(answer, consent) and answer.get("status") in ("answered", "declined"):
         return True
-    state = await _get_state(redis, user_id)
+    state = await get_survey_state(redis, user_id)
     declined = state.get("declined_items") or []
     return item_id in declined
 
@@ -259,14 +259,14 @@ async def enqueue_trigger(
     if not items:
         return 0
     auto = await get_auto_fields(redis, user_id)
-    state = await _get_state(redis, user_id)
+    state = await get_survey_state(redis, user_id)
     score_base = due_at.timestamp() if due_at else datetime.now(timezone.utc).timestamp()
     scores: dict[str, float] = {}
     for item in items:
         item_id = item["id"]
         if await _is_answered_or_declined(redis, user_id, item_id):
             continue
-        if not _condition_matches(item.get("condition"), auto, state):
+        if not survey_condition_matches(item.get("condition"), auto, state):
             continue
         priority = int(item.get("priority") or 0)
         scores[item_id] = score_base - priority * 0.001
@@ -362,7 +362,7 @@ async def handle_survey_trigger_event(
                 await _set_state_fields(redis, user_id, updates)
         return
 
-    state = await _get_state(redis, user_id)
+    state = await get_survey_state(redis, user_id)
 
     if event == "research.consent.granted":
         await enqueue_trigger(redis, user_id, "consent_granted")
@@ -418,7 +418,7 @@ async def handle_survey_trigger_event(
         return
 
     if event in ("posttest.open", "posttest.opened"):
-        state = await _get_state(redis, user_id)
+        state = await get_survey_state(redis, user_id)
         if state.get("posttest_survey_enqueued"):
             return
         await enqueue_trigger(redis, user_id, "posttest_day7")
@@ -568,7 +568,7 @@ async def record_survey_response(
     if skipped:
         status = status_override or "no_response"
         record = {"status": status, "skipped_at": now, "survey_version": SURVEY_ITEMS_VERSION}
-        state = await _get_state(redis, user_id)
+        state = await get_survey_state(redis, user_id)
         skip_counts = dict(state.get("skip_counts") or {})
         skip_counts[item_id] = int(skip_counts.get(item_id) or 0) + 1
         await _set_state_field(redis, user_id, "skip_counts", skip_counts)

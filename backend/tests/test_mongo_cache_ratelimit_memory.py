@@ -44,7 +44,7 @@ from app.core.redis_client import (
 from app.research.events import append_research_event
 from app.research.keys import survey_queue_key, survey_state_key
 from app.research.survey_engine import (
-    _get_state,
+    get_survey_state,
     _set_state_field,
     enqueue_trigger,
     record_survey_response,
@@ -299,7 +299,7 @@ class TestMongoCacheRateLimitMemory(unittest.IsolatedAsyncioTestCase):
 
         # Clear Redis hash completely and verify MongoDB retained ALL 4 fields without overwriting!
         await self.redis.delete(survey_state_key(uid))
-        restored_state = await _get_state(self.redis, uid)
+        restored_state = await get_survey_state(self.redis, uid)
         self.assertEqual(restored_state.get("feedback_view_count"), 2)
         self.assertEqual(restored_state.get("report_view_count"), 3)
         self.assertIs(restored_state.get("agent_used"), True)
