@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-from typing import Any
-
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi import APIRouter, Depends
 from redis.asyncio import Redis
 
-from app.api.deps import get_current_token_payload, get_current_user, get_redis
+from app.api.deps import get_current_user, get_optional_user, get_redis
 from app.models.schemas import (
     PairAnswerSubmit,
     PairCreate,
@@ -19,7 +16,6 @@ from app.models.schemas import (
     ShareCardRevokeResponse,
     UserInDB,
 )
-from app.services.auth_service import get_user_by_id
 from app.services.pair_practice_service import (
     create_pair,
     get_pair,
@@ -29,26 +25,6 @@ from app.services.pair_practice_service import (
 from app.services.share_card_service import create_share_card, get_share_card_public, revoke_share_card
 
 router = APIRouter(tags=["share"])
-optional_bearer = HTTPBearer(auto_error=False)
-
-
-async def get_optional_user(
-    credentials: HTTPAuthorizationCredentials | None = Depends(optional_bearer),
-    redis: Redis = Depends(get_redis),
-) -> UserInDB | None:
-    if credentials is None or credentials.scheme.lower() != "bearer":
-        return None
-    try:
-        payload: dict[str, Any] = await get_current_token_payload(
-            credentials,
-            redis,
-        )
-    except HTTPException:
-        return None
-    user_id = payload.get("sub")
-    if not user_id:
-        return None
-    return await get_user_by_id(redis, user_id)
 
 
 @router.post("/share/cards", response_model=ShareCardCreateResponse)

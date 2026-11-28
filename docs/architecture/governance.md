@@ -48,3 +48,7 @@ survey_engine 提供 survey_condition_matches 和 get_survey_state。统计 load
 ### HTTP 文件上传（已迁移）
 
 两个路由通过 app.api.uploads 读取文件，共享 10 MiB 上限、64 KiB 分块和 413 响应正文。提取文本、空文件错误和上传后的业务处理由各路由决定。边界测试覆盖多块恰好达到上限和超限拒绝。
+
+### 访客身份（已迁移）
+
+面经与结对只读路由共用 app.api.deps.get_optional_user 和已有 bearer_scheme。会话凭据检查统一调用 get_current_token_payload，用户查询故障继续向上传播。比较迁移前后排序后的完整 OpenAPI JSON，内容相同。回归测试覆盖访客、撤销、已登录以及查询异常。

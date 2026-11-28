@@ -65,6 +65,20 @@ async def get_current_user(
     return user
 
 
+async def get_optional_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    redis: Redis = Depends(get_redis),
+) -> UserInDB | None:
+    try:
+        payload = await get_current_token_payload(credentials, redis)
+    except HTTPException:
+        return None
+    user_id = payload.get("sub")
+    if not user_id:
+        return None
+    return await get_user_by_id(redis, user_id)
+
+
 async def get_current_admin(current_user: UserInDB = Depends(get_current_user)) -> UserInDB:
     if not current_user.is_admin:
         raise HTTPException(
