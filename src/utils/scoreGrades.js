@@ -1,3 +1,10 @@
+const grades = {
+  excellent: { rank: 'A+', label: '优秀' },
+  good: { rank: 'A', label: '良好' },
+  average: { rank: 'B', label: '中等' },
+  low: { rank: 'C', label: '待提升' },
+}
+
 export function scoreLevel(score) {
   if (score >= 90) return 'excellent'
   if (score >= 80) return 'good'
@@ -6,22 +13,16 @@ export function scoreLevel(score) {
 }
 
 export function scoreRankFromValue(score) {
-  if (score >= 90) return 'A+'
-  if (score >= 80) return 'A'
-  if (score >= 70) return 'B'
-  return 'C'
+  return grades[scoreLevel(score)].rank
 }
 
-/** Human-readable grade — not color-only. */
 export function scoreGradeLabel(score) {
-  if (score >= 90) return '优秀'
-  if (score >= 80) return '良好'
-  if (score >= 70) return '中等'
-  return '待提升'
+  return grades[scoreLevel(score)].label
 }
 
 export function formatScoreGrade(score) {
   const n = Number(score)
   if (Number.isNaN(n)) return '—'
-  return `${scoreGradeLabel(n)} · ${scoreRankFromValue(n)}`
+  const { label, rank } = grades[scoreLevel(n)]
+  return `${label} · ${rank}`
 }

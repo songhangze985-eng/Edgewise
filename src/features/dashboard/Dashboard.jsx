@@ -4,6 +4,7 @@ import { Radar, RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Responsi
 import useSessionStore from '../../stores/sessionStore'
 import useAuthStore from '../../stores/authStore'
 import { formatAvgScore, rankFromAvgScore } from '../../utils/userStats'
+import { scoreLevel } from '../../utils/scoreGrades'
 import styles from './Dashboard.module.css'
 import iconLgd from '../../assets/icons/feature-lgd.svg'
 import iconResume from '../../assets/icons/feature-resume.svg'
@@ -22,13 +23,6 @@ function getPageTitle(user) {
   else if (h < 18) period = '下午好'
   else period = '晚上好'
   return `${period}，${name}`
-}
-
-function getScoreColor(score) {
-  if (score >= 90) return 'excellent'
-  if (score >= 80) return 'good'
-  if (score >= 70) return 'average'
-  return 'low'
 }
 
 const RADAR_DIMENSION_TIPS = {
@@ -388,12 +382,12 @@ function Dashboard() {
                       </div>
                     </div>
                     <div className={styles['session-right']}>
-                      <div className={`${styles['session-score']} ${styles[getScoreColor(s.score || 0)]}`}>
+                      <div className={`${styles['session-score']} ${styles[scoreLevel(s.score || 0)]}`}>
                         {s.score ?? '--'}
                       </div>
                       <div className={styles['score-bar']}>
                         <div
-                          className={`${styles['score-fill']} ${styles[getScoreColor(s.score || 0)]}`}
+                          className={`${styles['score-fill']} ${styles[scoreLevel(s.score || 0)]}`}
                           style={{ width: `${s.score || 0}%` }}
                         />
                       </div>

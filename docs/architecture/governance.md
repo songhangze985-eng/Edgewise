@@ -52,3 +52,7 @@ survey_engine 提供 survey_condition_matches 和 get_survey_state。统计 load
 ### 访客身份（已迁移）
 
 面经与结对只读路由共用 app.api.deps.get_optional_user 和已有 bearer_scheme。会话凭据检查统一调用 get_current_token_payload，用户查询故障继续向上传播。比较迁移前后排序后的完整 OpenAPI JSON，内容相同。回归测试覆盖访客、撤销、已登录以及查询异常。
+
+### 分数展示（已迁移）
+
+仪表盘、分析页、单场报告均通过 scoreGrades 取得分数对应的样式等级。70、80、90 三个分界点只在 scoreLevel 判断一次，等级文本与字母从同一行取值。保留已有函数接口、数值字符串与缺失值显示。用户跨场次成长段位仍归 userStats 管理。
