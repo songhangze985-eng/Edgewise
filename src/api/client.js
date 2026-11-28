@@ -33,6 +33,11 @@ export function installResponseHandling(clearSession) {
     (response) => response,
     (error) => {
       if (error.response?.status === 401) {
+        const currentToken = readPersistedToken()
+        const sentAuthorization = error.config?.headers?.Authorization
+        if (sentAuthorization !== (currentToken ? `Bearer ${currentToken}` : undefined)) {
+          return Promise.reject(error)
+        }
         try {
           clearSession()
         } catch {

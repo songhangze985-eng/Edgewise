@@ -525,7 +525,8 @@ export default function SettingsModal({ onClose }) {
                     type="button"
                     className={styles['setting-action']}
                     onClick={() => {
-                      useAuthStore.getState().logout().finally(() => {
+                      useAuthStore.getState().logout().then(signedOut => {
+                        if (!signedOut) return
                         onClose()
                         navigate('/login')
                       })

@@ -524,7 +524,7 @@ export default function Profile() {
               <div className={styles['panel-title']}>账户操作</div>
               <div className={styles['actions-list']}>
                 <button className={styles['action-btn']}>修改密码</button>
-                <button className={styles['action-btn']} onClick={() => { useAuthStore.getState().logout().finally(() => navigate('/login')) }}>退出登录</button>
+                <button className={styles['action-btn']} onClick={() => { useAuthStore.getState().logout().then(signedOut => { if (signedOut) navigate('/login') }) }}>退出登录</button>
                 <button className={`${styles['action-btn']} ${styles.danger}`}>注销账户</button>
               </div>
             </div>

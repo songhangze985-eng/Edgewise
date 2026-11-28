@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
-import { AUTH_STORAGE_KEY } from './persistedAuth.js'
+import { AUTH_STORAGE_KEY, readPersistedToken } from './persistedAuth.js'
 import * as authApi from '../api/auth'
 import { getErrorMessage } from '../api/client'
 
@@ -34,14 +34,20 @@ function mapUser(user) {
   }
 }
 
-async function maybeClaimReferral() {
+function ownsSession(token) {
+  return useAuthStore.getState().accessToken === token && readPersistedToken() === token
+}
+
+async function maybeClaimReferral(token) {
   const { default: useResearchStore } = await import('./researchStore')
   const { claimReferral } = await import('../api/research')
   const code = useResearchStore.getState().pendingReferralCode
-  if (!code) return
+  if (!code || !ownsSession(token)) return
   try {
-    await claimReferral(code)
-    useResearchStore.setState({ pendingReferralCode: null })
+    await claimReferral(code, token)
+    if (ownsSession(token) && useResearchStore.getState().pendingReferralCode === code) {
+      useResearchStore.setState({ pendingReferralCode: null })
+    }
   } catch {
     /* invalid or self-ref — keep UX silent */
   }
@@ -53,10 +59,9 @@ const useAuthStore = create(
       user: null,
       accessToken: null,
       isAuthenticated: false,
-      bootstrapped: false,
 
       clearSession() {
-        set({ user: null, accessToken: null, isAuthenticated: false, bootstrapped: true })
+        set({ user: null, accessToken: null, isAuthenticated: false })
       },
 
       async login(email, password) {
@@ -65,9 +70,8 @@ const useAuthStore = create(
           user: mapUser(data.user),
           accessToken: data.access_token,
           isAuthenticated: true,
-          bootstrapped: true,
         })
-        await maybeClaimReferral()
+        await maybeClaimReferral(data.access_token)
         return data.user
       },
 
@@ -79,33 +83,36 @@ const useAuthStore = create(
       async fetchMe() {
         const token = get().accessToken
         if (!token) {
-          set({ user: null, isAuthenticated: false, bootstrapped: true })
+          if (ownsSession(null)) get().clearSession()
           return null
         }
         try {
-          const user = await authApi.fetchMe()
-          await maybeClaimReferral()
+          const user = await authApi.fetchMe(token)
+          if (!ownsSession(token)) return null
+          await maybeClaimReferral(token)
+          if (!ownsSession(token)) return null
           set({
             user: mapUser(user),
             isAuthenticated: true,
-            bootstrapped: true,
           })
           return user
         } catch (error) {
-          get().clearSession()
+          if (ownsSession(token)) get().clearSession()
           throw error
         }
       },
 
       async logout() {
+        const token = get().accessToken
         try {
-          if (get().accessToken) {
-            await authApi.logout()
+          if (token) {
+            await authApi.logout(token)
           }
         } catch {
           /* ignore logout API errors */
         }
-        get().clearSession()
+        if (ownsSession(token)) get().clearSession()
+        return ownsSession(null)
       },
 
       updateCredits(delta) {
@@ -114,10 +121,6 @@ const useAuthStore = create(
             ? { ...state.user, credits: state.user.credits + delta }
             : null,
         }))
-      },
-
-      setBootstrapped(value = true) {
-        set({ bootstrapped: value })
       },
 
       getErrorMessage,

@@ -35,8 +35,8 @@ export function fetchResearchInvite() {
   return api.get('/research/invite').then((r) => r.data)
 }
 
-export function claimReferral(inviteCode) {
-  return api.post('/research/referral/claim', { invite_code: inviteCode }).then((r) => r.data)
+export function claimReferral(inviteCode, token) {
+  return api.post('/research/referral/claim', { invite_code: inviteCode }, { headers: { Authorization: `Bearer ${token}` } }).then((r) => r.data)
 }
 
 export function fetchReferralStats() {

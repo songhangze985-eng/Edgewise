@@ -63,38 +63,6 @@ const LoadingFallback = (
   </div>
 )
 
-function AuthBootstrap({ children }) {
-  const accessToken = useAuthStore((s) => s.accessToken)
-  const bootstrapped = useAuthStore((s) => s.bootstrapped)
-  const fetchMe = useAuthStore((s) => s.fetchMe)
-  const setBootstrapped = useAuthStore((s) => s.setBootstrapped)
-
-  useEffect(() => {
-    let cancelled = false
-    const ME_BOOTSTRAP_MS = 8000
-    async function bootstrap() {
-      if (!accessToken) {
-        if (!cancelled) setBootstrapped(true)
-        return
-      }
-      const timeout = new Promise((_, reject) => {
-        window.setTimeout(() => reject(new Error('bootstrap_timeout')), ME_BOOTSTRAP_MS)
-      })
-      try {
-        await Promise.race([fetchMe(), timeout])
-      } catch {
-        if (!cancelled) setBootstrapped(true)
-      }
-    }
-    bootstrap()
-    return () => {
-      cancelled = true
-    }
-  }, [accessToken, fetchMe, setBootstrapped])
-
-  return children
-}
-
 function ProtectedRoute({ children }) {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
   const location = useLocation()
@@ -149,12 +117,17 @@ function DeviceTelemetry() {
 }
 
 export default function App() {
+  const accessToken = useAuthStore((s) => s.accessToken)
+  useEffect(() => {
+    if (accessToken) useAuthStore.getState().fetchMe().catch(() => {})
+  }, [accessToken])
+
   useEffect(() => {
     useResearchStore.getState().captureFromUrl()
   }, [])
 
   return (
-    <AuthBootstrap>
+    <>
       <A11yRootEffects />
       <DeviceTelemetry />
       <Routes>
@@ -335,6 +308,6 @@ export default function App() {
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
-    </AuthBootstrap>
+    </>
   )
 }

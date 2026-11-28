@@ -122,7 +122,7 @@ export default function Sidebar({ collapsed = false, onToggleCollapse }) {
     if (action === 'settings') setSettingsOpen(true)
     if (action === 'theme') toggleTheme()
     if (action === 'logout') {
-      useAuthStore.getState().logout().finally(() => navigate('/login'))
+      useAuthStore.getState().logout().then(signedOut => { if (signedOut) navigate('/login') })
     }
   }
 
