@@ -17,123 +17,22 @@
  *     - Automatically triggers 1 `lgd_cross_stage` probe + 1 `stress_rebuttal` probe right after `project_deep_dive`.
  */
 
+import catalog from '../../backend/app/data/single_interview_taxonomy.json' with { type: 'json' }
+
 export const LGD_REPORT_HANDOFF_STORAGE_KEY = 'edgewise.context_handoff.lgd_report.v1'
 
-export const STANDARD_QUESTION_TYPES = [
-  {
-    subtype: 'opening_motivation',
-    code: 'S1',
-    taxonomy_class: 'standard',
-    weight_pct: 15,
-    name: '① 破冰与动机类（Opening & Motivation）',
-    short_label: '① 破冰与动机',
-    framework: 'STAR / 2分钟高密度锚定',
-    typical_prompt:
-      '用 2 分钟介绍一下你自己，重点讲讲和这个岗位最相关的经历。为什么想来我们团队做 AI 应用/产品实习，而不是走传统算法研发？',
-    assessment_points: '信息提炼能力、求职动机是否纯粹',
-  },
-  {
-    subtype: 'project_deep_dive',
-    code: 'S2',
-    taxonomy_class: 'standard',
-    weight_pct: 20,
-    name: '② 简历项目深挖类（Project Deep-Dive —— 核心主战场）',
-    short_label: '② 简历项目深挖',
-    framework: 'STAR + 剥洋葱核查水分',
-    triggers_post_deep_dive_handoff: true,
-    typical_prompt:
-      '你简历里写了做过一个多 Agent 模拟面试网站，当时的业务背景是什么？你在里面具体负责哪一块？遇到最大的技术或交互卡点是什么，最后怎么解决的？',
-    assessment_points: '剥洋葱式核查水分，区分“你做的”还是“团队做的”',
-  },
-  {
-    subtype: 'domain_knowledge',
-    code: 'S3',
-    taxonomy_class: 'standard',
-    weight_pct: 15,
-    name: '③ 专业基础与工具认知类（Domain Knowledge）',
-    short_label: '③ 专业与工具认知',
-    framework: '5W2H + 工程落地权衡',
-    typical_prompt:
-      '在搭建 Agent 工作流时，你是怎么控制上下文窗口（Context Window）和降低响应延迟的？怎么评估生成结果的好坏（Eval）？',
-    assessment_points: '是否具备实战工程/产品落地经验，而非纸上谈兵',
-  },
-  {
-    subtype: 'behavioral',
-    code: 'S4',
-    taxonomy_class: 'standard',
-    weight_pct: 10,
-    name: '④ 行为面试类（Behavioral Questions）',
-    short_label: '④ 行为与失败复盘',
-    framework: 'STAR + 根因内省',
-    typical_prompt:
-      '讲一次你和团队成员意见严重不一致的经历，最后怎么解决的？或者讲一个你做过的最失败的项目，复盘一下原因。',
-    assessment_points: '复盘能力、协作性格、是否习惯甩锅',
-  },
-]
+function lobbyTypes(group) {
+  return catalog[group].map(({ lobby, interviewer, ...definition }) => ({
+    ...definition, taxonomy_class: group, ...lobby,
+  }))
+}
 
-export const NON_STANDARD_QUESTION_TYPES = [
-  {
-    subtype: 'case_scenario',
-    code: 'N1',
-    taxonomy_class: 'non_standard',
-    weight_pct: 10,
-    name: '① 开放式业务场景题（Case Study / Scenario Simulation）',
-    short_label: '① 开放业务场景 MVP',
-    framework: '0到1架构 + Trade-off + 冷启动',
-    typical_prompt:
-      '假设现在老板让你在 2 周内上线一个面向应届生的 AI 简历修改助手，没有额外预算，你怎么设计 MVP（最小可行性产品）？核心指标看什么？怎么冷启动前 1000 个种子用户？',
-    assessment_points: '从 0 到 1 的架构能力、资源取舍（Trade-off）思维、数据敏感度',
-  },
-  {
-    subtype: 'stress_rebuttal',
-    code: 'N2',
-    taxonomy_class: 'non_standard',
-    weight_pct: 10,
-    name: "② 压力追问与极限反驳题（Stress Testing / Devil's Advocate）",
-    short_label: '② 压力否定追问',
-    framework: '情绪稳定 + 差异化壁垒防守反击',
-    typical_prompt:
-      '（在听完你的项目介绍后突然打断）我觉得你这个功能完全是个伪需求，大厂随便一个通用大模型加个 Prompt 就能替代，你做的这些多 Agent 编排壁垒在哪里？有什么商业价值？',
-    assessment_points:
-      '情绪稳定性（是否慌乱或愤怒）、能否在被否定后依然保持逻辑自洽并给出有理有据的防守反击',
-  },
-  {
-    subtype: 'lgd_cross_stage',
-    code: 'N3',
-    taxonomy_class: 'non_standard',
-    weight_pct: 10,
-    name: '③ 跨环节联动追问（LGD 表现回溯 —— 群面晋级专属）',
-    short_label: '③ LGD跨环节联动追问',
-    framework: '还原局势 + 策略性妥协 vs 退缩辨析',
-    typical_prompt:
-      '刚才在无领导小组讨论里，我注意到第 15 分钟时你们组在商业模式上卡住了，你当时提出了一个方案但被 3 号同学否决了，你当时为什么没有坚持？你觉得他那个方案真的比你好吗？',
-    assessment_points: '自我觉察力、对局势的真实判断（考察当时是“顾全大局的妥协”还是“没底气的退缩”）',
-  },
-  {
-    subtype: 'fermi_estimation',
-    code: 'N4',
-    taxonomy_class: 'non_standard',
-    weight_pct: 5,
-    name: '④ 费米估算 / 脑筋急转弯（Fermi Estimation —— 偶发）',
-    short_label: '④ 费米估算拆解',
-    framework: '总人口 → 白领比例 → 周报比例 → AI渗透率 → 日活频次',
-    typical_prompt: '估算一下北京市每天有多少人在用 AI 工具写周报？',
-    assessment_points:
-      '不看最终数字准不准，只看拆解逻辑（总人口 -> 职场白领比例 -> 需写周报比例 -> AI 渗透率 -> 日活频次）',
-  },
-  {
-    subtype: 'reverse_qa',
-    code: 'N5',
-    taxonomy_class: 'non_standard',
-    weight_pct: 5,
-    name: '⑤ 反向提问环节（Reverse Q&A —— 隐藏加分项）',
-    short_label: '⑤ 反向提问（隐藏加分）',
-    framework: '业务痛点探询 + 团队战略对齐',
-    typical_prompt: '我这边的问题问完了，你有什么想问我的吗？',
-    assessment_points:
-      '好奇心与思考深度（问“公司几点下班”是减分，问“团队目前在 AI 落地中遇到的最大业务痛点是什么”是强加分）',
-  },
-]
+export const STANDARD_QUESTION_TYPES = lobbyTypes('standard')
+export const NON_STANDARD_QUESTION_TYPES = lobbyTypes('non_standard')
+
+const groupWeights = Object.fromEntries(Object.entries(catalog).map(([group, types]) => [
+  group, types.reduce((total, item) => total + item.weight_pct, 0),
+]))
 
 export const ALL_SUBTYPE_MAP = Object.fromEntries(
   [...STANDARD_QUESTION_TYPES, ...NON_STANDARD_QUESTION_TYPES].map((item) => [item.subtype, item]),
@@ -198,14 +97,15 @@ export function classifySingleInterviewQuestion(title = '', qMeta = null) {
 
 function buildTaxonomyMeta(spec) {
   const isStd = spec.taxonomy_class === 'standard'
-  const prefix = isStd ? '60% 标准题' : '40% 非标准题'
+  const weight = groupWeights[spec.taxonomy_class]
+  const prefix = `${weight}% ${isStd ? '标准题' : '非标准题'}`
   return {
     taxonomy_class: spec.taxonomy_class,
     taxonomy_subtype: spec.subtype,
     taxonomy_code: spec.code,
     taxonomy_name: spec.name,
     taxonomy_badge: `${prefix} · ${spec.short_label}`,
-    weight_group: isStd ? '60%_standard' : '40%_non_standard',
+    weight_group: `${weight}%_${spec.taxonomy_class}`,
     framework: spec.framework,
     assessment_points: spec.assessment_points,
     triggers_post_deep_dive_handoff: Boolean(spec.triggers_post_deep_dive_handoff),

@@ -25,8 +25,10 @@ Implements:
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 TAXONOMY_VERSION = "edgewise.single_interview_taxonomy.v1"
@@ -37,176 +39,25 @@ RESUME_HANDOFF_SCHEMA_VERSION = "edgewise.resume_handoff.v1"
 # 1. Canonical 60% Standard vs 40% Non-Standard Taxonomy Catalog
 # ============================================================================
 
-STANDARD_QUESTION_TYPES: list[dict[str, Any]] = [
-    {
-        "subtype": "opening_motivation",
-        "code": "S1",
-        "taxonomy_class": "standard",
-        "weight_group": "60%_standard",
-        "weight_pct": 15,
-        "name": "① 破冰与动机类（Opening & Motivation）",
-        "short_label": "破冰与动机",
-        "framework": "STAR / 3-Point Pitch",
-        "typical_questions": [
-            "用 2 分钟介绍一下你自己，重点讲讲和这个岗位最相关的经历。",
-            "为什么想来我们团队做 AI 应用/产品实习，而不是走传统算法研发？",
-        ],
-        "assessment_points": [
-            "信息提炼能力（2分钟内高密度锚定岗位核心需求）",
-            "求职动机是否纯粹（对业务落地与用户价值的真实认知）",
-        ],
-        "red_flags": ["流水账背诵简历", "动机仅停留在“想学东西/大厂光环”"],
-    },
-    {
-        "subtype": "project_deep_dive",
-        "code": "S2",
-        "taxonomy_class": "standard",
-        "weight_group": "60%_standard",
-        "weight_pct": 20,
-        "name": "② 简历项目深挖类（Project Deep-Dive —— 核心主战场）",
-        "short_label": "简历项目深挖",
-        "framework": "STAR + 剥洋葱归因",
-        "triggers_post_deep_dive_handoff": True,
-        "typical_questions": [
-            "你简历里写了做过一个多 Agent 模拟面试网站，当时的业务背景是什么？你在里面具体负责哪一块？遇到最大的技术或交互卡点是什么，最后怎么解决的？",
-        ],
-        "assessment_points": [
-            "剥洋葱式核查水分，严格区分“你独立做的”还是“团队做的”",
-            "技术或交互卡点的真实排障路径与量化结果闭环",
-        ],
-        "red_flags": ["全程用“我们团队”掩盖个人边界", "无法说明指标基线与排障细节"],
-    },
-    {
-        "subtype": "domain_knowledge",
-        "code": "S3",
-        "taxonomy_class": "standard",
-        "weight_group": "60%_standard",
-        "weight_pct": 15,
-        "name": "③ 专业基础与工具认知类（Domain Knowledge）",
-        "short_label": "专业与工具认知",
-        "framework": "5W2H + 工程/产品权衡",
-        "typical_questions": [
-            "在搭建 Agent 工作流时，你是怎么控制上下文窗口（Context Window）和降低响应延迟的？怎么评估生成结果的好坏（Eval）？",
-        ],
-        "assessment_points": [
-            "是否具备实战工程/产品落地经验，而非纸上谈兵背概念",
-            "Context Window 裁剪策略、首字延迟（TTFT）优化与 Eval 评测指标设计",
-        ],
-        "red_flags": ["仅背诵概念定义却无延迟/成本数字", "缺乏可落地的 Eval 黄金集与Badcase回归机制"],
-    },
-    {
-        "subtype": "behavioral",
-        "code": "S4",
-        "taxonomy_class": "standard",
-        "weight_group": "60%_standard",
-        "weight_pct": 10,
-        "name": "④ 行为面试类（Behavioral Questions）",
-        "short_label": "行为与复盘",
-        "framework": "STAR + 根因复盘",
-        "typical_questions": [
-            "讲一次你和团队成员意见严重不一致的经历，最后怎么解决的？",
-            "讲一个你做过的最失败的项目，复盘一下原因。",
-        ],
-        "assessment_points": [
-            "深度复盘能力与自我迭代闭环",
-            "跨职能协作性格、换位思考能力以及是否习惯甩锅他人",
-        ],
-        "red_flags": ["把失败归咎于外部或队友（甩锅）", "用“假装是缺点的优点”敷衍复盘"],
-    },
-]
+_CATALOG_PATH = Path(__file__).resolve().parents[1] / "data" / "single_interview_taxonomy.json"
+_CATALOG = json.loads(_CATALOG_PATH.read_text(encoding="utf-8"))
+_GROUP_WEIGHTS = {group: sum(item["weight_pct"] for item in rows) for group, rows in _CATALOG.items()}
 
-NON_STANDARD_QUESTION_TYPES: list[dict[str, Any]] = [
-    {
-        "subtype": "case_scenario",
-        "code": "N1",
-        "taxonomy_class": "non_standard",
-        "weight_group": "40%_non_standard",
-        "weight_pct": 10,
-        "name": "① 开放式业务场景题（Case Study / Scenario Simulation）",
-        "short_label": "开放业务场景",
-        "framework": "MVP 闭环 + Trade-off + 冷启动漏斗",
-        "typical_questions": [
-            "假设现在老板让你在 2 周内上线一个面向应届生的 AI 简历修改助手，没有额外预算，你怎么设计 MVP（最小可行性产品）？核心指标看什么？怎么冷启动前 1000 个种子用户？",
-        ],
-        "assessment_points": [
-            "从 0 到 1 的最小可行性架构能力（砍掉伪需求保核心闭环）",
-            "极限资源取舍（Trade-off）思维与核心指标（North Star Metric）数据敏感度",
-            "零预算冷启动前 1000 个种子用户的渠道抓手与裂变设计",
-        ],
-        "red_flags": ["一上来堆砌大而全功能导致2周无法上线", "无明确北极星指标与冷启动获客路径"],
-    },
-    {
-        "subtype": "stress_rebuttal",
-        "code": "N2",
-        "taxonomy_class": "non_standard",
-        "weight_group": "40%_non_standard",
-        "weight_pct": 10,
-        "name": "② 压力追问与极限反驳题（Stress Testing / Devil's Advocate）",
-        "short_label": "压力反驳追问",
-        "framework": "情绪锚定 + 承认合理边界 + 差异化壁垒反击",
-        "typical_questions": [
-            "（在听完你的项目介绍后突然打断）我觉得你这个功能完全是个伪需求，大厂随便一个通用大模型加个 Prompt 就能替代，你做的这些多 Agent 编排壁垒在哪里？有什么商业价值？",
-        ],
-        "assessment_points": [
-            "情绪稳定性（被突然打断和全盘否定后是否慌乱、迎合讨好或防卫愤怒）",
-            "能否在被否定后依然保持逻辑自洽，给出场景护城河、数据飞轮与工作流深度耦合的有力防守反击",
-        ],
-        "red_flags": ["瞬间慌乱全盘自我否定", "情绪激动与面试官硬顶却无数据/架构论据"],
-    },
-    {
-        "subtype": "lgd_cross_stage",
-        "code": "N3",
-        "taxonomy_class": "non_standard",
-        "weight_group": "40%_non_standard",
-        "weight_pct": 10,
-        "name": "③ 跨环节联动追问（LGD 表现回溯 —— 群面晋级专属）",
-        "short_label": "LGD跨环节追问",
-        "framework": "还原当时局势 + 承认短板 + 策略性取舍复盘",
-        "typical_questions": [
-            "刚才在无领导小组讨论里，我注意到第 15 分钟时你们组在商业模式上卡住了，你当时提出了一个方案但被 3 号同学否决了，你当时为什么没有坚持？你觉得他那个方案真的比你好吗？",
-        ],
-        "assessment_points": [
-            "自我觉察力与跨环节诚实度",
-            "对群面局势的真实判断（考察当时是“顾全大局推进共识的策略性妥协”还是“缺乏数据底气的退缩”）",
-        ],
-        "red_flags": ["甩锅给3号/5号队友", "前后说法自相矛盾或回避当时妥协的真实原因"],
-    },
-    {
-        "subtype": "fermi_estimation",
-        "code": "N4",
-        "taxonomy_class": "non_standard",
-        "weight_group": "40%_non_standard",
-        "weight_pct": 5,
-        "name": "④ 费米估算 / 脑筋急转弯（Fermi Estimation —— 偶发）",
-        "short_label": "费米估算",
-        "framework": "自顶向下漏斗拆解（总人口 → 白领比例 → 周报比例 → AI渗透率 → 日活频次）",
-        "typical_questions": [
-            "估算一下北京市每天有多少人在用 AI 工具写周报？",
-        ],
-        "assessment_points": [
-            "不看最终数字绝对准度，核心考察结构化拆解逻辑（总人口 → 职场白领比例 → 需写周报比例 → AI 渗透率 → 日活折算频次）",
-            "假设参数的常识合理性与边界交叉校验（Sanity Check）",
-        ],
-        "red_flags": ["直接拍脑袋报一个数字无拆解公式", "遗漏周报频次向日均（除以5个工作日）折算"],
-    },
-    {
-        "subtype": "reverse_qa",
-        "code": "N5",
-        "taxonomy_class": "non_standard",
-        "weight_group": "40%_non_standard",
-        "weight_pct": 5,
-        "name": "⑤ 反向提问环节（Reverse Q&A —— 隐藏加分项）",
-        "short_label": "反向提问",
-        "framework": "业务痛点探询 + 团队技术/产品演进路线对齐",
-        "typical_questions": [
-            "我这边的问题问完了，你有什么想问我的吗？",
-        ],
-        "assessment_points": [
-            "好奇心与业务思考深度（问“团队目前在 AI 落地中遇到的最大业务痛点是什么”属强加分项；问“公司几点下班”属减分项）",
-        ],
-        "red_flags": ["初面/业务面只问“几点下班/食堂伙食”", "回答“我没有任何问题”错失双向交流窗口"],
-    },
-]
+
+def _interviewer_types(group: str) -> list[dict[str, Any]]:
+    return [
+        {
+            **{key: value for key, value in item.items() if key not in ("lobby", "interviewer")},
+            "taxonomy_class": group,
+            "weight_group": f"{_GROUP_WEIGHTS[group]}%_{group}",
+            **item["interviewer"],
+        }
+        for item in _CATALOG[group]
+    ]
+
+
+STANDARD_QUESTION_TYPES = _interviewer_types("standard")
+NON_STANDARD_QUESTION_TYPES = _interviewer_types("non_standard")
 
 ALL_TAXONOMY_SUBTYPES: dict[str, dict[str, Any]] = {
     item["subtype"]: item
@@ -218,8 +69,8 @@ def get_single_interview_taxonomy_catalog() -> dict[str, Any]:
     return {
         "version": TAXONOMY_VERSION,
         "weights": {
-            "standard_pct": 60,
-            "non_standard_pct": 40,
+            "standard_pct": _GROUP_WEIGHTS["standard"],
+            "non_standard_pct": _GROUP_WEIGHTS["non_standard"],
         },
         "standard_types": STANDARD_QUESTION_TYPES,
         "non_standard_types": NON_STANDARD_QUESTION_TYPES,
@@ -278,7 +129,8 @@ def classify_single_interview_question(
 
 def _build_annotation_from_spec(spec: dict[str, Any]) -> dict[str, Any]:
     is_std = spec["taxonomy_class"] == "standard"
-    prefix = "60% 标准题" if is_std else "40% 非标准题"
+    label = "标准题" if is_std else "非标准题"
+    prefix = f"{_GROUP_WEIGHTS[spec['taxonomy_class']]}% {label}"
     return {
         "taxonomy_version": TAXONOMY_VERSION,
         "taxonomy_class": spec["taxonomy_class"],
