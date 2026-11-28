@@ -55,6 +55,10 @@ const useAuthStore = create(
       isAuthenticated: false,
       bootstrapped: false,
 
+      clearSession() {
+        set({ user: null, accessToken: null, isAuthenticated: false, bootstrapped: true })
+      },
+
       async login(email, password) {
         const data = await authApi.login({ email, password })
         set({
@@ -88,12 +92,7 @@ const useAuthStore = create(
           })
           return user
         } catch (error) {
-          set({
-            user: null,
-            accessToken: null,
-            isAuthenticated: false,
-            bootstrapped: true,
-          })
+          get().clearSession()
           throw error
         }
       },
@@ -106,12 +105,7 @@ const useAuthStore = create(
         } catch {
           /* ignore logout API errors */
         }
-        set({
-          user: null,
-          accessToken: null,
-          isAuthenticated: false,
-          bootstrapped: true,
-        })
+        get().clearSession()
       },
 
       updateCredits(delta) {

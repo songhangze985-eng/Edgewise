@@ -60,3 +60,7 @@ survey_engine 提供 survey_condition_matches 和 get_survey_state。统计 load
 ### 浏览器登录快照（已迁移）
 
 持久化键和 Zustand 封套读取由 stores/persistedAuth 管理。Axios、流式群面、问卷作用域和离线研究队列使用同一快照格式。研究逻辑每次读取时同时取得账号、令牌和同意记录。独立的浏览器冒烟脚本仍以字面量构造旧格式，作为外部客户端兼容样本。
+
+### 前端身份循环（已消除）
+
+应用入口在 React 挂载前把 authStore.clearSession 传给 Axios 响应处理。401、主动登出以及恢复登录失败复用同一状态更新。传输层无需反向加载 store 或单独写入 Zustand 封套；403 等其他错误仍按原有 toast 规则处理。Axios 适配器测试覆盖六个公共入口、私有页重定向参数和原错误的传播。重新扫描 184 个前端模块，包含字面量动态导入的依赖图也无循环。

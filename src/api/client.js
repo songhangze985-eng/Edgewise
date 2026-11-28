@@ -1,6 +1,6 @@
 import axios from 'axios'
-import { showToast } from '../stores/toastStore'
-import { AUTH_STORAGE_KEY, readPersistedToken } from '../stores/persistedAuth.js'
+import { showToast } from '../stores/toastStore.js'
+import { readPersistedToken } from '../stores/persistedAuth.js'
 
 const SILENT_BG_PATHS = [
   '/research/events',
@@ -16,7 +16,7 @@ function isSilentBackgroundRequest(config) {
 }
 
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE || '/api/v1',
+  baseURL: import.meta.env?.VITE_API_BASE || '/api/v1',
   timeout: 30000,
 })
 
@@ -28,58 +28,39 @@ api.interceptors.request.use((config) => {
   return config
 })
 
-api.interceptors.response.use(
-  (response) => response,
-  (error) => {
-    if (error.response?.status === 401) {
-      import('../stores/authStore')
-        .then(({ default: useAuthStore }) => {
-          useAuthStore.setState({
-            user: null,
-            accessToken: null,
-            isAuthenticated: false,
-            bootstrapped: true,
-          })
-        })
-        .catch(() => {
-          try {
-            const raw = localStorage.getItem(AUTH_STORAGE_KEY)
-            if (raw) {
-              const parsed = JSON.parse(raw)
-              parsed.state = {
-                ...(parsed.state || {}),
-                user: null,
-                accessToken: null,
-                isAuthenticated: false,
-              }
-              localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(parsed))
-            }
-          } catch {
-            /* ignore */
-          }
-        })
-      const path = window.location.pathname
-      const isPublicEntry =
-        path === '/login' ||
-        path === '/promo' ||
-        path.startsWith('/s/') ||
-        path.startsWith('/pair/') ||
-        path.startsWith('/invite/') ||
-        path.startsWith('/org/join/')
-      if (!isPublicEntry) {
-        const returnTo = `${window.location.pathname}${window.location.search}`
-        const dest =
-          returnTo && returnTo !== '/'
-            ? `/login?redirect=${encodeURIComponent(returnTo)}`
-            : '/login'
-        window.location.assign(dest)
+export function installResponseHandling(clearSession) {
+  api.interceptors.response.use(
+    (response) => response,
+    (error) => {
+      if (error.response?.status === 401) {
+        try {
+          clearSession()
+        } catch {
+          // Storage can fail after Zustand has already updated the in-memory session.
+        }
+        const path = window.location.pathname
+        const isPublicEntry =
+          path === '/login' ||
+          path === '/promo' ||
+          path.startsWith('/s/') ||
+          path.startsWith('/pair/') ||
+          path.startsWith('/invite/') ||
+          path.startsWith('/org/join/')
+        if (!isPublicEntry) {
+          const returnTo = `${window.location.pathname}${window.location.search}`
+          const dest =
+            returnTo && returnTo !== '/'
+              ? `/login?redirect=${encodeURIComponent(returnTo)}`
+              : '/login'
+          window.location.assign(dest)
+        }
+      } else if (!error.config?.skipErrorToast && !isSilentBackgroundRequest(error.config)) {
+        showToast(getErrorMessage(error), 'error')
       }
-    } else if (!error.config?.skipErrorToast && !isSilentBackgroundRequest(error.config)) {
-      showToast(getErrorMessage(error), 'error')
+      return Promise.reject(error)
     }
-    return Promise.reject(error)
-  }
-)
+  )
+}
 
 export function getErrorMessage(error, fallback = '请求失败') {
   const detail = error?.response?.data?.detail
