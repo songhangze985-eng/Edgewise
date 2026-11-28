@@ -1,17 +1,8 @@
 import {
   formatPresenceRatio,
 } from '../interview/presenceMetrics'
+import MetricCell from './MetricCell'
 import styles from './DeliveryMetrics.module.css'
-
-function MetricCell({ label, value, hint }) {
-  return (
-    <div className={styles['metric-cell']}>
-      <div className={styles['metric-label']}>{label}</div>
-      <div className={styles['metric-value']}>{value}</div>
-      {hint ? <div className={styles['metric-hint']}>{hint}</div> : null}
-    </div>
-  )
-}
 
 function QuestionPresenceBlock({ roundName, title, presence }) {
   const p = presence || {}

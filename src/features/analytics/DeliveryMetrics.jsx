@@ -1,5 +1,6 @@
 import { formatMetric, isEnglishMetricsLang } from '../interview/speechMetrics'
 import { normalizeInterviewLang } from '../../utils/interviewLang'
+import MetricCell from './MetricCell'
 import styles from './DeliveryMetrics.module.css'
 
 const STAR_LABELS = { S: '情境', T: '任务', A: '行动', R: '结果' }
@@ -16,16 +17,6 @@ function StarRow({ star }) {
           {label}
         </span>
       ))}
-    </div>
-  )
-}
-
-function MetricCell({ label, value, hint }) {
-  return (
-    <div className={styles['metric-cell']}>
-      <div className={styles['metric-label']}>{label}</div>
-      <div className={styles['metric-value']}>{value}</div>
-      {hint ? <div className={styles['metric-hint']}>{hint}</div> : null}
     </div>
   )
 }
