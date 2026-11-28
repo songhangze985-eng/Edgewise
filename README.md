@@ -77,7 +77,7 @@
     │   ├── data/           # YAML 题库与种子数据
     │   └── models/schemas.py
     ├── scripts/generate_pdf_seed.py
-    └── tests/              # pytest 用例
+    └── tests/              # unittest 用例
 ```
 
 ## 架构
