@@ -262,7 +262,18 @@ function main() {
       ),
     })),
   }
-  fs.writeFileSync(path.join(OUT_DIR, 'manifest.json'), JSON.stringify(manifest, null, 2))
+  const manifestPath = path.join(OUT_DIR, 'manifest.json')
+  try {
+    const previous = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+    if (Number.isFinite(Date.parse(previous?.generatedAt)) &&
+        JSON.stringify(previous.tasks) === JSON.stringify(manifest.tasks)) {
+      manifest.generatedAt = previous.generatedAt
+    }
+  } catch (error) {
+    // A first build or a damaged generated manifest can be rebuilt from Markdown.
+    if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error
+  }
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2))
 
   const indexLinks = tasks
     .map(
