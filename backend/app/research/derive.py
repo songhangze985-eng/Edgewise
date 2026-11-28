@@ -189,6 +189,17 @@ async def derive_event_fields(
 ) -> bool:
     """Apply event fields and report a new qualified activation to the dispatcher."""
     user_data = await get_json(redis, f"user:{user_id}") or {}
+    counter = _RECOVERABLE_COUNTER_FIELDS.get(event)
+    if counter:
+        if event == "nav.change" and props.get("reselect") is not True:
+            return False
+        if event == "agent.message.user" and props.get("before_first_practice") is not True:
+            return False
+        if event in ("interview.followup.answer", "revision.probe_answered") and props.get("assigned"):
+            return False
+        await increment_auto_counter(redis, user_id, counter[0], event_id, aliases=counter[1:], receipt_id=receipt_id)
+        return False
+
     if event == "task_page.viewed":
         slug = props.get("slug") or props.get("task_id")
         if slug:
@@ -312,16 +323,6 @@ async def derive_event_fields(
                 source_event_id=event_id,
             )
 
-    elif event == "nav.change":
-        if props.get("reselect") is True:
-            await increment_auto_counter(
-                redis, user_id, "entry_reselect_count", event_id, aliases=("C3-auto",), receipt_id=receipt_id,
-            )
-
-    elif event == "agent.message.user":
-        if props.get("before_first_practice") is True:
-            await increment_auto_counter(redis, user_id, "agent_repeat_explain", event_id, receipt_id=receipt_id)
-
     elif event == "agent.reply":
         if props.get("is_first") is True:
             template = props.get("template_type") or props.get("template_id") or "generic"
@@ -358,13 +359,7 @@ async def derive_event_fields(
             await set_auto_field(redis, user_id, "F2a", 1, source_event_id=event_id)
             await set_auto_field(redis, user_id, "answered_before_feedback", 1, source_event_id=event_id)
 
-    elif event == "feedback.view":
-        if props.get("assigned"):
-            return False
-        await set_auto_field(redis, user_id, "feedback_viewed", 1, source_event_id=event_id)
-        return await _recompute_qualified_activation(redis, user_id, event_id)
-
-    elif event == "revision.feedback_shown":
+    elif event in ("feedback.view", "revision.feedback_shown"):
         if props.get("assigned"):
             return False
         await set_auto_field(redis, user_id, "feedback_viewed", 1, source_event_id=event_id)
@@ -392,14 +387,7 @@ async def derive_event_fields(
         await increment_auto_counter(redis, user_id, "revision_count", event_id)
         return await _recompute_qualified_activation(redis, user_id, event_id)
 
-    elif event in ("interview.followup.answer", "revision.probe_answered"):
-        if props.get("assigned"):
-            return False
-        await increment_auto_counter(
-            redis, user_id, "variant_followups_done", event_id, aliases=("F2d",), receipt_id=receipt_id,
-        )
-
-    elif event == "demo.viewed":
+    elif event in ("demo.viewed", "demo.view.start", "demo.view.stop"):
         if props.get("passive_time_ratio") is not None:
             await set_auto_field(
                 redis,
@@ -415,26 +403,6 @@ async def derive_event_fields(
                 float(props["passive_time_ratio"]),
                 source_event_id=event_id,
             )
-
-    elif event in ("demo.view.start", "demo.view.stop"):
-        if props.get("passive_time_ratio") is not None:
-            await set_auto_field(
-                redis,
-                user_id,
-                "F2e",
-                float(props["passive_time_ratio"]),
-                source_event_id=event_id,
-            )
-            await set_auto_field(
-                redis,
-                user_id,
-                "passive_time_ratio",
-                float(props["passive_time_ratio"]),
-                source_event_id=event_id,
-            )
-
-    elif event == "form.field.refill":
-        await increment_auto_counter(redis, user_id, "F4c", event_id, aliases=("redundant_steps",), receipt_id=receipt_id)
 
     elif event == "share.click":
         share_type = props.get("share_type") or props.get("object") or "none"
@@ -444,9 +412,6 @@ async def derive_event_fields(
     elif event == "share.card_created":
         if props.get("include_excerpt"):
             await set_auto_field(redis, user_id, "share_card_with_excerpt", 1, source_event_id=event_id)
-
-    elif event == "share.card_opened":
-        await increment_auto_counter(redis, user_id, "share_card_opens", event_id, receipt_id=receipt_id)
 
     elif event == "share.probe_started":
         await set_auto_field(redis, user_id, "share_probe_started", 1, source_event_id=event_id)
@@ -460,16 +425,10 @@ async def derive_event_fields(
     elif event == "referral.qualified_activation":
         await increment_auto_counter(redis, user_id, "referral_qualified_invitees", event_id)
 
-    elif event in ("referral.link.create", "referral.link.send"):
-        await increment_auto_counter(redis, user_id, "G7", event_id, aliases=("invites_sent",), receipt_id=receipt_id)
-
     elif event == "referral.bound":
         inviter_id = props.get("inviter_id")
         if inviter_id:
             await increment_auto_counter(redis, inviter_id, "invitees_registered", event_id)
-
-    elif event == "stt.error":
-        await increment_auto_counter(redis, user_id, "H-tech", event_id, aliases=("tech_error_count",), receipt_id=receipt_id)
 
     elif event == "interview.complete":
         session_id = props.get("session_id")

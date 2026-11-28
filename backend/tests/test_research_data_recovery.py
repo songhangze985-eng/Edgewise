@@ -75,6 +75,28 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.redis = StreamRedis()
         await set_json(self.redis, "user:u1", {"id": "u1", "research_consent": {"accepted": True}})
 
+    async def test_recoverable_counters_write_the_fields_checked_by_replay(self):
+        from app.research.derive import counter_derivation_is_saved
+
+        for event, props, fields in [
+            ("nav.change", {"reselect": True}, ("entry_reselect_count", "C3-auto")),
+            ("agent.message.user", {"before_first_practice": True}, ("agent_repeat_explain",)),
+            ("interview.followup.answer", {}, ("variant_followups_done", "F2d")),
+            ("revision.probe_answered", {}, ("variant_followups_done", "F2d")),
+            ("form.field.refill", {}, ("F4c", "redundant_steps")),
+            ("share.card_opened", {}, ("share_card_opens",)),
+            ("referral.link.create", {}, ("G7", "invites_sent")),
+            ("referral.link.send", {}, ("G7", "invites_sent")),
+            ("stt.error", {}, ("H-tech", "tech_error_count")),
+        ]:
+            with self.subTest(event=event):
+                before = await get_auto_fields(self.redis, "u1")
+                await derive_event_fields(self.redis, "u1", event, props, event_id=event)
+                after = await get_auto_fields(self.redis, "u1")
+                for field in fields:
+                    self.assertEqual(after[field], before.get(field, 0) + 1)
+                self.assertTrue(await counter_derivation_is_saved(self.redis, "u1", event, event))
+
     async def test_new_activation_dispatches_referral_and_records_one_reward(self):
         consent = {"accepted": True}
         await set_json(self.redis, "user:u1", {"id": "u1", "research_consent": consent, "referred_by": "inviter"})
