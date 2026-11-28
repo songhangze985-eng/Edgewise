@@ -187,14 +187,6 @@ export const DEFAULT_TOPIC = '远程团队协作效率提升方案'
 export const DEFAULT_MATERIAL =
   '随着后疫情时代的到来，越来越多的企业采用远程或混合办公模式。然而，远程团队在信息同步、任务协同和团队凝聚力方面面临诸多挑战。据调查显示，68% 的远程员工表示在协作效率上存在明显障碍，42% 的管理者认为远程团队的产出低于预期。请你们团队讨论如何系统性地提升远程团队的协作效率，并给出可落地的解决方案。'
 
-export const PHASE_DEFS = [
-  { key: 'reading', label: '阅读材料' },
-  { key: 'personal_statement', label: '个人陈述' },
-  { key: 'free_discussion', label: '自由讨论' },
-  { key: 'summary_report', label: '总结汇报' },
-  { key: 'examiner_followup', label: '考官追问' },
-]
-
 /**
  * Compute 2:6:2 Golden Time Ratio stage inside `free_discussion`:
  * - First 20%: `criteria` (统一审题边界与评判标准)

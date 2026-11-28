@@ -1,7 +1,7 @@
+import { secondsForPhase } from '../features/lgd/phasePlan.js'
 import { create } from 'zustand'
 import {
   DEFAULT_SEAT_MAP,
-  PHASE_DEFS,
   buildSortedSpeakerQueue,
   generateInitialParticipantRoles,
   generateShuffledSeats,
@@ -58,15 +58,6 @@ function saveLocalApiConfig(cfg) {
   }
 }
 
-const DEFAULT_PHASE_SECONDS = {
-  reading: 90,
-  personal_statement: 480,
-  free_discussion: 600,
-  summary_report: 180,
-  examiner_followup: 120,
-  completed: 0,
-}
-
 const INITIAL_STATE = {
   phase: 'lobby',
   topic: '',
@@ -113,12 +104,6 @@ const INITIAL_STATE = {
   advancementQuota: 3,
 }
 
-function secondsForPhase(phasePlan, phase) {
-  const row = (phasePlan || []).find((p) => p.name === phase)
-  if (row && row.seconds) return row.seconds
-  return DEFAULT_PHASE_SECONDS[phase] ?? 0
-}
-
 const useLgdStore = create((set, get) => ({
   ...INITIAL_STATE,
   memorySnapshot: loadLocalMemory(),
@@ -160,7 +145,7 @@ const useLgdStore = create((set, get) => ({
       apiMode: options.apiMode || 'hybrid_sandbox',
       notes: (options.memoryEnabled !== false && mem?.notes) ? mem.notes : '',
       phasePlan,
-      remainingSeconds: secondsForPhase(phasePlan, 'reading') || DEFAULT_PHASE_SECONDS.reading,
+      remainingSeconds: secondsForPhase(phasePlan, 'reading'),
       isSimulating: true,
       seatDrawDone: Boolean(options.skipSeatDraw),
       identityMode: requestedMode,
@@ -529,6 +514,4 @@ const useLgdStore = create((set, get) => ({
   },
 }))
 
-export { PHASE_DEFS, DEFAULT_PHASE_SECONDS }
 export default useLgdStore
-

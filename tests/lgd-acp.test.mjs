@@ -1,3 +1,4 @@
+import { PHASES } from '../src/features/lgd/phasePlan.js'
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -7,7 +8,6 @@ import { dirname, join } from 'node:path'
 import {
   AGENTS,
   EXAMINER_PANEL_DEFS,
-  PHASE_DEFS,
   buildClientMilestoneLedger,
   buildExaminerFollowupPrompts,
   buildLocalReadingWarmupStances,
@@ -385,8 +385,8 @@ describe('LGD ACP/A2A Real-Time Architecture, Urgency Bidding & Invisible Examin
 
   it('5-Stage Flow, 2:6:2 Golden Ratio, 4 Visual Models & Iron Laws (Auth, Granularity, Summary Cue Strip)', () => {
     // 1. Standard 5-stage flow includes `examiner_followup`
-    assert.equal(PHASE_DEFS.length, 5)
-    assert.equal(PHASE_DEFS[4].key, 'examiner_followup')
+    assert.equal(PHASES.length, 5)
+    assert.equal(PHASES[4].key, 'examiner_followup')
 
     // 2. 2:6:2 Golden Time Ratio splits Free Discussion cleanly
     const gFront = computeFreeDiscussionGoldenStage(540, 600) // 10% elapsed

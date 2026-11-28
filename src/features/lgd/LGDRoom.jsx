@@ -1,3 +1,4 @@
+import { PHASES, nextPhase, secondsForPhase } from './phasePlan.js'
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import useLgdStore from '../../stores/lgdStore'
@@ -36,7 +37,6 @@ import {
   DEFAULT_MATERIAL,
   DEFAULT_TOPIC,
   LGD_SCAFFOLD_LEVELS,
-  PHASE_DEFS,
   RESPONSES,
   agentById,
   buildExaminerFollowupPrompts,
@@ -63,16 +63,6 @@ import RoundtableCanvas from './components/RoundtableCanvas'
 import RoomSlideDrawers from './components/RoomSlideDrawers'
 import VisualBoardSheet from './components/VisualBoardSheet'
 import styles from './LGDRoom.module.css'
-
-const PHASES = PHASE_DEFS
-
-const PHASE_SHORT_LABELS = {
-  reading: '审题',
-  personal_statement: '按序发言',
-  free_discussion: '自由抢答',
-  summary_report: '总结汇报',
-  examiner_followup: '考官追问',
-}
 
 export default function LGDRoom() {
   const navigate = useNavigate()
@@ -374,6 +364,9 @@ export default function LGDRoom() {
       if (!mountedRef.current) return
       const state = useLgdStore.getState()
 
+      const next = nextPhase(currentPhase)
+      if (!next || state.phase !== currentPhase || finalizedRef.current) return
+
       if (activeAbortRef.current) {
         activeAbortRef.current.abort('phase_transition')
         activeAbortRef.current = null
@@ -397,15 +390,6 @@ export default function LGDRoom() {
       })
       state.setBulkSeatStates(resetSeats)
 
-      const transitions = {
-        reading: 'personal_statement',
-        personal_statement: 'free_discussion',
-        free_discussion: 'summary_report',
-        summary_report: 'examiner_followup',
-        examiner_followup: 'completed',
-      }
-
-      const next = transitions[currentPhase]
       if (next === 'completed') {
         finalizeLgdSession()
         return
@@ -775,8 +759,7 @@ export default function LGDRoom() {
     }
 
     const llmCfg = st.llmConfig || {}
-    const phaseSecondsRow = (st.phasePlan || []).find((p) => p.name === phaseName)
-    const totalPhaseSec = phaseSecondsRow?.seconds || (phaseName === 'free_discussion' ? 600 : 480)
+    const totalPhaseSec = secondsForPhase(st.phasePlan, phaseName)
     const initTempo = computePsycholinguisticSpeechTempo({
       agentId: resolvedTarget?.id || 'ice_breaker',
       remainingSeconds: st.remainingSeconds,
@@ -1224,11 +1207,12 @@ export default function LGDRoom() {
   /* ---- Free Discussion Phase (Kinetic Buzz-In Window + Contender Sparks + Barge-in) ---- */
   function runFreeDiscussionSimulation() {
     const seedState = useLgdStore.getState()
+    const freeDiscussionSeconds = secondsForPhase(seedState.phasePlan, 'free_discussion')
     const seedBids = computeLocalUrgencyBids({
       messages: seedState.messages,
       scriptId: seedState.scriptId,
       remainingSeconds: seedState.remainingSeconds,
-      totalPhaseSeconds: 600,
+      totalPhaseSeconds: freeDiscussionSeconds,
       memorySnapshot: seedState.memorySnapshot,
       turnIndex: 0,
       seatMap: seedState.seatMap,
@@ -1274,7 +1258,7 @@ export default function LGDRoom() {
       const gapTempo = computePsycholinguisticSpeechTempo({
         agentId: 'timekeeper',
         remainingSeconds: state.remainingSeconds,
-        totalPhaseSeconds: 600,
+        totalPhaseSeconds: freeDiscussionSeconds,
         phase: 'free_discussion',
       })
       const delay =
@@ -1338,7 +1322,7 @@ export default function LGDRoom() {
               messages: afterSt.messages,
               scriptId: afterSt.scriptId,
               remainingSeconds: afterSt.remainingSeconds,
-              totalPhaseSeconds: 600,
+              totalPhaseSeconds: freeDiscussionSeconds,
               memorySnapshot: afterSt.memorySnapshot,
               turnIndex: turnIdx + 1,
               seatMap: afterSt.seatMap,
@@ -1570,8 +1554,7 @@ export default function LGDRoom() {
     const base = agentTtsProfilesRef.current[idx] || { voiceURI: null, pitch: 1, rate: 1.05 }
     const curSt = useLgdStore.getState()
     const effPhase = phaseOverride || curSt.phase || 'free_discussion'
-    const row = (curSt.phasePlan || []).find((p) => p.name === effPhase)
-    const effTotal = totalPhaseOverride || row?.seconds || (effPhase === 'free_discussion' ? 600 : 180)
+    const effTotal = totalPhaseOverride || secondsForPhase(curSt.phasePlan, effPhase)
     const dynTempo = computePsycholinguisticSpeechTempo({
       agentId: agent.id,
       remainingSeconds: curSt.remainingSeconds,
@@ -2285,13 +2268,7 @@ export default function LGDRoom() {
   }
 
   const phaseIndex = PHASES.findIndex((p) => p.key === phase)
-  const totalPhaseSeconds = useMemo(() => {
-    const row = (phasePlan || []).find((p) => p.name === phase)
-    return (
-      row?.seconds ||
-      (phase === 'free_discussion' ? 600 : phase === 'examiner_followup' ? 120 : 180)
-    )
-  }, [phasePlan, phase])
+  const totalPhaseSeconds = secondsForPhase(phasePlan, phase)
 
   const goldenStage = useMemo(
     () => computeFreeDiscussionGoldenStage(remainingSeconds, totalPhaseSeconds),
@@ -2386,7 +2363,7 @@ export default function LGDRoom() {
             ))}
           </div>
           <span className={styles['phase-title']}>
-            {!seatDrawDone ? '圆桌入座' : PHASE_SHORT_LABELS[phase] || PHASES[phaseIndex]?.label}
+            {!seatDrawDone ? '圆桌入座' : PHASES[phaseIndex]?.shortLabel}
           </span>
           {seatDrawDone && phase !== 'completed' && (
             <button
