@@ -20,7 +20,7 @@ from app.core.redis_client import set_json
 from app.core.index_store import get_all_user_ids, get_user_session_ids, index_add_user_session, index_user_registration
 from app.models.schemas import ResearchEventsBatch
 from app.research.auto_fields import get_auto_fields, get_auto_metadata, set_auto_field
-from app.research.derive import derive_daily_aggregates, derive_on_event
+from app.research.derive import derive_daily_aggregates, derive_event_fields
 from app.research.admin_stats.loader import aggregate_trigger_rows, load_cohort, load_user_timeline, summarize_event_identifiers
 from app.research.admin_stats.metrics import compute_overview, compute_passive
 from app.research.admin_stats.experiment import four_cell_means, manipulation_checks
@@ -74,6 +74,26 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.collections_patch.stop)
         self.redis = StreamRedis()
         await set_json(self.redis, "user:u1", {"id": "u1", "research_consent": {"accepted": True}})
+
+    async def test_new_activation_dispatches_referral_and_records_one_reward(self):
+        consent = {"accepted": True}
+        await set_json(self.redis, "user:u1", {"id": "u1", "research_consent": consent, "referred_by": "inviter"})
+        await set_json(self.redis, "user:inviter", {"id": "inviter", "research_consent": consent, "referral_incentive": "cash"})
+        await set_auto_field(self.redis, "u1", "F2a", 1)
+        await set_auto_field(self.redis, "u1", "revision_action", "revised")
+        for _ in range(2):
+            await emit_server_event(self.redis, "u1", "feedback.view")
+
+        self.assertEqual((await get_auto_fields(self.redis, "u1"))["qualified_activation"], 1)
+        self.assertEqual((await get_auto_fields(self.redis, "inviter"))["referral_qualified_invitees"], 1)
+        entries = [json.loads(raw) for raw in self.redis.lists["research:reward:inviter"]]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["incentive_type"], "cash")
+        self.assertEqual(entries[0]["props"], {"invitee_id": "u1"})
+        events = await read_event_stream(self.redis, "inviter")
+        referral = next(event for event in events if event["event"] == "referral.qualified_activation")
+        meta = await get_auto_metadata(self.redis, "u1")
+        self.assertEqual(referral["props"]["source_event_id"], meta["qualified_activation"]["source_event_id"])
 
     async def test_stats_recalculation_after_generation_changes_mid_request(self):
         from app.research.admin_stats.cache import invalidate_stats_cache
@@ -793,14 +813,14 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["auto_meta"]["missing_endpoint"]["source_event_id"], "null-evidence")
         self.assertEqual(row["auto"]["old_field"], 2)
 
-        await derive_on_event(self.redis, "u1", "referral.link.send", {}, event_id="new-event")
+        await derive_event_fields(self.redis, "u1", "referral.link.send", {}, event_id="new-event")
         self.assertEqual((await get_auto_fields(self.redis, "u1"))["G7"], 5)
         self.assertEqual((await get_auto_metadata(self.redis, "u1"))["G7"]["source_event_id"], "new-event")
 
     async def test_derived_counters_resume_after_cache_loss(self):
         await set_auto_field(self.redis, "u1", "G7", 4)
         await self.redis.delete(auto_hash_key("u1"))
-        await derive_on_event(self.redis, "u1", "referral.link.send", {})
+        await derive_event_fields(self.redis, "u1", "referral.link.send", {})
         self.assertEqual((await get_auto_fields(self.redis, "u1"))["G7"], 5)
 
     async def test_daily_derivation_handles_stored_iso_timestamp(self):
@@ -878,13 +898,13 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({item: answer["value"] for item, answer in restored.items()}, expected)
 
     async def test_reconsent_isolates_auto_counters_and_daily_event_history(self):
-        await derive_on_event(self.redis, "u1", "nav.change", {"reselect": True})
+        await derive_event_fields(self.redis, "u1", "nav.change", {"reselect": True})
         self.assertEqual((await get_auto_fields(self.redis, "u1"))["entry_reselect_count"], 1)
         await set_json(self.redis, "user:u1", {"id": "u1", "research_consent": {
             "accepted": True, "accepted_at": "2026-01-02T00:00:00+00:00", "had_declined": True,
         }})
         self.assertEqual(await get_auto_fields(self.redis, "u1"), {})
-        await derive_on_event(self.redis, "u1", "nav.change", {"reselect": True})
+        await derive_event_fields(self.redis, "u1", "nav.change", {"reselect": True})
         self.redis.streams["research:event:u1"] = [
             ("1767225600000-0", {"event": "page.visibility", "ts": "2026-01-01T00:00:00Z", "props": '{"visible":true,"duration_sec":600}'}),
             ("1767398400000-0", {"event": "page.visibility", "ts": "2026-01-03T00:00:00Z", "props": '{"visible":true,"duration_sec":120}'}),

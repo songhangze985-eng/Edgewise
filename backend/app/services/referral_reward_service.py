@@ -65,39 +65,3 @@ async def append_reward_entry(
         "props": props or {},
     }
     await redis.rpush(f"research:reward:{user_id}", json.dumps(entry, ensure_ascii=False))
-
-
-async def on_invitee_qualified_activation(
-    redis: Redis,
-    invitee_id: str,
-    *,
-    event_id: str | None = None,
-) -> None:
-    invitee = await get_json(redis, f"user:{invitee_id}") or {}
-    inviter_id = invitee.get("referred_by")
-    if not inviter_id:
-        return
-
-    inviter = await get_json(redis, f"user:{inviter_id}") or {}
-    incentive = inviter.get("referral_incentive") or "none"
-
-    from app.research.pipeline import emit_server_event
-
-    await emit_server_event(
-        redis,
-        inviter_id,
-        "referral.qualified_activation",
-        {
-            "invitee_id": invitee_id,
-            "referral_incentive": incentive,
-            "source_event_id": event_id,
-        },
-    )
-    await append_reward_entry(
-        redis,
-        inviter_id,
-        incentive_type=incentive,
-        trigger_event="referral.qualified_activation",
-        status="recorded",
-        props={"invitee_id": invitee_id},
-    )

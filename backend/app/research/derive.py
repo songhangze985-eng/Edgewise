@@ -153,7 +153,7 @@ def _position_to_role(position: str | None) -> str:
     return "其他"
 
 
-async def _recompute_qualified_activation(redis: Redis, user_id: str, event_id: str | None) -> None:
+async def _recompute_qualified_activation(redis: Redis, user_id: str, event_id: str | None) -> bool:
     auto = await get_auto_fields(redis, user_id)
     answered = auto.get("F2a") == 1 or auto.get("answered_before_feedback") == 1
     revision = auto.get("revision_action") in ("revised", "rejected_with_reason")
@@ -161,7 +161,6 @@ async def _recompute_qualified_activation(redis: Redis, user_id: str, event_id: 
     prev = auto.get("qualified_activation")
     if answered and viewed and revision and prev != 1:
         await set_auto_field(redis, user_id, "qualified_activation", 1, source_event_id=event_id)
-        from app.services.referral_reward_service import on_invitee_qualified_activation
         from app.services.task_stats_service import increment_task_stat
 
         entry_tag_raw = await get_auto_value_raw(redis, user_id, "entry_task_tag")
@@ -173,12 +172,13 @@ async def _recompute_qualified_activation(redis: Redis, user_id: str, event_id: 
             if isinstance(entry_tag, str) and entry_tag.strip():
                 await increment_task_stat(redis, entry_tag.strip(), "qualified_activation")
 
-        await on_invitee_qualified_activation(redis, user_id, event_id=event_id)
+        return True
     elif "qualified_activation" not in auto:
         await set_auto_field(redis, user_id, "qualified_activation", 0, source_event_id=event_id)
+    return False
 
 
-async def derive_on_event(
+async def derive_event_fields(
     redis: Redis,
     user_id: str,
     event: str,
@@ -186,7 +186,8 @@ async def derive_on_event(
     *,
     event_id: str | None = None,
     receipt_id: str | None = None,
-) -> None:
+) -> bool:
+    """Apply event fields and report a new qualified activation to the dispatcher."""
     user_data = await get_json(redis, f"user:{user_id}") or {}
     if event == "task_page.viewed":
         slug = props.get("slug") or props.get("task_id")
@@ -359,19 +360,19 @@ async def derive_on_event(
 
     elif event == "feedback.view":
         if props.get("assigned"):
-            return
+            return False
         await set_auto_field(redis, user_id, "feedback_viewed", 1, source_event_id=event_id)
-        await _recompute_qualified_activation(redis, user_id, event_id)
+        return await _recompute_qualified_activation(redis, user_id, event_id)
 
     elif event == "revision.feedback_shown":
         if props.get("assigned"):
-            return
+            return False
         await set_auto_field(redis, user_id, "feedback_viewed", 1, source_event_id=event_id)
-        await _recompute_qualified_activation(redis, user_id, event_id)
+        return await _recompute_qualified_activation(redis, user_id, event_id)
 
     elif event in ("answer.revise", "feedback.reject", "revision.submitted", "revision.decision"):
         if props.get("assigned"):
-            return
+            return False
         if event in ("answer.revise", "revision.submitted"):
             action = "revised"
         elif event == "feedback.reject":
@@ -389,11 +390,11 @@ async def derive_on_event(
         await set_auto_field(redis, user_id, "revision_action", action, source_event_id=event_id)
         await set_auto_field(redis, user_id, "F2c", action, source_event_id=event_id)
         await increment_auto_counter(redis, user_id, "revision_count", event_id)
-        await _recompute_qualified_activation(redis, user_id, event_id)
+        return await _recompute_qualified_activation(redis, user_id, event_id)
 
     elif event in ("interview.followup.answer", "revision.probe_answered"):
         if props.get("assigned"):
-            return
+            return False
         await increment_auto_counter(
             redis, user_id, "variant_followups_done", event_id, aliases=("F2d",), receipt_id=receipt_id,
         )
@@ -495,6 +496,7 @@ async def derive_on_event(
 
     elif event == "research.consent.withdrawn":
         await set_auto_field(redis, user_id, "consent_withdrawn", 1, source_event_id=event_id)
+    return False
 
 
 async def derive_daily_aggregates(redis: Redis, user_id: str) -> None:

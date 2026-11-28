@@ -6,7 +6,8 @@ from typing import Any
 from redis.asyncio import Redis
 
 from app.core.redis_client import get_json
-from app.research.derive import derive_on_event
+from app.research.derive import derive_event_fields
+from app.services.referral_reward_service import append_reward_entry
 from app.research.events import append_research_event, user_has_research_consent
 from app.research.survey_engine import handle_survey_trigger_event
 
@@ -52,7 +53,9 @@ async def on_research_event(
         "workshop.completed",
     ):
         if not skip_derivation:
-            await derive_on_event(redis, user_id, event, props, event_id=event_id, receipt_id=receipt_id)
+            newly_qualified = await derive_event_fields(redis, user_id, event, props, event_id=event_id, receipt_id=receipt_id)
+            if newly_qualified:
+                await _record_referral_activation(redis, user_id, event_id=event_id)
         if before_survey is not None and not await before_survey():
             return None
         await handle_survey_trigger_event(redis, user_id, event, props)
@@ -67,3 +70,37 @@ async def emit_server_event(
     props: dict[str, Any] | None = None,
 ) -> None:
     await on_research_event(redis, user_id, event, props=props or {})
+
+
+async def _record_referral_activation(
+    redis: Redis,
+    invitee_id: str,
+    *,
+    event_id: str | None = None,
+) -> None:
+    invitee = await get_json(redis, f"user:{invitee_id}") or {}
+    inviter_id = invitee.get("referred_by")
+    if not inviter_id:
+        return
+
+    inviter = await get_json(redis, f"user:{inviter_id}") or {}
+    incentive = inviter.get("referral_incentive") or "none"
+
+    await emit_server_event(
+        redis,
+        inviter_id,
+        "referral.qualified_activation",
+        {
+            "invitee_id": invitee_id,
+            "referral_incentive": incentive,
+            "source_event_id": event_id,
+        },
+    )
+    await append_reward_entry(
+        redis,
+        inviter_id,
+        incentive_type=incentive,
+        trigger_event="referral.qualified_activation",
+        status="recorded",
+        props={"invitee_id": invitee_id},
+    )

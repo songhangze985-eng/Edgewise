@@ -16,22 +16,21 @@ class TestArchitecture(unittest.TestCase):
             imports = set()
             graph[module] = imports
 
-            def collect(node, deferred=False):
+            def collect(node):
                 if isinstance(node, ast.ImportFrom):
                     base = resolve_name("." * node.level + (node.module or ""), package)
                     targets = [base, *(f"{base}.{alias.name}" for alias in node.names)]
                 elif isinstance(node, ast.Import):
                     targets = [alias.name for alias in node.names]
                 else:
-                    deferred = deferred or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                     for child in ast.iter_child_nodes(node):
-                        collect(child, deferred)
+                        collect(child)
                     return
                 for target in targets:
                     if module.startswith("app.services."):
                         self.assertFalse(target == "app.api" or target.startswith("app.api."),
                                          f"{module}:{node.lineno} imports {target}")
-                    if not deferred and target != module:
+                    if target != module:
                         imports.add(target)
 
             collect(ast.parse(source.read_text(encoding="utf-8")))
