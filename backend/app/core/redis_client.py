@@ -21,8 +21,10 @@ import random
 from typing import Any
 
 from redis.asyncio import Redis, from_url
+from redis.exceptions import WatchError
 
 from app.config import settings
+from app.core.index_store import QUESTIONS_LIST_CACHE_KEY, get_all_question_ids
 from app.core.mongo_client import mongo_store
 
 logger = logging.getLogger("edgewise.redis_cache")
@@ -31,7 +33,6 @@ redis_client: Redis | None = None
 
 NULL_SENTINEL = "__EDGEWISE_NULL_CACHE_SENTINEL__"
 NULL_SENTINEL_TTL = 30
-QUESTIONS_LIST_CACHE_KEY = "cache:questions:list_all"
 
 _CACHE_TELEMETRY: dict[str, int] = {
     "hits": 0,
@@ -159,6 +160,43 @@ async def get_json(redis: Redis, key: str) -> dict[str, Any] | None:
     # Cache null sentinel briefly to protect MongoDB from repeated lookups of missing IDs
     await _safe_redis_set(redis, key, NULL_SENTINEL, ex=NULL_SENTINEL_TTL)
     return None
+
+
+async def load_question_catalog(redis: Redis) -> list[dict]:
+    cached = await redis.get(QUESTIONS_LIST_CACHE_KEY)
+    if cached:
+        try:
+            rows = json.loads(cached)
+        except (ValueError, TypeError):
+            rows = None
+        if isinstance(rows, list) and rows:
+            _CACHE_TELEMETRY["hits"] += 1
+            return rows
+
+    _CACHE_TELEMETRY["misses"] += 1
+    async with redis.pipeline() as transaction:
+        await transaction.watch("questions:all")
+        ids = await get_all_question_ids(redis)
+        if not ids:
+            return []
+        keys = [f"question:{question_id}" for question_id in ids]
+        await transaction.watch(*keys)
+        questions = []
+        for key in keys:
+            question = await get_json(redis, key)
+            if question:
+                questions.append(question)
+        questions.sort(key=lambda item: item["id"])
+        if questions:
+            transaction.multi()
+            transaction.set(QUESTIONS_LIST_CACHE_KEY, json.dumps(questions, ensure_ascii=False), ex=3600)
+            try:
+                await transaction.execute()
+            except WatchError:
+                # A concurrent edit or cache backfill changed the source during assembly.
+                # Serve this read without publishing it as the next reader's snapshot.
+                pass
+        return questions
 
 
 async def invalidate_cache_key(redis: Redis, key: str) -> None:

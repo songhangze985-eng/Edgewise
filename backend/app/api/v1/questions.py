@@ -8,15 +8,9 @@ from redis.asyncio import Redis
 
 from app.api.deps import get_current_admin, get_current_user, get_redis
 from app.api.uploads import read_upload_bytes
-from app.core.index_store import get_all_question_ids, index_add_question_id
+from app.core.index_store import index_add_question_id
 from app.core.mongo_client import mongo_store
-from app.core.redis_client import (
-    QUESTIONS_LIST_CACHE_KEY,
-    _CACHE_TELEMETRY,
-    _safe_redis_set,
-    get_json,
-    set_json,
-)
+from app.core.redis_client import get_json, load_question_catalog, set_json
 from app.models.schemas import (
     QuestionCreate,
     QuestionRelatedItem,
@@ -33,36 +27,6 @@ from app.services.question_text_parse import parse_questions_from_text
 router = APIRouter(prefix="/questions", tags=["questions"])
 
 
-async def _load_all_questions(redis: Redis) -> list[dict]:
-    cached_raw = await redis.get(QUESTIONS_LIST_CACHE_KEY)
-    if cached_raw:
-        try:
-            parsed = json.loads(cached_raw)
-            if isinstance(parsed, list) and parsed:
-                _CACHE_TELEMETRY["hits"] += 1
-                return parsed
-        except Exception:
-            pass
-
-    _CACHE_TELEMETRY["misses"] += 1
-    question_ids = await get_all_question_ids(redis)
-    questions: list[dict] = []
-    for question_id in question_ids:
-        question = await get_json(redis, f"question:{question_id}")
-        if question:
-            questions.append(question)
-
-    questions.sort(key=lambda item: item["id"])
-    if questions:
-        await _safe_redis_set(
-            redis,
-            QUESTIONS_LIST_CACHE_KEY,
-            json.dumps(questions, ensure_ascii=False),
-            ex=3600,
-        )
-    return questions
-
-
 @router.get("", response_model=list[QuestionResponse])
 async def list_questions(
     category: str | None = Query(default=None),
@@ -72,7 +36,7 @@ async def list_questions(
     redis: Redis = Depends(get_redis),
     current_user: UserInDB = Depends(get_current_user),
 ) -> list[QuestionResponse]:
-    questions = await _load_all_questions(redis)
+    questions = await load_question_catalog(redis)
     filtered: list[dict] = []
     for question in questions:
         qtype = question.get("type") or "professional"
@@ -126,7 +90,7 @@ async def upload_questions_file(
             detail="未能从文本中识别题目，请使用编号列表、Q 开头行或空行分隔题目",
         )
 
-    existing_questions = await _load_all_questions(redis)
+    existing_questions = await load_question_catalog(redis)
     imported: list[QuestionUploadItem] = []
 
     for payload in parsed_payloads:
@@ -172,7 +136,7 @@ async def get_question(
             detail="Question not found",
         )
     if not question.get("related"):
-        all_questions = await _load_all_questions(redis)
+        all_questions = await load_question_catalog(redis)
         question["related"] = [
             QuestionRelatedItem.model_validate(item).model_dump()
             for item in build_question_record(question, existing_questions=all_questions)["related"]

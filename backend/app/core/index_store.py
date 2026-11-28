@@ -14,6 +14,8 @@ from redis.asyncio import Redis
 
 from app.core.mongo_client import mongo_store
 
+QUESTIONS_LIST_CACHE_KEY = "cache:questions:list_all"
+
 
 async def _safe_sadd(redis: Redis, key: str, *values: str) -> None:
     if values and hasattr(redis, "sadd"):
@@ -188,6 +190,7 @@ async def get_user_session_ids(
 
 async def index_add_question_id(redis: Redis, question_id: str) -> None:
     await _safe_sadd(redis, "questions:all", question_id)
+    await redis.delete(QUESTIONS_LIST_CACHE_KEY)
     await mongo_store.update_nested_fields(
         "questions:all",
         nested_attr="members",
@@ -197,6 +200,7 @@ async def index_add_question_id(redis: Redis, question_id: str) -> None:
 
 async def index_remove_question_id(redis: Redis, question_id: str) -> None:
     await _safe_srem(redis, "questions:all", question_id)
+    await redis.delete(QUESTIONS_LIST_CACHE_KEY)
     idx_doc = await mongo_store.find_by_cache_key("questions:all")
     if idx_doc and isinstance(idx_doc.get("members"), dict) and question_id in idx_doc["members"]:
         members = dict(idx_doc["members"])
