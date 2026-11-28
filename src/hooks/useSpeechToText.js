@@ -1,10 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { createBrowserSpeechRecognizer } from '../utils/browserSpeech.js'
 import { isWebSpeechAvailable } from '../utils/device'
-
-function getSpeechRecognitionCtor() {
-  if (typeof window === 'undefined') return null
-  return window.SpeechRecognition || window.webkitSpeechRecognition || null
-}
 
 /**
  * Browser Speech-to-Text hook using the native Web Speech API.
@@ -21,49 +17,25 @@ export default function useSpeechToText({ lang = 'zh-CN', onTranscript, onFinalC
   }, [])
 
   const start = useCallback(() => {
-    const Ctor = getSpeechRecognitionCtor()
-    if (!Ctor) return false
-
+    const recognition = createBrowserSpeechRecognizer({
+      lang,
+      onFinalChunk,
+      onResult({ finalChunk, interimChunk }) {
+        finalRef.current += finalChunk
+        onTranscript?.(finalRef.current + interimChunk)
+      },
+      onError() {
+        onError?.()
+        setListening(false)
+      },
+      onEnd: () => setListening(false),
+    })
+    if (!recognition) return false
     finalRef.current = ''
-    const recognition = new Ctor()
-    recognition.lang = lang
-    recognition.continuous = true
-    recognition.interimResults = true
-
-    recognition.onresult = (event) => {
-      let interim = ''
-      for (let i = event.resultIndex; i < event.results.length; i += 1) {
-        const piece = event.results[i][0]?.transcript ?? ''
-        if (event.results[i].isFinal) {
-          finalRef.current += piece
-          if (piece.trim()) {
-            onFinalChunk?.(piece)
-          }
-        } else {
-          interim += piece
-        }
-      }
-      onTranscript?.(finalRef.current + interim)
-    }
-
-    recognition.onerror = () => {
-      onError?.()
-      setListening(false)
-    }
-
-    recognition.onend = () => {
-      setListening(false)
-    }
-
     recognitionRef.current = recognition
-    try {
-      recognition.start()
-      setListening(true)
-      return true
-    } catch {
-      setListening(false)
-      return false
-    }
+    const started = recognition.start()
+    setListening(started)
+    return started
   }, [lang, onError, onFinalChunk, onTranscript])
 
   const toggle = useCallback(() => {

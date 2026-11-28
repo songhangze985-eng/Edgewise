@@ -28,7 +28,8 @@ import { trackResearchEvent } from '../../research/track'
 import KeyboardShortcutsHelp from '../../components/a11y/KeyboardShortcutsHelp'
 import { useCountdownAnnouncer } from '../../hooks/useCountdownAnnouncer'
 import { useRoomKeyboardShortcuts } from '../../hooks/useRoomKeyboardShortcuts'
-import { createBrowserSpeechRecognizer, isBrowserSttSupported } from '../../api/stt'
+import { createBrowserSpeechRecognizer } from '../../utils/browserSpeech.js'
+import { isWebSpeechAvailable } from '../../utils/device.js'
 import {
   AGENTS,
   CLAIMABLE_IDENTITIES,
@@ -2213,7 +2214,7 @@ export default function LGDRoom() {
       setIsVoiceListening(false)
       return
     }
-    if (!isBrowserSttSupported()) {
+    if (!isWebSpeechAvailable()) {
       showToast('当前浏览器未开启语音识别，请直接输入或点击抢答', 'info')
       return
     }

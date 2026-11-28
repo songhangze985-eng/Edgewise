@@ -1,3 +1,5 @@
+import { isWebSpeechAvailable, isWeChatBrowser } from './device.js'
+
 export const INTERVIEW_LANG_ZH = 'zh-CN'
 export const INTERVIEW_LANG_EN = 'en-US'
 
@@ -15,8 +17,5 @@ export function isEnglishInterviewLang(lang) {
 export function shouldWarnEnglishStt(interviewLang) {
   if (!isEnglishInterviewLang(interviewLang)) return false
   if (typeof window === 'undefined') return false
-  const Ctor = window.SpeechRecognition || window.webkitSpeechRecognition
-  if (!Ctor) return true
-  if (/MicroMessenger/i.test(navigator.userAgent || '')) return true
-  return false
+  return !isWebSpeechAvailable() || isWeChatBrowser()
 }

@@ -116,3 +116,7 @@ auto_fields 封装同意周期键、Redis 旧值与 Mongo 文档合并、计数 
 ### 跨端实验配置
 
 七个按实验臂锁定的功能开关存于 research/experiment_features.json。Python 随 app 资源读取，Vite 构建时打包进浏览器；沿用两端 FORCED_BY_ARM 接口。无需运行时请求或同步生成副本。四个实验臂与未分组行为在迁移前后通过矩阵测试。生产构建及 test:all 通过。
+
+### 浏览器语音识别
+
+群面、单面、编程与挑战通过 browserSpeech 管理识别器。device 统一选择原生或 webkit 构造器，React hook 管理累计文本和界面状态。适配器保留每个非空最终片段的回调，以及整批最终和临时文本。生产构建和 test:all 通过；用浏览器接口替身验证了 resultIndex、空白片段和多结果顺序，尚未实测物理麦克风。
