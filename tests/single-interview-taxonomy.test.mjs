@@ -21,6 +21,18 @@ describe('Single Interview 60/40 Taxonomy & Context Handoff (lgd_report.json + r
     assert.ok(REVERSE_QA_STRATEGIC_PRESETS.length >= 3)
   })
 
+  it('preserves first-match precedence and offline-specific terms', () => {
+    for (const [title, expected] of [
+      ['群面 MVP', 'lgd_cross_stage'],
+      ['MVP 费米', 'fermi_estimation'],
+      ['Devil', 'stress_rebuttal'],
+      ['具体独立负责', 'project_deep_dive'],
+      ['市场规模估算', 'domain_knowledge'],
+    ]) {
+      assert.equal(classifySingleInterviewQuestion(title).taxonomy_subtype, expected)
+    }
+  })
+
   it('classifies all 9 standard and non-standard question archetypes accurately', () => {
     const s1 = classifySingleInterviewQuestion('用 2 分钟介绍一下你自己，重点讲讲和这个岗位最相关的经历。')
     assert.strictEqual(s1.taxonomy_class, 'standard')

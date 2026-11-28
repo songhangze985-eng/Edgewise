@@ -82,6 +82,13 @@ def get_single_interview_taxonomy_catalog() -> dict[str, Any]:
 # ============================================================================
 
 
+_CLASSIFICATION_RULES = [
+    (rule, re.compile("|".join(filter(None, (rule["pattern"], rule.get("server_pattern")))),
+                      re.IGNORECASE if rule.get("ignore_case") else 0))
+    for rule in json.loads(_CATALOG_PATH.with_name("interview_classification.json").read_text(encoding="utf-8"))
+]
+
+
 def classify_single_interview_question(
     title: str,
     *,
@@ -98,31 +105,9 @@ def classify_single_interview_question(
     cat = (category or "").strip()
     qt = (qtype or "").strip()
 
-    # Non-standard detection first
-    if re.search(r"无领导小组|群面|3\s*号|5\s*号|刚才在.*讨论里|为什么没有坚持|妥协了", t):
-        return _build_annotation_from_spec(ALL_TAXONOMY_SUBTYPES["lgd_cross_stage"])
-    if re.search(r"估算一下|费米|每天有多少人|多少家|市场规模估算|Fermi", t, re.IGNORECASE):
-        return _build_annotation_from_spec(ALL_TAXONOMY_SUBTYPES["fermi_estimation"])
-    if re.search(r"伪需求|通用大模型加个\s*Prompt|壁垒在哪里|有什么商业价值|突然打断|完全不同意你", t, re.IGNORECASE) or cat == "压力题":
-        return _build_annotation_from_spec(ALL_TAXONOMY_SUBTYPES["stress_rebuttal"])
-    if re.search(r"假设现在老板让你|2\s*周内上线|MVP|最小可行性产品|冷启动前\s*1000", t, re.IGNORECASE) or cat == "案例分析":
-        return _build_annotation_from_spec(ALL_TAXONOMY_SUBTYPES["case_scenario"])
-    if re.search(r"有什么想问我的|反问环节|你有什么问题问我", t):
-        return _build_annotation_from_spec(ALL_TAXONOMY_SUBTYPES["reverse_qa"])
-
-    # Standard detection (60%)
-    if re.search(r"介绍一下你自己|自我介绍|为什么想来我们团队|为什么选择应聘|求职动机", t):
-        return _build_annotation_from_spec(ALL_TAXONOMY_SUBTYPES["opening_motivation"])
-    if (
-        qt == "resume_specific"
-        or re.search(r"简历里写|做过一个|具体负责哪一块|最大的技术或交互卡点|你在里面具体负责|主导的项目", t)
-    ):
-        return _build_annotation_from_spec(ALL_TAXONOMY_SUBTYPES["project_deep_dive"])
-    if (
-        re.search(r"意见严重不一致|最失败的项目|解决冲突|复盘一下原因|跨部门推动", t)
-        or cat == "行为题"
-    ):
-        return _build_annotation_from_spec(ALL_TAXONOMY_SUBTYPES["behavioral"])
+    for rule, pattern in _CLASSIFICATION_RULES:
+        if pattern.search(t) or rule.get("category") == cat or rule.get("question_type") == qt:
+            return _build_annotation_from_spec(ALL_TAXONOMY_SUBTYPES[rule["subtype"]])
 
     return _build_annotation_from_spec(ALL_TAXONOMY_SUBTYPES["domain_knowledge"])
 

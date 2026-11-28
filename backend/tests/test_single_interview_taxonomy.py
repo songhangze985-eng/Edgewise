@@ -27,6 +27,17 @@ class SingleInterviewTaxonomyTests(unittest.TestCase):
         self.assertEqual(std_weight, 60)
         self.assertEqual(non_std_weight, 40)
 
+    def test_classification_priority_and_server_terms(self):
+        for title, expected in [
+            ("群面 MVP", "lgd_cross_stage"),
+            ("MVP 费米", "fermi_estimation"),
+            ("市场规模估算", "fermi_estimation"),
+            ("跨部门推动", "behavioral"),
+            ("Devil", "domain_knowledge"),
+        ]:
+            with self.subTest(title=title):
+                self.assertEqual(classify_single_interview_question(title)["taxonomy_subtype"], expected)
+
     def test_question_classification_across_all_nine_subtypes(self):
         c1 = classify_single_interview_question("用 2 分钟介绍一下你自己，重点讲讲和这个岗位最相关的经历。")
         self.assertEqual(c1["taxonomy_class"], "standard")

@@ -1,0 +1,48 @@
+[
+  {
+    "subtype": "lgd_cross_stage",
+    "pattern": "无领导小组|群面|3\\s*号|5\\s*号|刚才在.*讨论里|为什么没有坚持|妥协了"
+  },
+  {
+    "subtype": "fermi_estimation",
+    "pattern": "估算一下|费米|每天有多少人|多少家|Fermi",
+    "ignore_case": true,
+    "server_pattern": "市场规模估算"
+  },
+  {
+    "subtype": "stress_rebuttal",
+    "pattern": "伪需求|通用大模型加个\\s*Prompt|壁垒在哪里|有什么商业价值|突然打断",
+    "ignore_case": true,
+    "browser_pattern": "Devil",
+    "server_pattern": "完全不同意你",
+    "category": "压力题"
+  },
+  {
+    "subtype": "case_scenario",
+    "pattern": "假设现在老板让你|2\\s*周内上线|MVP|最小可行性产品|冷启动前\\s*1000",
+    "ignore_case": true,
+    "category": "案例分析"
+  },
+  {
+    "subtype": "reverse_qa",
+    "pattern": "有什么想问我的|反问环节",
+    "server_pattern": "你有什么问题问我"
+  },
+  {
+    "subtype": "opening_motivation",
+    "pattern": "介绍一下你自己|自我介绍|为什么想来我们团队|为什么选择应聘|求职动机"
+  },
+  {
+    "subtype": "project_deep_dive",
+    "pattern": "简历里写|做过一个|具体负责哪一块|最大的技术或交互卡点|主导的项目",
+    "browser_pattern": "具体独立负责",
+    "server_pattern": "你在里面具体负责",
+    "question_type": "resume_specific"
+  },
+  {
+    "subtype": "behavioral",
+    "pattern": "意见严重不一致|最失败的项目|解决冲突|复盘一下原因",
+    "server_pattern": "跨部门推动",
+    "category": "行为题"
+  }
+]

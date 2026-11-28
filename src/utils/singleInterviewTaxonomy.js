@@ -19,6 +19,13 @@
 
 import catalog from '../../backend/app/data/single_interview_taxonomy.json' with { type: 'json' }
 
+import rules from '../../backend/app/data/interview_classification.json' with { type: 'json' }
+
+const classificationRules = rules.map(rule => ({
+  ...rule,
+  titlePattern: new RegExp([rule.pattern, rule.browser_pattern].filter(Boolean).join('|'), rule.ignore_case ? 'i' : ''),
+}))
+
 export const LGD_REPORT_HANDOFF_STORAGE_KEY = 'edgewise.context_handoff.lgd_report.v1'
 
 function lobbyTypes(group) {
@@ -65,32 +72,10 @@ export function classifySingleInterviewQuestion(title = '', qMeta = null) {
   const qtype = String(qMeta?.type || '').trim()
   const category = String(qMeta?.category || '').trim()
 
-  if (/无领导小组|群面|3\s*号|5\s*号|刚才在.*讨论里|为什么没有坚持|妥协了/.test(t)) {
-    return buildTaxonomyMeta(ALL_SUBTYPE_MAP.lgd_cross_stage)
-  }
-  if (/估算一下|费米|每天有多少人|多少家|Fermi/i.test(t)) {
-    return buildTaxonomyMeta(ALL_SUBTYPE_MAP.fermi_estimation)
-  }
-  if (/伪需求|通用大模型加个\s*Prompt|壁垒在哪里|有什么商业价值|突然打断|Devil/i.test(t) || category === '压力题') {
-    return buildTaxonomyMeta(ALL_SUBTYPE_MAP.stress_rebuttal)
-  }
-  if (/假设现在老板让你|2\s*周内上线|MVP|最小可行性产品|冷启动前\s*1000/i.test(t) || category === '案例分析') {
-    return buildTaxonomyMeta(ALL_SUBTYPE_MAP.case_scenario)
-  }
-  if (/有什么想问我的|反问环节/.test(t)) {
-    return buildTaxonomyMeta(ALL_SUBTYPE_MAP.reverse_qa)
-  }
-  if (/介绍一下你自己|自我介绍|为什么想来我们团队|为什么选择应聘|求职动机/.test(t)) {
-    return buildTaxonomyMeta(ALL_SUBTYPE_MAP.opening_motivation)
-  }
-  if (
-    qtype === 'resume_specific' ||
-    /简历里写|做过一个|具体负责哪一块|具体独立负责|最大的技术或交互卡点|主导的项目/.test(t)
-  ) {
-    return buildTaxonomyMeta(ALL_SUBTYPE_MAP.project_deep_dive)
-  }
-  if (/意见严重不一致|最失败的项目|解决冲突|复盘一下原因/.test(t) || category === '行为题') {
-    return buildTaxonomyMeta(ALL_SUBTYPE_MAP.behavioral)
+  for (const rule of classificationRules) {
+    if (rule.titlePattern.test(t) || rule.category === category || rule.question_type === qtype) {
+      return buildTaxonomyMeta(ALL_SUBTYPE_MAP[rule.subtype])
+    }
   }
   return buildTaxonomyMeta(ALL_SUBTYPE_MAP.domain_knowledge)
 }
