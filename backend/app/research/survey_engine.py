@@ -14,7 +14,7 @@ from redis.asyncio import Redis
 from app.core.index_store import get_user_session_ids
 from app.core.mongo_client import mongo_store
 from app.core.redis_client import get_json
-from app.research.derive import get_auto_fields
+from app.research.auto_fields import get_auto_fields
 from app.research.events import append_research_event, completed_research_practice_at, user_has_research_consent
 from app.research.keys import (
     SURVEY_ITEMS_VERSION,

@@ -670,7 +670,7 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
             check_snapshot_restore(root, env, api_port, admin_token, admin_id, browser_user["id"])
             print("PASS: Redis RDB and MongoDB BSON restore preserved research events, metric provenance and survey answers")
             from app.core.redis_client import set_json
-            from app.research.derive import get_auto_fields, get_auto_metadata, set_auto_field
+            from app.research.auto_fields import get_auto_fields, get_auto_metadata, set_auto_field
             from app.research.client_events import ingest_client_events
             from app.research.events import append_research_event, read_event_stream
             from app.research.keys import auto_hash_key, auto_meta_key, event_stream_key, survey_hash_key

@@ -28,7 +28,7 @@ from app.models.schemas import (
 )
 from app.research.admin_stats.privacy import export_user_pseudonym
 from app.research.blind_review import enqueue_posttest_for_blind_review, get_posttest_review_export
-from app.research.derive import set_auto_field
+from app.research.auto_fields import set_auto_field
 from app.research.events import current_cycle_posttest_dates
 from app.research.pipeline import emit_server_event
 from app.research.survey_engine import clear_survey_on_withdraw

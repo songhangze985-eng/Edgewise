@@ -8,7 +8,7 @@ from redis.asyncio import Redis
 
 from app.core.index_store import get_user_session_ids
 from app.core.redis_client import get_json
-from app.research.derive import get_auto_value_raw
+from app.research.auto_fields import get_auto_value_raw
 
 # Fixed threshold — not configurable per org or via API.
 AGGREGATE_MIN_GROUP_SIZE = 5

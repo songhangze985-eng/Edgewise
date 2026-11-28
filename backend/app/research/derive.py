@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -9,8 +8,15 @@ from redis.asyncio import Redis
 
 from app.core.index_store import get_user_session_ids
 from app.core.redis_client import get_json
-from app.core.mongo_client import mongo_store
-from app.research.keys import RULE_VERSION, auto_hash_key, auto_meta_key
+from app.research.keys import RULE_VERSION
+from app.research.auto_fields import (
+    counter_fields_match_event,
+    get_auto_fields,
+    get_auto_snapshot,
+    get_auto_value_raw,
+    increment_auto_counter,
+    set_auto_field,
+)
 from app.research.events import (
     completed_research_practice_at,
     current_cycle_posttest_dates,
@@ -30,10 +36,6 @@ POSITION_TO_ROLE = {
 }
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def _session_counts_toward_activation(metadata: dict[str, Any]) -> bool:
     if metadata.get("counts_toward_activation") is False:
         return False
@@ -43,130 +45,6 @@ def _session_counts_toward_activation(metadata: dict[str, Any]) -> bool:
     if source in {"experiment_assigned_practice", "research_posttest"}:
         return False
     return metadata.get("counts_toward_activation", True) is not False
-
-
-async def _auto_storage_id(redis: Redis, user_id: str) -> str:
-    user = await get_json(redis, f"user:{user_id}") or {}
-    consent = user.get("research_consent") or {}
-    if consent.get("had_declined"):
-        cycle = consent.get("accepted_at") or "unknown"
-        digest = hashlib.sha256(cycle.encode()).hexdigest()
-        return f"{user_id}:cycle:{digest}"
-    return user_id
-
-
-async def get_auto_value_raw(redis: Redis, user_id: str, field: str) -> str | None:
-    storage_id = await _auto_storage_id(redis, user_id)
-    key = auto_hash_key(storage_id)
-    doc = await mongo_store.find_by_cache_key(key)
-    fields = (doc or {}).get("fields") or {}
-    if field in fields:
-        value = fields[field]
-        return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-    return await redis.hget(key, field)
-
-
-async def set_auto_field(
-    redis: Redis,
-    user_id: str,
-    field: str,
-    value: Any,
-    *,
-    source_event_id: str | None = None,
-) -> None:
-    storage_id = await _auto_storage_id(redis, user_id)
-    key, meta_key = auto_hash_key(storage_id), auto_meta_key(storage_id)
-    serialized = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
-    meta = {
-        "computed_at": _now_iso(),
-        "rule_version": RULE_VERSION,
-        "source_event_id": source_event_id,
-    }
-    await mongo_store.update_nested_fields(
-        key, nested_attr="fields", updates={field: value},
-        base_fields={"user_id": user_id, "doc_type": "research_auto", f"metadata.{field}": meta},
-    )
-    await redis.hset(key, field, serialized)
-    await redis.hset(meta_key, field, json.dumps(meta, ensure_ascii=False))
-
-
-async def _increment_auto_counter(
-    redis: Redis, user_id: str, field: str, source_event_id: str | None, *,
-    aliases: tuple[str, ...] = (), receipt_id: str | None = None,
-) -> None:
-    storage_id = await _auto_storage_id(redis, user_id)
-    key, meta_key = auto_hash_key(storage_id), auto_meta_key(storage_id)
-    collection = mongo_store.collection("surveys")
-    path = f"fields.{field}"
-    names = (field, *aliases)
-    while True:
-        doc = await collection.find_one({"_id": key})
-        if doc is None:
-            await collection.insert_if_absent(key, {
-                "_cache_key": key, "_collection": "surveys", "user_id": user_id, "doc_type": "research_auto",
-            })
-            continue
-        fields = doc.get("fields") or {}
-        if field in fields:
-            baseline = fields[field]
-            expected = baseline
-        else:
-            raw = await redis.hget(key, field)
-            baseline = json.loads(raw) if raw else 0
-            expected = {"$exists": False}
-        previous = (doc.get("_counter_receipts") or {}).get(field)
-        if previous:
-            # Preserve the previous increment before replacing its last-source metadata.
-            await mongo_store.collection("system_indexes").update_one(
-                {
-                    "_id": previous["receipt_id"], "doc_type": "research_event_receipt",
-                    "event_id": previous["event_id"], "status": "processing", "phase": "dispatching",
-                },
-                {"$set": {"counter_saved": True}},
-                upsert=False,
-            )
-        count = int(baseline or 0) + 1
-        meta = {"computed_at": _now_iso(), "rule_version": RULE_VERSION, "source_event_id": source_event_id}
-        updates = {f"fields.{name}": count for name in names}
-        updates.update({f"metadata.{name}": meta for name in names})
-        updates[f"_counter_receipts.{field}"] = (
-            {"receipt_id": receipt_id, "event_id": source_event_id} if receipt_id else None
-        )
-        result = await collection.update_one({"_id": key, path: expected}, {"$set": updates}, upsert=False)
-        if result["matched_count"]:
-            break
-
-    serialized_meta = json.dumps(meta, ensure_ascii=False)
-    for name in names:
-        await redis.hset(key, name, str(count))
-        await redis.hset(meta_key, name, serialized_meta)
-
-
-async def _legacy_auto_cache(redis: Redis, key: str) -> dict[str, Any]:
-    raw = await redis.hgetall(key)
-    result = {}
-    for field, value in raw.items():
-        try:
-            result[field] = json.loads(value)
-        except (json.JSONDecodeError, TypeError):
-            result[field] = value
-    return result
-
-
-async def _read_auto_hash(redis: Redis, key: str) -> dict[str, Any]:
-    doc = await mongo_store.find_by_cache_key(key) or {}
-    return {**(await _legacy_auto_cache(redis, key)), **(doc.get("fields") or {})}
-
-
-async def get_auto_fields(redis: Redis, user_id: str) -> dict[str, Any]:
-    return await _read_auto_hash(redis, auto_hash_key(await _auto_storage_id(redis, user_id)))
-
-
-async def get_auto_metadata(redis: Redis, user_id: str) -> dict[str, Any]:
-    storage_id = await _auto_storage_id(redis, user_id)
-    doc = await mongo_store.find_by_cache_key(auto_hash_key(storage_id)) or {}
-    old = await _read_auto_hash(redis, auto_meta_key(storage_id))
-    return {**old, **(doc.get("metadata") or {})}
 
 
 # These events have one counter update and no other derivation side effects.
@@ -187,15 +65,7 @@ async def counter_derivation_is_saved(redis: Redis, user_id: str, event: str, ev
     names = _RECOVERABLE_COUNTER_FIELDS.get(event)
     if not names:
         return False
-    key = auto_hash_key(await _auto_storage_id(redis, user_id))
-    doc = await mongo_store.find_by_cache_key(key) or {}
-    fields = doc.get("fields") or {}
-    metadata = doc.get("metadata") or {}
-    count = fields.get(names[0])
-    return type(count) is int and all(
-        fields.get(name) == count and (metadata.get(name) or {}).get("source_event_id") == event_id
-        for name in names
-    )
+    return await counter_fields_match_event(redis, user_id, names, event_id)
 
 
 def _parse_ts(ts: str | None) -> datetime | None:
@@ -453,13 +323,13 @@ async def derive_on_event(
 
     elif event == "nav.change":
         if props.get("reselect") is True:
-            await _increment_auto_counter(
+            await increment_auto_counter(
                 redis, user_id, "entry_reselect_count", event_id, aliases=("C3-auto",), receipt_id=receipt_id,
             )
 
     elif event == "agent.message.user":
         if props.get("before_first_practice") is True:
-            await _increment_auto_counter(redis, user_id, "agent_repeat_explain", event_id, receipt_id=receipt_id)
+            await increment_auto_counter(redis, user_id, "agent_repeat_explain", event_id, receipt_id=receipt_id)
 
     elif event == "agent.reply":
         if props.get("is_first") is True:
@@ -528,13 +398,13 @@ async def derive_on_event(
             action = "none"
         await set_auto_field(redis, user_id, "revision_action", action, source_event_id=event_id)
         await set_auto_field(redis, user_id, "F2c", action, source_event_id=event_id)
-        await _increment_auto_counter(redis, user_id, "revision_count", event_id)
+        await increment_auto_counter(redis, user_id, "revision_count", event_id)
         await _recompute_qualified_activation(redis, user_id, event_id)
 
     elif event in ("interview.followup.answer", "revision.probe_answered"):
         if props.get("assigned"):
             return
-        await _increment_auto_counter(
+        await increment_auto_counter(
             redis, user_id, "variant_followups_done", event_id, aliases=("F2d",), receipt_id=receipt_id,
         )
 
@@ -573,7 +443,7 @@ async def derive_on_event(
             )
 
     elif event == "form.field.refill":
-        await _increment_auto_counter(redis, user_id, "F4c", event_id, aliases=("redundant_steps",), receipt_id=receipt_id)
+        await increment_auto_counter(redis, user_id, "F4c", event_id, aliases=("redundant_steps",), receipt_id=receipt_id)
 
     elif event == "share.click":
         share_type = props.get("share_type") or props.get("object") or "none"
@@ -585,7 +455,7 @@ async def derive_on_event(
             await set_auto_field(redis, user_id, "share_card_with_excerpt", 1, source_event_id=event_id)
 
     elif event == "share.card_opened":
-        await _increment_auto_counter(redis, user_id, "share_card_opens", event_id, receipt_id=receipt_id)
+        await increment_auto_counter(redis, user_id, "share_card_opens", event_id, receipt_id=receipt_id)
 
     elif event == "share.probe_started":
         await set_auto_field(redis, user_id, "share_probe_started", 1, source_event_id=event_id)
@@ -597,18 +467,18 @@ async def derive_on_event(
         await set_auto_field(redis, user_id, "pair_answer_submitted", 1, source_event_id=event_id)
 
     elif event == "referral.qualified_activation":
-        await _increment_auto_counter(redis, user_id, "referral_qualified_invitees", event_id)
+        await increment_auto_counter(redis, user_id, "referral_qualified_invitees", event_id)
 
     elif event in ("referral.link.create", "referral.link.send"):
-        await _increment_auto_counter(redis, user_id, "G7", event_id, aliases=("invites_sent",), receipt_id=receipt_id)
+        await increment_auto_counter(redis, user_id, "G7", event_id, aliases=("invites_sent",), receipt_id=receipt_id)
 
     elif event == "referral.bound":
         inviter_id = props.get("inviter_id")
         if inviter_id:
-            await _increment_auto_counter(redis, inviter_id, "invitees_registered", event_id)
+            await increment_auto_counter(redis, inviter_id, "invitees_registered", event_id)
 
     elif event == "stt.error":
-        await _increment_auto_counter(redis, user_id, "H-tech", event_id, aliases=("tech_error_count",), receipt_id=receipt_id)
+        await increment_auto_counter(redis, user_id, "H-tech", event_id, aliases=("tech_error_count",), receipt_id=receipt_id)
 
     elif event == "interview.complete":
         session_id = props.get("session_id")
@@ -751,11 +621,7 @@ def _summarize_referral_edges(edges: list[dict[str, Any]] | None) -> dict[str, i
 async def get_report_auto_fields(
     redis: Redis, user_id: str, user_data: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
-    storage_id = await _auto_storage_id(redis, user_id)
-    key = auto_hash_key(storage_id)
-    doc = await mongo_store.find_by_cache_key(key) or {}
-    auto = {**(await _legacy_auto_cache(redis, key)), **(doc.get("fields") or {})}
-    meta = {**(await _read_auto_hash(redis, auto_meta_key(storage_id))), **(doc.get("metadata") or {})}
+    auto, meta = await get_auto_snapshot(redis, user_id)
     auto.pop("voluntary_activation_14d", None)
     meta.pop("voluntary_activation_14d", None)
     if not current_cycle_posttest_dates(user_data)["posttest_completed_at"]:

@@ -13,7 +13,7 @@ from redis.asyncio import Redis
 from app.core.redis_client import get_json
 from app.core.mongo_client import mongo_store, key_to_collection_and_id
 from app.research.keys import blind_pool_key
-from app.research.derive import get_auto_fields, get_auto_value_raw, set_auto_field
+from app.research.auto_fields import get_auto_fields, get_auto_value_raw, set_auto_field
 from app.research.events import user_has_research_consent
 
 BLIND_RUBRIC = (

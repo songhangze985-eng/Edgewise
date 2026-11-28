@@ -19,7 +19,8 @@ from app.core.migration import migrate_redis_to_mongo
 from app.core.redis_client import set_json
 from app.core.index_store import get_all_user_ids, get_user_session_ids, index_add_user_session, index_user_registration
 from app.models.schemas import ResearchEventsBatch
-from app.research.derive import derive_daily_aggregates, derive_on_event, get_auto_fields, get_auto_metadata, set_auto_field
+from app.research.auto_fields import get_auto_fields, get_auto_metadata, set_auto_field
+from app.research.derive import derive_daily_aggregates, derive_on_event
 from app.research.admin_stats.loader import aggregate_trigger_rows, load_cohort, load_user_timeline, summarize_event_identifiers
 from app.research.admin_stats.metrics import compute_overview, compute_passive
 from app.research.admin_stats.experiment import four_cell_means, manipulation_checks

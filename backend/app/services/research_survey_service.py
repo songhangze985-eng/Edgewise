@@ -17,7 +17,8 @@ from app.core.mongo_client import mongo_store
 from app.core.redis_client import get_json
 from app.models.schemas import ResearchSurveyContext, UserInDB
 from app.research.admin_stats.privacy import export_user_pseudonym
-from app.research.derive import derive_daily_aggregates, get_auto_metadata, get_report_auto_fields
+from app.research.auto_fields import get_auto_metadata
+from app.research.derive import derive_daily_aggregates, get_report_auto_fields
 from app.research.client_events import ingest_client_events
 from app.research.events import current_cycle_posttest_dates, event_times_in_consent_cycle, get_survey_offer, user_has_research_consent
 from app.research.keys import RULE_VERSION, SURVEY_ITEMS_VERSION
