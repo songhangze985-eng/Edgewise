@@ -34,7 +34,7 @@ function mapUser(user) {
   }
 }
 
-function ownsSession(token) {
+export function ownsSession(token) {
   return useAuthStore.getState().accessToken === token && readPersistedToken() === token
 }
 

@@ -386,12 +386,8 @@ const useLgdStore = create((set, get) => ({
     }))
   },
 
-  setScore(score) {
-    set({ score })
-  },
-
-  setLgdMetrics(metrics) {
-    set({ lgdMetrics: metrics })
+  completeRoom(score) {
+    set({ score, lgdMetrics: score.lgd_metrics, phase: 'completed', remainingSeconds: 0 })
   },
 
   setSeatState(seatId, uiState) {

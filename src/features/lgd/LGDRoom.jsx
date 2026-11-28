@@ -22,7 +22,7 @@ import { showToast } from '../../stores/toastStore'
 import ResearchFollowupCard from '../../components/ResearchFollowupCard/ResearchFollowupCard'
 import useTTS from '../../hooks/useTTS'
 import useSettingsStore from '../../stores/settingsStore'
-import useAuthStore from '../../stores/authStore'
+import useAuthStore, { ownsSession } from '../../stores/authStore'
 import { getArmForcedTtsEnabled } from '../../config/tts'
 import { buildAgentTtsProfiles, computePsycholinguisticSpeechTempo } from '../../utils/lgdAgentTts'
 import { trackResearchEvent } from '../../research/track'
@@ -65,8 +65,12 @@ import VisualBoardSheet from './components/VisualBoardSheet'
 import styles from './LGDRoom.module.css'
 
 export default function LGDRoom() {
-  const navigate = useNavigate()
   const { id: roomId } = useParams()
+  return <RoomSession key={roomId} roomId={roomId} />
+}
+
+function RoomSession({ roomId }) {
+  const navigate = useNavigate()
   const recordAndComplete = useSessionStore((s) => s.recordAndComplete)
 
   const phase = useLgdStore((s) => s.phase)
@@ -582,6 +586,7 @@ export default function LGDRoom() {
   async function finalizeLgdSession() {
     if (finalizedRef.current) return
     finalizedRef.current = true
+    const token = useAuthStore.getState().accessToken
     if (activeAbortRef.current) {
       activeAbortRef.current.abort('session_finalize')
       activeAbortRef.current = null
@@ -621,6 +626,7 @@ export default function LGDRoom() {
     } catch {
       scorePayload = null
     }
+    if (!ownsSession(token)) return
     const rawMetrics = scorePayload?.lgd_metrics || null
     const metrics = rawMetrics
       ? {
@@ -642,9 +648,8 @@ export default function LGDRoom() {
       feedback: metrics?.feedback || '评分为规则估算，仅供参考。',
       lgd_metrics: metrics,
     }
-    useLgdStore.getState().setScore(generatedScore)
+    if (mountedRef.current) lgdState.completeRoom(generatedScore)
     if (metrics) {
-      useLgdStore.getState().setLgdMetrics(metrics)
       trackResearchEvent('lgd.metrics', {
         room_id: roomMetaRef.current.roomId,
         spoke: metrics.spoke,
@@ -714,15 +719,16 @@ export default function LGDRoom() {
       },
     })
       .then((session) => {
-        if (session?.id) {
+        if (mountedRef.current && ownsSession(token) && session?.id) {
           setCompletedSessionId(session.id)
           setShowResearchFollowup(true)
         }
       })
       .catch((err) => {
-        showToast(getErrorMessage(err, '保存 LGD 练习结果失败'), 'error')
+        if (mountedRef.current && ownsSession(token)) {
+          showToast(getErrorMessage(err, '保存 LGD 练习结果失败'), 'error')
+        }
       })
-    useLgdStore.getState().setPhase('completed')
   }
 
   /* ---- Stream an ACP/A2A Turn with Kinetic Roundtable Visual Feedback ---- */
