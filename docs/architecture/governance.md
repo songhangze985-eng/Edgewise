@@ -64,3 +64,25 @@ survey_engine 提供 survey_condition_matches 和 get_survey_state。统计 load
 ### 前端身份循环（已消除）
 
 应用入口在 React 挂载前把 authStore.clearSession 传给 Axios 响应处理。401、主动登出以及恢复登录失败复用同一状态更新。传输层无需反向加载 store 或单独写入 Zustand 封套；403 等其他错误仍按原有 toast 规则处理。Axios 适配器测试覆盖六个公共入口、私有页重定向参数和原错误的传播。重新扫描 184 个前端模块，包含字面量动态导入的依赖图也无循环。
+
+### 依赖约束
+
+Node 单测调用项目已有的 Vite 解析器，检查 src 内可解析的相对 import、re-export 和字面量动态 import。使用临时双模块回环验证过错误报告。后端单测用 Python AST 和 graphlib 检查 app 的导入时依赖，另对 services 内的函数体检查反向 API 依赖。这两项检查随现有 CI 单测执行。
+
+```mermaid
+flowchart LR
+    Entry[main.jsx] --> Auth[authStore]
+    Entry --> Client[Axios client]
+    UI[features / components] --> Stores[Zustand stores]
+    Stores --> API[src/api]
+    API --> Client
+    Client --> Routes[FastAPI routes and dependencies]
+    Routes --> Domain[services]
+    Domain --> Research[research event pipeline]
+    Domain --> Data[core index and document access]
+    Research --> Data
+    Data --> Mongo[MongoDB / fallback JSON]
+    Data --> Redis[Redis]
+```
+
+Chrome、真实临时 Redis、FastAPI 和隔离 JSON 后备存储已通过 research_smoke.py 的浏览器问卷显示/提交、分组并发和 HTTP 同意/后测验收。本次未连接在线 MongoDB。
