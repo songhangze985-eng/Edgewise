@@ -26,7 +26,8 @@ from app.research.admin_stats.experiment import four_cell_means, manipulation_ch
 from app.research.blind_review import enqueue_posttest_for_blind_review, list_blind_review_batch, submit_blind_scores
 from app.research.keys import auto_hash_key, auto_meta_key, blind_pool_key, survey_hash_key, survey_queue_key, survey_shown_key, survey_state_key
 from app.research.pipeline import emit_server_event
-from app.research.events import ingest_client_events, read_event_stream
+from app.research.client_events import ingest_client_events
+from app.research.events import read_event_stream
 from app.research.survey_engine import _is_answered_or_declined, enqueue_trigger, get_pending_survey_items, get_survey_answers, handle_survey_trigger_event, record_survey_response
 from app.services.research_survey_service import export_research_panel, export_research_panel_csv, pending_survey, submit_survey_answers, ingest_events
 from app.services.research_service import _pick_balanced_arm, get_posttest_status, submit_posttest_answer, _iter_consented_sessions, export_research_jsonl, export_research_csv

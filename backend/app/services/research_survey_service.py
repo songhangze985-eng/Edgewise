@@ -18,7 +18,8 @@ from app.core.redis_client import get_json
 from app.models.schemas import ResearchSurveyContext, UserInDB
 from app.research.admin_stats.privacy import export_user_pseudonym
 from app.research.derive import derive_daily_aggregates, get_auto_metadata, get_report_auto_fields
-from app.research.events import current_cycle_posttest_dates, event_times_in_consent_cycle, get_survey_offer, ingest_client_events, user_has_research_consent
+from app.research.client_events import ingest_client_events
+from app.research.events import current_cycle_posttest_dates, event_times_in_consent_cycle, get_survey_offer, user_has_research_consent
 from app.research.keys import RULE_VERSION, SURVEY_ITEMS_VERSION
 from app.research.survey_engine import get_pending_survey_items, get_current_survey_answers, load_survey_items, record_survey_response
 from app.research.blind_review import list_blind_review_batch, submit_blind_scores

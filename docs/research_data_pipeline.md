@@ -15,7 +15,7 @@ Edgewise 使用同意研究的用户作为关联单位。问卷 A 指基于行�
 | 阅读顺序 | 文件 | 核对内容 |
 | --- | --- | --- |
 | 1 | [research.py](../backend/app/api/v1/research.py) | 同意、事件、问卷、后测和导出的接口及权限 |
-| 2 | [events.py](../backend/app/research/events.py)、[derive.py](../backend/app/research/derive.py) | 问卷 A 的事件存储、重试回执、推导与证据 |
+| 2 | [events.py](../backend/app/research/events.py)、[client_events.py](../backend/app/research/client_events.py)、[derive.py](../backend/app/research/derive.py) | 问卷 A 的事件存储、重试回执、推导与证据 |
 | 3 | [survey_items.yaml](../backend/app/research/survey_items.yaml)、[survey_engine.py](../backend/app/research/survey_engine.py) | 问卷 B 的题目、触发、下发、展示和保存 |
 | 4 | [research_survey_service.py](../backend/app/services/research_survey_service.py)、[research_service.py](../backend/app/services/research_service.py) | 答卷验证、后测和研究导出 |
 | 5 | [research_smoke.py](../scripts/research_smoke.py) | 隔离数据库下的 HTTP、浏览器和故障注入验收 |

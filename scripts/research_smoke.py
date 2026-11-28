@@ -671,7 +671,8 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
             print("PASS: Redis RDB and MongoDB BSON restore preserved research events, metric provenance and survey answers")
             from app.core.redis_client import set_json
             from app.research.derive import get_auto_fields, get_auto_metadata, set_auto_field
-            from app.research.events import append_research_event, ingest_client_events, read_event_stream
+            from app.research.client_events import ingest_client_events
+            from app.research.events import append_research_event, read_event_stream
             from app.research.keys import auto_hash_key, auto_meta_key, event_stream_key, survey_hash_key
             from app.research.survey_engine import enqueue_trigger, get_pending_survey_items, get_survey_answers, record_survey_response
             from app.core.migration import migrate_redis_to_mongo
