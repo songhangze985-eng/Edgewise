@@ -1,15 +1,9 @@
 /**
  * Experiment arm policy (read-only). Arm digits: ZC = continuity, ZP = participation.
  */
-export const FORCED_BY_ARM = {
-  tts: false,
-  rounds: false,
-  revision: true,
-  followup: true,
-  referral_incentive: true,
-  task_entry: true,
-  creator_variant: true,
-}
+import features from '../../backend/app/research/experiment_features.json' with { type: 'json' }
+
+export const FORCED_BY_ARM = features
 
 /** ZC=1 → complementary creator series; ZC=0 → conclusion mirror series. */
 export function creatorSeriesVariant(experimentAssignment) {

@@ -2,20 +2,16 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 from app.services.interview_config import ROUNDS_FORCED_BY_ARM
 
 # Feature keys whose user toggles may be overridden by experiment arm when True.
-FORCED_BY_ARM: dict[str, bool] = {
-    "tts": False,
-    "rounds": False,
-    "revision": True,
-    "followup": True,
-    "referral_incentive": True,
-    "task_entry": True,
-    "creator_variant": True,
-}
+FORCED_BY_ARM: dict[str, bool] = json.loads(
+    Path(__file__).with_name("experiment_features.json").read_text(encoding="utf-8")
+)
 
 
 def session_counts_toward_activation(metadata: dict[str, Any]) -> bool:

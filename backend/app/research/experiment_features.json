@@ -1,0 +1,9 @@
+{
+  "tts": false,
+  "rounds": false,
+  "revision": true,
+  "followup": true,
+  "referral_incentive": true,
+  "task_entry": true,
+  "creator_variant": true
+}
