@@ -5,7 +5,6 @@ from uuid import uuid4
 
 from redis.asyncio import Redis
 
-from app.api.v1.questions import build_question_record
 from app.config import settings
 from app.core.index_store import (
     get_all_lgd_room_ids,
@@ -26,6 +25,7 @@ from app.data.structured_seed import SEED_STRUCTURED_QUESTIONS
 from app.services.referral_service import ensure_user_invite_code
 from app.services.lgd_topics import build_phases
 from app.services.research_service import RESEARCH_CONSENT_VERSION, assign_experiment_arm
+from app.services.question_record import build_question_record
 
 DEMO_EMAIL = "demo@edgewise.ai"
 DEMO_PASSWORD = "Demo1234!"

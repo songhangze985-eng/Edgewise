@@ -1,0 +1,42 @@
+# Edgewise 架构治理
+
+## 系统与状态所有权
+
+基线为 891504a。练习、准备和复盘同时为知情同意下的研究采集提供事件。研究同意周期、匿名访问、离线练习、数据回放和本地降级均属于现有契约。生产环境启动条件见 app.config 和 app.main。
+
+| 边界 | 权威状态或规则 | 调用方向与约束 |
+| --- | --- | --- |
+| 路由和界面 | src/App.jsx、features、components/ui、styles/tokens.css | 页面使用 Zustand、API 和浏览器能力 hooks。CSS Modules 管理局部样式。 |
+| 登录、设置、练习现场 | stores/authStore、settingsStore、sessionStore、resumeStore、lgdStore | 身份快照使用 Zustand persist。群面本地记忆与服务端练习记录生命周期不同。 |
+| 浏览器侧研究 | stores/researchStore、researchStatsStore、surveyStore、research/track | 问卷按账号和同意周期校验。离线事件按用户分队列并带事件 ID 重试。 |
+| HTTP、鉴权和提示 | src/api/client、backend/app/api/deps、core/security、toastStore | Axios 设置令牌与错误提示，群面流另走 fetch。FastAPI 依赖检查令牌、撤销状态和管理员角色。 |
+| 面试及内容 | services 内的会话、评分、简历、题库、群面、测评等模块及 app/data | API 接收 schemas 中的模型。评分器生成结果，服务写入会话；浏览器支持部分离线计算。 |
+| 研究 | research/events、pipeline、derive、survey_engine、admin_stats | 从事件写入、派生字段到问卷与报表。题目版本与 Redis 键集中于 research/keys。 |
+| 存储与可观测性 | core/mongo_client、redis_client、index_store、rate_limiter | Mongo 文档、Redis 缓存/索引/计数及本地 JSON 恢复各有语义。缓存遥测归 redis_client。 |
+| 配置与构建 | app/config.py、vite.config.js、src/config、content/tasks | 环境变量由后端设置与构建入口读取。静态任务由 scripts/build-tasks.mjs 生成。 |
+| 验证与运维 | package.json、scripts/run_backend_tests.py、.github/workflows/autoloop-ci.yml | Node 单测、分层 E2E、隔离临时目录中的 Python unittest、Autoloop 检查。 |
+
+## 依赖盘点
+
+对 src 的本地 JS/JSX import、re-export、字面量动态 import 和 backend/app 的 Python AST 导入扫描。基线前端 183 个模块、516 条静态边；后端 115 个模块、351 条非函数内导入边，两者的静态图均无多模块强连通分量。扫描不追踪运行时注册、字符串拼接和外部进程。
+
+- 包含延迟导入时，前端 authStore → api/auth、api/research → api/client → authStore。
+- 后端 events → pipeline → derive、survey_engine → events，派生又通过 referral_reward_service、referral_service 回到 pipeline。这里同时涉及入库、派生重试和奖励幂等，拆分前需要验证重放顺序。
+- services/seed_service 与 resume_questions → api/v1/questions 的反向依赖仅为构造题目记录。
+
+## 决策与进度
+
+- 891504a 基线通过 62 项 Node 单测、118 项后端测试、172 项分层 E2E 和生产构建。分层 E2E 由仓库脚本执行，真实浏览器和线上数据库仍需单独验证。
+- 题目记录构造独立于 FastAPI、Redis。调用方统一依赖 services/question_record；将它放在文本解析器会迫使结构化种子和简历调用方依赖导入格式。用 AST 测试阻止业务服务重新导入 API 层。
+
+## 优化任务池
+
+| 事项 | 依据与验证要求 |
+| --- | --- |
+| 题库缓存 | 路由直接修改私有遥测并使用 json 却缺少导入。需验证冷读、命中和写后失效。 |
+| 上传大小限制 | 简历和题库各实现一次分块读取与 HTTP 413。保留大小、错误正文、空文件处理。 |
+| 可选身份 | 面经与分享路由重复相同依赖。验证访客、撤销令牌及存储错误传播。 |
+| 问卷资格 | 统计分母与实际投放各有一个条件解释器。复合 agent 条件会命中通用前缀，改变命中人群须先确认研究口径。 |
+| 浏览器身份 | Axios、群面流和研究队列各读登录快照。保留跨账号切换及 localStorage 不可用行为。 |
+| 报告等级 | 仪表盘重复等级颜色规则。用户成长段位和雷达点评有独立阈值。 |
+| 延迟循环 | 分别复审 401 清理、研究重放和奖励链。 |

@@ -8,11 +8,11 @@ from uuid import uuid4
 
 from redis.asyncio import Redis
 
-from app.api.v1.questions import build_question_record
 from app.core.index_store import index_add_question_id, index_remove_question_id
 from app.core.mongo_client import mongo_store
 from app.core.redis_client import get_json, invalidate_cache_key, set_json
 from app.models.schemas import ResumeParsedData
+from app.services.question_record import build_question_record
 
 MAX_QUESTIONS_PER_PROJECT = 2
 
