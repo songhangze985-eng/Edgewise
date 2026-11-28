@@ -6,9 +6,10 @@ from typing import Any
 
 from redis.asyncio import Redis
 
-from app.core.index_store import get_user_session_ids
+from app.core.index_store import get_referral_invitee_ids, get_user_session_ids
 from app.core.redis_client import get_json
 from app.research.keys import RULE_VERSION
+from app.research.experiment_config import session_counts_toward_activation
 from app.research.auto_fields import (
     counter_fields_match_event,
     get_auto_fields,
@@ -34,17 +35,6 @@ POSITION_TO_ROLE = {
     "职能": "职能",
     "管理": "职能",
 }
-
-
-def _session_counts_toward_activation(metadata: dict[str, Any]) -> bool:
-    if metadata.get("counts_toward_activation") is False:
-        return False
-    if metadata.get("participation_mode") == "demo":
-        return False
-    source = metadata.get("source") or ""
-    if source in {"experiment_assigned_practice", "research_posttest"}:
-        return False
-    return metadata.get("counts_toward_activation", True) is not False
 
 
 # These events have one counter update and no other derivation side effects.
@@ -92,7 +82,7 @@ async def _practice_metrics(redis: Redis, user_id: str, accepted_at: datetime) -
             continue
         all_completions.append(completed_at)
         metadata = session.get("metadata") or {}
-        if _session_counts_toward_activation(metadata):
+        if session_counts_toward_activation(metadata):
             qualifying_completions.append(completed_at)
         followup = metadata.get("day14_followup")
         if isinstance(followup, dict):
@@ -574,8 +564,6 @@ REFERRAL_RESEARCH_FIELDS = ("invitees_registered", "invitees_valid_practice", "r
 async def get_research_referral_edges(
     redis: Redis, user_id: str, user_data: dict[str, Any],
 ) -> list[dict[str, Any]] | None:
-    from app.services.referral_service import get_referral_invitee_ids
-
     if not user_has_research_consent(user_data):
         return None
     invitee_ids = await get_referral_invitee_ids(redis, user_id)

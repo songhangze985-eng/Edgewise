@@ -9,12 +9,14 @@ from redis.asyncio import Redis
 
 from app.core.index_store import (
     get_all_user_ids,
+    get_referral_invitee_ids,
+    referral_invitees_key,
     get_user_session_ids,
     index_user_invite_code,
     lookup_user_id_by_invite_code,
 )
 from app.core.redis_client import get_json, set_json
-from app.core.mongo_client import mongo_store
+from app.research.experiment_config import session_counts_toward_activation
 from app.research.pipeline import emit_server_event
 
 REFERRAL_INCENTIVES = frozenset({"task_equity", "cash", "none"})
@@ -83,7 +85,7 @@ async def bind_referral(
             "created_at": now,
         },
     )
-    await redis.sadd(f"research:inviter:{inviter['id']}:invitees", invitee_data["id"])
+    await redis.sadd(referral_invitees_key(inviter["id"]), invitee_data["id"])
     await redis.sadd("research:invite_events:all", event_id)
     await emit_server_event(
         redis,
@@ -92,28 +94,6 @@ async def bind_referral(
         {"inviter_id": inviter["id"], "invitee_id": invitee_data["id"]},
     )
     return invitee_data
-
-
-def session_counts_toward_activation(metadata: dict[str, Any]) -> bool:
-    if metadata.get("counts_toward_activation") is False:
-        return False
-    if metadata.get("participation_mode") == "demo":
-        return False
-    source = metadata.get("source") or ""
-    if source in {"experiment_assigned_practice", "research_posttest"}:
-        return False
-    return metadata.get("counts_toward_activation", True) is not False
-
-
-async def get_referral_invitee_ids(redis: Redis, user_id: str) -> set[str]:
-    key = f"research:inviter:{user_id}:invitees"
-    cached = set(await redis.smembers(key))
-    docs = await mongo_store.list_collection_docs("users", {"referred_by": user_id}, limit=10000)
-    recovered = {str(doc["id"]) for doc in docs if doc.get("id")}
-    missing = recovered - cached
-    if missing:
-        await redis.sadd(key, *missing)
-    return cached | recovered
 
 
 async def build_referral_stats(redis: Redis) -> list[dict[str, Any]]:

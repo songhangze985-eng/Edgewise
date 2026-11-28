@@ -32,7 +32,7 @@ from app.research.auto_fields import set_auto_field
 from app.research.events import current_cycle_posttest_dates
 from app.research.pipeline import emit_server_event
 from app.research.survey_engine import clear_survey_on_withdraw
-from app.services.referral_service import ensure_user_invite_code, session_counts_toward_activation
+from app.services.referral_service import ensure_user_invite_code
 
 PRODUCT_VERSION = "1.0.0-mvp"
 RESEARCH_CONSENT_VERSION = "2026-11-03-full"

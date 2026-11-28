@@ -101,6 +101,21 @@ async def lookup_user_id_by_invite_code(redis: Redis, invite_code: str) -> str |
     return None
 
 
+def referral_invitees_key(user_id: str) -> str:
+    return f"research:inviter:{user_id}:invitees"
+
+
+async def get_referral_invitee_ids(redis: Redis, user_id: str) -> set[str]:
+    key = referral_invitees_key(user_id)
+    cached = set(await redis.smembers(key))
+    docs = await mongo_store.list_collection_docs("users", {"referred_by": user_id}, limit=10000)
+    recovered = {str(doc["id"]) for doc in docs if doc.get("id")}
+    missing = recovered - cached
+    if missing:
+        await redis.sadd(key, *missing)
+    return cached | recovered
+
+
 async def get_all_user_ids(redis: Redis) -> list[str]:
     members = set(await redis.smembers("users:all")) if hasattr(redis, "smembers") else set()
     # Merge the durable index even when Redis contains only a partially restored set.

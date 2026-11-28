@@ -8,6 +8,7 @@ from redis.asyncio import Redis
 
 from app.core.index_store import get_user_session_ids
 from app.core.redis_client import get_json
+from app.research.experiment_config import session_counts_toward_activation
 from app.research.auto_fields import get_auto_value_raw
 
 # Fixed threshold — not configurable per org or via API.
@@ -22,7 +23,6 @@ async def _member_qualified_activation(redis: Redis, user_id: str) -> bool:
             return int(qa) == 1
         except ValueError:
             pass
-    from app.services.referral_service import session_counts_toward_activation
 
     session_ids = await get_user_session_ids(redis, user_id)
     for session_id in session_ids:

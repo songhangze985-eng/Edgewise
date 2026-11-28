@@ -18,6 +18,14 @@ FORCED_BY_ARM: dict[str, bool] = {
 }
 
 
+def session_counts_toward_activation(metadata: dict[str, Any]) -> bool:
+    return (
+        metadata.get("counts_toward_activation") is not False
+        and metadata.get("participation_mode") != "demo"
+        and metadata.get("source") not in ("experiment_assigned_practice", "research_posttest")
+    )
+
+
 def _arm_factors(arm: str | None) -> dict[str, int | None]:
     if not arm or len(arm) < 2:
         return {"ZC": None, "ZP": None, "code": None}

@@ -32,7 +32,7 @@ from app.research.events import read_event_stream
 from app.research.survey_engine import _is_answered_or_declined, enqueue_trigger, get_pending_survey_items, get_survey_answers, handle_survey_trigger_event, record_survey_response
 from app.services.research_survey_service import export_research_panel, export_research_panel_csv, pending_survey, submit_survey_answers, ingest_events
 from app.services.research_service import _pick_balanced_arm, get_posttest_status, submit_posttest_answer, _iter_consented_sessions, export_research_jsonl, export_research_csv
-from app.services.referral_service import get_referral_invitee_ids
+from app.core.index_store import get_referral_invitee_ids
 from app.services.series_service import list_series, upsert_series
 from test_mongo_cache_ratelimit_memory import FakeRedis
 
