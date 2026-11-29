@@ -23,13 +23,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     throw new Error('Timed out waiting for ' + predicate);
   };
   try {
-    await wait(start); start().click();
+    await wait(start);
+    if (!start().disabled) throw new Error('Start is enabled before the room has loaded');
+    await fetch('/fixture/room-ready');
+    await wait(() => start() && !start().disabled); start().click();
     for (const label of ['审题','按序发言','自由抢答','总结汇报','考官追问']) {
       await wait(() => phase() === label); skip().click();
     }
     history.pushState({}, '', '/lgd/room/second');
     dispatchEvent(new PopStateEvent('popstate'));
-    await wait(start); start().click(); await wait(() => phase() === '审题');
+    await wait(() => start() && !start().disabled); start().click(); await wait(() => phase() === '审题');
     await fetch('/fixture/release');
     await fetch('/fixture/saved');
     await fetch('/fixture/result', {method:'POST',body: JSON.stringify({phase:phase() || 'finished'})});
@@ -41,6 +44,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 
 def exercise(chrome):
+    room_ready = threading.Event()
     release = threading.Event()
     saved = threading.Event()
     finished = threading.Event()
@@ -60,7 +64,9 @@ def exercise(chrome):
             self.wfile.write(data.encode())
 
         def do_GET(self):
-            if self.path == "/fixture/release":
+            if self.path == "/fixture/room-ready":
+                room_ready.set()
+            elif self.path == "/fixture/release":
                 release.set()
             elif self.path == "/fixture/saved":
                 saved.wait(10)
@@ -69,6 +75,8 @@ def exercise(chrome):
                 return self.reply(html.replace("<head>", "<head>" + DRIVER), "text/html;charset=utf-8")
             elif self.path.startswith("/api/v1/lgd/rooms/"):
                 room = self.path.rsplit("/", 1)[1]
+                if room == "first":
+                    room_ready.wait(10)
                 return self.reply(json.dumps(dict(id=room, topic=room, api_mode="fast_script_only")))
             elif self.path.endswith("/auth/me"):
                 return self.reply('{"id":"fixture"}')
@@ -105,6 +113,7 @@ def exercise(chrome):
             assert handoffs == ["first"], handoffs
             assert sessions == [("first", 88)], sessions
         finally:
+            room_ready.set()
             release.set()
             saved.set()
             proc.terminate()

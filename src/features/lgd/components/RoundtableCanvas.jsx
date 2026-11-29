@@ -444,6 +444,7 @@ export default function RoundtableCanvas({
                 <button
                   type="button"
                   className={`${styles['draw-mode-btn']} ${identityMode === 'undetermined' ? styles['draw-mode-btn-active'] : ''}`}
+                  disabled={phase === 'lobby'}
                   onClick={() => onSelectIdentityMode?.('undetermined')}
                   title="全员初始待定，发言时选身份 + 抢答排序"
                 >
@@ -452,6 +453,7 @@ export default function RoundtableCanvas({
                 <button
                   type="button"
                   className={`${styles['draw-mode-btn']} ${identityMode === 'random' ? styles['draw-mode-btn-active'] : ''}`}
+                  disabled={phase === 'lobby'}
                   onClick={() => onSelectIdentityMode?.('random')}
                   title="开局直接随机分配全员职能身份"
                 >
@@ -462,6 +464,7 @@ export default function RoundtableCanvas({
                 <button
                   type="button"
                   className={styles['draw-reroll-btn']}
+                  disabled={phase === 'lobby'}
                   onClick={onRerollSeats}
                   aria-label="重新随机位置"
                   title="重新洗牌 1~8 号圆桌席位"
@@ -471,6 +474,7 @@ export default function RoundtableCanvas({
                 <button
                   type="button"
                   className={styles['draw-start-btn']}
+                  disabled={phase === 'lobby'}
                   onClick={onConfirmSeatDraw}
                 >
                   开始

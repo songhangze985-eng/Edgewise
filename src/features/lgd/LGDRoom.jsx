@@ -463,6 +463,7 @@ function RoomSession({ roomId }) {
 
   function handleConfirmSeatDraw() {
     const st = useLgdStore.getState()
+    if (st.phase !== 'reading' || st.seatDrawDone) return
     startTimeRef.current = Date.now()
     statementOrderRef.current = getOrderedStatementTurnIds(st.scriptId, st.seatMap)
     const assignedUserRoleId = st.participantRoles?.user || 'undetermined'
