@@ -30,13 +30,14 @@ from app.models.schemas import (
 from app.research.admin_stats.privacy import export_user_pseudonym
 from app.research.blind_review import enqueue_posttest_for_blind_review, get_posttest_review_export
 from app.research.auto_fields import set_auto_fields
-from app.research.events import current_cycle_posttest_dates
+from app.research.events import POSTTEST_OPEN_EVENT, current_cycle_posttest_dates
 from app.research.keys import SURVEY_STATE_CYCLE_FIELD, survey_storage_id
 from app.research.pipeline import emit_server_event
 from app.research.survey_retirement import clear_survey_on_withdraw
 from app.services.referral_reward_service import apply_experiment_referral_incentive
 from app.services.research_followup import session_without_followup_deliveries
 from app.services.research_consent_events import deliver_pending_consent_events, stage_consent_event
+from app.services.research_posttest_events import POSTTEST_SUBMISSION_DOC_TYPE, deliver_posttest_open, posttest_submission_key
 from app.services.referral_service import ensure_user_invite_code
 
 PRODUCT_VERSION = "1.0.0-mvp"
@@ -521,11 +522,12 @@ def _require_posttest_cycle(user: dict[str, Any] | None, cycle: str | None) -> d
 
 
 async def _finish_posttest_submission(
-    redis: Redis, session: dict[str, Any], answer: str, cycle: str | None,
+    redis: Redis, session: dict[str, Any], answer: str, receipt: dict[str, Any],
 ) -> dict[str, Any]:
     user_id, session_id = session["user_id"], session["id"]
     key = f"user:{user_id}"
     latest = await get_durable_json(redis, key) or {}
+    cycle = receipt["consent_accepted_at"]
     consent = _require_posttest_cycle(latest, cycle)
     if latest.get("posttest_session_id") != session_id:
         completed_at = session["completed_at"]
@@ -553,11 +555,12 @@ async def _finish_posttest_submission(
     if cached.get("posttest_session_id") != session_id:
         await refresh_json_cache(redis, key)
     await mongo_store.collection("system_indexes").update_one(
-        {"_id": f"research:posttest-submission:{user_id}", "session_id": session_id,
+        {"_id": posttest_submission_key(user_id), "session_id": session_id,
          "status": {"$ne": "completed"}},
         {"$set": {"status": "completed"}},
         upsert=False,
     )
+    await deliver_posttest_open(redis, receipt)
     return session
 
 
@@ -578,7 +581,7 @@ async def get_stalled_posttest_receipt_counts() -> dict[str, int]:
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
     receipts = mongo_store.collection("system_indexes")
     async for receipt in receipts.iter_documents({
-        "doc_type": "posttest_submission_receipt",
+        "doc_type": POSTTEST_SUBMISSION_DOC_TYPE,
         "status": {"$ne": "completed"},
         "started_at": {"$lte": cutoff},
     }):
@@ -608,7 +611,7 @@ async def _resume_posttest_submission(
             raise HTTPException(status_code=409, detail="已有不同的后测提交")
         session = await _saved_posttest_session(user_id, receipt)
         if session is not None:
-            return await _finish_posttest_submission(redis, session, answer, cycle)
+            return await _finish_posttest_submission(redis, session, answer, receipt)
     raise HTTPException(status_code=503, detail="暂无法确认后测是否已保存")
 
 
@@ -625,7 +628,7 @@ async def submit_posttest_answer(
     trimmed = answer.strip()
     fingerprint = hashlib.sha256(trimmed.encode()).hexdigest()
     receipts = mongo_store.collection("system_indexes")
-    receipt_id = f"research:posttest-submission:{user.id}"
+    receipt_id = posttest_submission_key(user.id)
     receipt = await receipts.find_one({"_id": receipt_id})
     if receipt is not None:
         return await _resume_posttest_submission(redis, user.id, receipt, fingerprint, trimmed)
@@ -643,21 +646,24 @@ async def submit_posttest_answer(
     session_id = uuid4().hex
     cycle = (user_data.get("research_consent") or {}).get("accepted_at")
     _require_posttest_cycle(await get_durable_json(redis, f"user:{user.id}"), cycle)
-    if not await receipts.insert_if_absent(receipt_id, {
-        "doc_type": "posttest_submission_receipt",
+    receipt = {
+        "doc_type": POSTTEST_SUBMISSION_DOC_TYPE,
         "status": "processing",
         "user_id": user.id,
         "consent_accepted_at": cycle,
         "session_id": session_id,
         "fingerprint": fingerprint,
         "started_at": now_iso,
-    }):
+        "open_event": {
+            "event": POSTTEST_OPEN_EVENT,
+            "ts": now_iso,
+            "props": {"due_at": user_data.get("posttest_due_at"), "_consent_accepted_at": cycle},
+        },
+    }
+    if not await receipts.insert_if_absent(receipt_id, receipt):
         receipt = await receipts.find_one({"_id": receipt_id})
         return await _resume_posttest_submission(redis, user.id, receipt, fingerprint, trimmed)
 
-    await emit_server_event(redis, user.id, "posttest.open", {
-        "due_at": user_data.get("posttest_due_at"), "_consent_accepted_at": cycle,
-    })
     assignment = user_data.get("experiment_assignment") or {}
     transcript = [
         {"role": "system", "text": "研究追访：匹配难度独立追问（Day 7）"},
@@ -700,7 +706,7 @@ async def submit_posttest_answer(
         session_record["metadata"]["experiment_arm"] = assignment["arm"]
 
     await set_json(redis, f"session:{session_id}", session_record)
-    return await _finish_posttest_submission(redis, session_record, trimmed, cycle)
+    return await _finish_posttest_submission(redis, session_record, trimmed, receipt)
 
 
 async def get_research_invite(redis: Redis, user: UserInDB) -> ResearchInviteView:

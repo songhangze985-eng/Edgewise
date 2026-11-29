@@ -9,7 +9,11 @@ from app.core.redis_client import get_durable_json, get_json
 from app.research.derive import derive_event_fields
 from app.services.referral_reward_service import append_reward_entry
 from app.research.events import (
-    CONSENT_TRANSITION_EVENTS, append_research_event, event_matches_consent_cycle, user_has_research_consent,
+    CONSENT_TRANSITION_EVENTS,
+    POSTTEST_OPEN_EVENT,
+    append_research_event,
+    event_matches_consent_cycle,
+    user_has_research_consent,
 )
 from app.research.survey_engine import handle_survey_trigger_event
 
@@ -58,7 +62,7 @@ async def on_research_event(
             return event_id
     if user_has_research_consent(user_data) or event in CONSENT_TRANSITION_EVENTS or event in (
         "research.arm.assigned",
-        "posttest.open",
+        POSTTEST_OPEN_EVENT,
         "org.joined",
         "org.mentor_share",
         "workshop.completed",

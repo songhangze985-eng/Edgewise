@@ -228,7 +228,10 @@ async def check_posttest_completion_recovery(redis):
     from app.core.mongo_client import mongo_store
     from app.core.redis_client import set_json
     from app.models.schemas import ResearchConsentUpdate
-    from app.services.research_service import set_research_consent, submit_posttest_answer
+    from app.research import events
+    from app.research.survey_engine import get_pending_survey_items
+    from app.services.research_service import get_posttest_status, set_research_consent, submit_posttest_answer
+    from app.services.research_survey_service import run_daily_derive
 
     consent = {"accepted": True, "accepted_at": "2026-01-01T00:00:00+00:00"}
     due = "2026-01-08T00:00:00+00:00"
@@ -268,6 +271,30 @@ async def check_posttest_completion_recovery(redis):
     receipt = await mongo_store.collection("system_indexes").find_one({"_id": f"research:posttest-submission:{learner.id}"})
     assert receipt["status"] == "completed"
     print("PASS: posttest preserved a concurrent withdrawal and recovered cache publication without rewriting completion")
+
+    learner = SimpleNamespace(id="posttest-event-smoke", is_admin=False)
+    await set_json(redis, f"user:{learner.id}", {"id": learner.id, "research_consent": consent, "posttest_due_at": due})
+    persist = events.persist_stream_event
+
+    async def fail_open_storage(owner, event, *args, **kwargs):
+        if event == "posttest.open":
+            raise OSError("injected opening event storage failure")
+        return await persist(owner, event, *args, **kwargs)
+
+    with patch.object(events, "persist_stream_event", side_effect=fail_open_storage):
+        first = await submit_posttest_answer(redis, learner, "事件中断时保存的答卷")
+    assert (await get_posttest_status(redis, learner)).completed
+    await run_daily_derive(redis, learner.id)
+    repeat = await submit_posttest_answer(redis, learner, "事件中断时保存的答卷")
+    assert repeat["id"] == first["id"]
+    stream = await redis.xrange(f"research:event:{learner.id}")
+    entry_ids = [entry_id for entry_id, fields in stream if fields["event"] == "posttest.open"]
+    stored = await mongo_store.list_collection_docs("research_events", {"user_id": learner.id, "event": "posttest.open"})
+    assert len(entry_ids) == 1 and [doc["stream_entry_id"] for doc in stored] == entry_ids
+    assert stored[0]["ts"] == first["completed_at"] and stored[0]["props"]["due_at"] == due
+    offered = await get_pending_survey_items(redis, learner.id)
+    assert "J2" in [item["id"] for item in offered["items"]]
+    print("PASS: posttest answers remained complete and daily derive repaired the original opening event and survey")
 
 
 async def check_followup_event_recovery(redis, root, job_env):

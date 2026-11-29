@@ -141,12 +141,13 @@ ALLOWED_CLIENT_EVENTS = frozenset(
 )
 
 CONSENT_TRANSITION_EVENTS = frozenset({"research.consent.granted", "research.consent.withdrawn"})
+POSTTEST_OPEN_EVENT = "posttest.open"
 
 
 SERVER_EVENTS = CONSENT_TRANSITION_EVENTS | frozenset(
     {
         "research.arm.assigned",
-        "posttest.open",
+        POSTTEST_OPEN_EVENT,
         "copilot.triage",
         "survey.enqueued",
         "survey.offered",

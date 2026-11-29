@@ -16,8 +16,13 @@ from app.core.redis_client import get_durable_json, get_json
 from app.research.auto_fields import get_auto_fields
 from app.research.counter_receipts import preserve_counter_receipt
 from app.research.events import (
-    CONSENT_TRANSITION_EVENTS, append_research_event, completed_research_practice_at, current_cycle_posttest_dates,
-    event_matches_consent_cycle, user_has_research_consent,
+    CONSENT_TRANSITION_EVENTS,
+    POSTTEST_OPEN_EVENT,
+    append_research_event,
+    completed_research_practice_at,
+    current_cycle_posttest_dates,
+    event_matches_consent_cycle,
+    user_has_research_consent,
 )
 from app.research.keys import (
     SURVEY_ITEMS_VERSION,
@@ -47,7 +52,7 @@ TRIGGER_EVENT_MAP = {
     "interview.complete": "second_session_complete",
     "share.click": "share_click",
     "inactive.3d": "inactive_3d",
-    "posttest.open": "posttest_day7",
+    POSTTEST_OPEN_EVENT: "posttest_day7",
     "channel.creator_video": "channel_creator_video",
     "channel.creator_video_day2": "channel_creator_video_day2",
     "channel.agent": "channel_agent",
@@ -386,6 +391,7 @@ async def _enqueue_pending_triggers(redis: Redis, scope: _SurveyScope) -> None:
 def can_replay_survey_event(event: str, *, counter_receipt: bool) -> bool:
     return (
         event == "survey.shown"
+        or event == POSTTEST_OPEN_EVENT
         or event in _SURVEY_NOOP_EVENTS
         or event in CONSENT_TRANSITION_EVENTS
         or (counter_receipt and event in SURVEY_COUNTER_RECEIPT_EVENTS)
@@ -490,7 +496,7 @@ async def _handle_survey_trigger_event(
         await _enqueue_trigger(redis, scope, "inactive_3d")
         return
 
-    if event in ("posttest.open", "posttest.opened"):
+    if event in (POSTTEST_OPEN_EVENT, "posttest.opened"):
         if state.get("posttest_survey_enqueued"):
             return
         await _enqueue_trigger(redis, scope, "posttest_day7")

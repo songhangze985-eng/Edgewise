@@ -21,6 +21,7 @@ from app.research.auto_fields import (
 )
 from app.research.events import (
     CONSENT_TRANSITION_EVENTS,
+    POSTTEST_OPEN_EVENT,
     completed_research_practice_at,
     current_cycle_posttest_dates,
     event_matches_consent_cycle,
@@ -28,6 +29,10 @@ from app.research.events import (
     read_event_stream,
     user_has_research_consent,
 )
+
+# These events only set fixed consent fields, or have no derived fields.
+REPLAYABLE_DERIVATION_EVENTS = CONSENT_TRANSITION_EVENTS | {POSTTEST_OPEN_EVENT}
+
 POSITION_TO_ROLE = {
     "技术": "技术",
     "工程": "技术",

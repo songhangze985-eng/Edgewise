@@ -11,7 +11,7 @@ from redis.asyncio import Redis
 
 from app.core.mongo_client import mongo_store
 from app.research import pipeline
-from app.research.derive import counter_derivation_is_saved
+from app.research.derive import REPLAYABLE_DERIVATION_EVENTS, counter_derivation_is_saved
 from app.research.events import (
     CONSENT_TRANSITION_EVENTS,
     RecordedStreamAppend,
@@ -151,7 +151,7 @@ async def deliver_research_event(
                 saved_append.timestamp, saved_append.consent_cycle, append_receipt=receipt_key,
             )
         if entry_id and dispatch:
-            repeat_derivation = verify_derivation and event_name in CONSENT_TRANSITION_EVENTS
+            repeat_derivation = verify_derivation and event_name in REPLAYABLE_DERIVATION_EVENTS
             if verify_derivation and not repeat_derivation:
                 if not counter_saved and not await counter_derivation_is_saved(redis, user_id, event_name, entry_id):
                     return unconfirmed

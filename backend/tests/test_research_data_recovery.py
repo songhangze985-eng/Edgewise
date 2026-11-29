@@ -2261,9 +2261,9 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         async def pause_first_submission(*args, **kwargs):
             started.set()
             await finish.wait()
-            await emit_server_event(*args, **kwargs)
+            await set_json(*args, **kwargs)
 
-        with patch("app.services.research_service.emit_server_event", side_effect=pause_first_submission):
+        with patch("app.services.research_service.set_json", side_effect=pause_first_submission):
             first_task = asyncio.create_task(submit_posttest_answer(self.redis, user, "第一份答卷"))
             try:
                 await asyncio.wait_for(started.wait(), 2)
@@ -2305,6 +2305,85 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([review["posttest_session_id"] for review in reviews], original_ids)
         events = self.redis.streams["research:event:u1"]
         self.assertEqual(sum(row["event"] == "posttest.open" for _, row in events), 1)
+
+    async def test_posttest_open_event_failure_does_not_strand_the_answer(self):
+        user = SimpleNamespace(id="u1", is_admin=False)
+        due = "2026-01-08T00:00:00Z"
+        await set_json(self.redis, "user:u1", {
+            "id": user.id, "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00Z"},
+            "posttest_due_at": due,
+        })
+        persist = events.persist_stream_event
+
+        async def fail_open_storage(owner, event, *args, **kwargs):
+            if event == "posttest.open":
+                raise OSError("posttest event storage unavailable")
+            return await persist(owner, event, *args, **kwargs)
+
+        with patch.object(events, "persist_stream_event", side_effect=fail_open_storage):
+            first = await submit_posttest_answer(self.redis, user, "保留的后测答卷")
+        self.assertTrue((await get_posttest_status(self.redis, user)).completed)
+        original_id = (await get_user_session_ids(self.redis, user.id))[0]
+        self.assertEqual(first["id"], original_id)
+        receipts = mongo_store.collection("system_indexes")
+        receipt_id = "research:posttest-submission:u1"
+        self.assertEqual((await receipts.find_one({"_id": receipt_id}))["open_event"]["event"], "posttest.open")
+        await run_daily_derive(self.redis, user.id)
+        repeated = await submit_posttest_answer(self.redis, user, "保留的后测答卷")
+
+        self.assertEqual(repeated["id"], original_id)
+        stored = await mongo_store.list_collection_docs("research_events", {"event": "posttest.open"})
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["ts"], repeated["completed_at"])
+        self.assertEqual(stored[0]["props"]["due_at"], due)
+        self.assertIsNone((await receipts.find_one({"_id": receipt_id}))["open_event"])
+        self.assertEqual(sum(row["event"] == "posttest.open" for _, row in await self.redis.xrange("research:event:u1")), 1)
+        offered = (await get_pending_survey_items(self.redis, user.id))["items"]
+        self.assertIn("J2", [item["id"] for item in offered])
+
+    async def test_posttest_retry_resumes_opening_event_from_the_survey_phase(self):
+        user = SimpleNamespace(id="u1", is_admin=False)
+        await set_json(self.redis, "user:u1", {
+            "id": user.id, "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00Z"},
+            "posttest_due_at": "2026-01-08T00:00:00Z",
+        })
+        with patch.object(survey_engine, "_enqueue_trigger", side_effect=OSError("questionnaire unavailable")):
+            first = await submit_posttest_answer(self.redis, user, "可以重试的答卷")
+        receipts = mongo_store.collection("system_indexes")
+        event_key = f"research:posttest-open:{first['id']}"
+        self.assertEqual((await receipts.find_one({"_id": event_key}))["phase"], "triggering_survey")
+        self.assertIsNone(await mongo_store.find_by_cache_key("survey:queue:u1"))
+
+        resumed = await submit_posttest_answer(self.redis, user, "可以重试的答卷")
+
+        self.assertEqual(resumed["id"], first["id"])
+        self.assertEqual((await receipts.find_one({"_id": event_key}))["status"], "accepted")
+        queue = await mongo_store.find_by_cache_key("survey:queue:u1")
+        self.assertIn("J2", queue["items"])
+        self.assertEqual(sum(row["event"] == "posttest.open" for _, row in await self.redis.xrange("research:event:u1")), 1)
+
+    async def test_posttest_open_recovery_respects_a_retired_consent_cycle(self):
+        user = SimpleNamespace(id="u1", is_admin=False)
+        await set_json(self.redis, "user:u1", {
+            "id": user.id, "invite_code": "ALLOTTED", "experiment_assignment": {"arm": "00"},
+            "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00Z"},
+            "posttest_due_at": "2026-01-08T00:00:00Z",
+        })
+        with patch.object(self.redis, "eval", side_effect=OSError("append unavailable")):
+            first = await submit_posttest_answer(self.redis, user, "先前周期的答卷")
+        for accepted in (False, True):
+            await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=accepted))
+        await run_daily_derive(self.redis, user.id)
+
+        receipts = mongo_store.collection("system_indexes")
+        submission = await receipts.find_one({"_id": "research:posttest-submission:u1"})
+        outcome = await receipts.find_one({"_id": f"research:posttest-open:{first['id']}"})
+        self.assertIsNone(submission["open_event"])
+        self.assertEqual((outcome["status"], outcome["reason"]), ("rejected", "consent_required"))
+        self.assertNotIn("posttest.open", [row["event"] for _, row in await self.redis.xrange("research:event:u1")])
+        self.assertIsNone(await mongo_store.find_by_cache_key("survey:queue:u1"))
+        offered = (await get_pending_survey_items(self.redis, user.id))["items"]
+        self.assertEqual([item["id"] for item in offered], ["A1", "A2", "A3"])
 
     async def test_posttest_completion_cannot_restore_withdrawn_consent(self):
         user = SimpleNamespace(id="u1", is_admin=False)
