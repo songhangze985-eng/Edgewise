@@ -12,7 +12,11 @@ from redis.asyncio import Redis
 from app.core.mongo_client import mongo_store
 from app.research import pipeline
 from app.research.derive import counter_derivation_is_saved
-from app.research.events import StreamAppendWindowElapsed, append_research_event, persist_stream_event
+from app.research.events import (
+    RecordedStreamAppend, StreamAppendWindowElapsed, append_research_event, find_recorded_stream_append,
+    persist_stream_event,
+)
+from app.research.keys import event_stream_key
 from app.research.survey_engine import SURVEY_COUNTER_RECEIPT_EVENTS, can_replay_survey_event
 
 logger = logging.getLogger("app.research.events")
@@ -49,20 +53,34 @@ async def deliver_research_event(
     verify_derivation = False
     counter_saved = False
     stream_receipt = None
+    receipt_key = None
+    retrying_append = False
+    append_after = None
     receipts = mongo_store.collection("system_indexes")
     if receipt_id is not None:
+        receipt_key = f"{receipt_id}:stream"
         fingerprint = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
-        started_at = datetime.now(timezone.utc)
-        if not await receipts.insert_if_absent(receipt_id, {
-            "doc_type": "research_event_receipt",
-            "fingerprint": fingerprint,
-            "status": "processing",
-            "phase": "awaiting_stream",
-            "started_at": started_at.isoformat(),
-        }):
-            receipt = await receipts.find_one({"_id": receipt_id})
-            if not receipt:
+        receipt = await receipts.find_one({"_id": receipt_id})
+        created = False
+        if receipt is None:
+            try:
+                tail = await redis.xrevrange(event_stream_key(user_id), count=1)
+            except Exception:
+                logger.exception("Could not read the research event stream before claiming receipt %s", receipt_id)
                 return unconfirmed
+            record = {
+                "doc_type": "research_event_receipt",
+                "fingerprint": fingerprint,
+                "status": "processing",
+                "phase": "awaiting_stream",
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "append_after": tail[0][0] if tail else "0-0",
+            }
+            created = await receipts.insert_if_absent(receipt_id, record)
+            receipt = record if created else await receipts.find_one({"_id": receipt_id})
+        if not receipt:
+            return unconfirmed
+        if not created:
             if receipt.get("fingerprint") != fingerprint:
                 return {"status": "rejected", "reason": "event_receipt_conflict"}
             if receipt.get("status") == "accepted":
@@ -72,7 +90,8 @@ async def deliver_research_event(
             if "event_consent_cycle" in receipt:
                 dispatch_props = {**props, "_consent_accepted_at": receipt["event_consent_cycle"]}
             if receipt.get("phase") == "awaiting_stream":
-                started_at = datetime.fromisoformat(receipt["started_at"])
+                retrying_append = True
+                append_after = receipt.get("append_after")
             elif receipt.get("phase") == "triggering_survey" and receipt.get("event_id") and can_replay_survey_event(
                 event_name, counter_receipt=receipt.get("survey_counter_receipt") is True,
             ):
@@ -81,14 +100,18 @@ async def deliver_research_event(
             elif receipt.get("phase") in ("stream_appended", "event_stored", "dispatching", "derived") and receipt.get("event_id"):
                 entry_id = receipt["event_id"]
                 if receipt["phase"] == "stream_appended":
-                    saved_append = receipt
+                    saved_append = RecordedStreamAppend(
+                        entry_id, receipt["event_timestamp"], receipt.get("event_consent_cycle"),
+                    )
                 resume_survey = receipt["phase"] == "derived"
                 verify_derivation = receipt["phase"] == "dispatching"
                 counter_saved = receipt.get("counter_saved") is True
             else:
                 return unconfirmed
-        deadline = int((started_at + STREAM_APPEND_WINDOW).timestamp() * 1000)
-        stream_receipt = (f"{receipt_id}:stream", deadline)
+        if receipt.get("phase") == "awaiting_stream":
+            started_at = datetime.fromisoformat(receipt["started_at"])
+            deadline = int((started_at + STREAM_APPEND_WINDOW).timestamp() * 1000)
+            stream_receipt = (receipt_key, deadline)
 
     async def record_stream_append(event_id: str, timestamp: str, cycle: str | None) -> None:
         nonlocal dispatch_props
@@ -106,6 +129,11 @@ async def deliver_research_event(
 
     try:
         needs_storage_checkpoint = entry_id is None or saved_append is not None
+        if retrying_append and stream_receipt and not await redis.get(stream_receipt[0]):
+            saved_append = await find_recorded_stream_append(redis, user_id, stream_receipt[0], after=append_after)
+            if saved_append is not None:
+                entry_id = saved_append.entry_id
+                await record_stream_append(entry_id, saved_append.timestamp, saved_append.consent_cycle)
         if entry_id is None:
             entry_id = await append_research_event(
                 redis, user_id, event_name, props=props, ts=ts,
@@ -115,7 +143,7 @@ async def deliver_research_event(
         elif saved_append is not None:
             await persist_stream_event(
                 user_id, event_name, props, entry_id,
-                saved_append["event_timestamp"], saved_append.get("event_consent_cycle"),
+                saved_append.timestamp, saved_append.consent_cycle, append_receipt=receipt_key,
             )
         if entry_id and dispatch:
             if verify_derivation:

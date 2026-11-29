@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
@@ -21,7 +22,9 @@ local now_ms = now[1] * 1000 + math.floor(now[2] / 1000)
 if now_ms >= tonumber(ARGV[5]) then
     return nil
 end
-local entry_id = redis.call('XADD', KEYS[1], '*', 'event', ARGV[1], 'ts', ARGV[2], 'props', ARGV[3])
+local entry_id = redis.call('XADD', KEYS[1], '*',
+    'event', ARGV[1], 'ts', ARGV[2], 'props', ARGV[3],
+    'append_receipt', KEYS[2], 'append_consent_cycle', ARGV[4])
 local receipt = cjson.encode({entry_id, ARGV[2], ARGV[4]})
 redis.call('SET', KEYS[2], receipt, 'PXAT', ARGV[5])
 return receipt
@@ -30,6 +33,39 @@ return receipt
 
 class StreamAppendWindowElapsed(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class RecordedStreamAppend:
+    entry_id: str
+    timestamp: str
+    consent_cycle: str | None
+
+
+async def find_recorded_stream_append(
+    redis: Redis, user_id: str, receipt_key: str, *, after: str | None,
+) -> RecordedStreamAppend | None:
+    stored = await mongo_store.collection("research_events").find_one({
+        "user_id": user_id, "_append_receipt": receipt_key,
+    })
+    if stored:
+        return RecordedStreamAppend(stored["stream_entry_id"], stored["ts"], stored.get("consent_cycle"))
+    if after is None:
+        return None
+    key = event_stream_key(user_id)
+    tail = await redis.xrevrange(key, count=1)
+    if not tail:
+        return None
+    # Read a fixed slice bounded by the tail at admission and at recovery.
+    last = tail[0][0]
+    while True:
+        entries = await redis.xrange(key, min=f"({after}", max=last, count=500)
+        for entry_id, fields in entries:
+            if fields.get("append_receipt") == receipt_key:
+                return RecordedStreamAppend(entry_id, fields["ts"], fields.get("append_consent_cycle") or None)
+        if len(entries) < 500:
+            return None
+        after = entries[-1][0]
 
 
 ALLOWED_CLIENT_EVENTS = frozenset(
@@ -213,20 +249,30 @@ async def session_matches_consent_cycle(
         return False
 
 
-async def persist_stream_event(
-    user_id: str, event: str, props: dict[str, Any], entry_id: str, timestamp: str,
-    consent_cycle: str | None, source: str | None = None,
-) -> None:
-    await mongo_store.insert_document("research_events", {
+def research_event_document(
+    user_id: str, event: str | None, props: dict[str, Any], entry_id: str, timestamp: str | None,
+    consent_cycle: str | None, source: str | None = None, *, append_receipt: str | None = None,
+) -> dict[str, Any]:
+    return {
         "_id": f"{user_id}:{entry_id}",
         "user_id": user_id,
         "stream_entry_id": entry_id,
         **({"event_source": source} if source else {}),
         **({"consent_cycle": consent_cycle} if consent_cycle else {}),
+        **({"_append_receipt": append_receipt} if append_receipt else {}),
         "event": event,
         "ts": timestamp,
         "props": props,
-    })
+    }
+
+
+async def persist_stream_event(
+    user_id: str, event: str, props: dict[str, Any], entry_id: str, timestamp: str,
+    consent_cycle: str | None, source: str | None = None, *, append_receipt: str | None = None,
+) -> None:
+    await mongo_store.insert_document("research_events", research_event_document(
+        user_id, event, props, entry_id, timestamp, consent_cycle, source, append_receipt=append_receipt,
+    ))
 
 
 def event_matches_consent_cycle(props: dict[str, Any], consent: dict[str, Any]) -> bool:
@@ -307,7 +353,10 @@ async def append_research_event(
         consent_cycle = redis_cycle or None
     if on_stream_append is not None:
         await on_stream_append(entry_id, timestamp, consent_cycle)
-    await persist_stream_event(user_id, event, props, entry_id, timestamp, consent_cycle, source)
+    await persist_stream_event(
+        user_id, event, props, entry_id, timestamp, consent_cycle, source,
+        append_receipt=stream_receipt[0] if stream_receipt else None,
+    )
     return entry_id
 
 

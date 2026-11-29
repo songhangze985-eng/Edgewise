@@ -517,6 +517,10 @@ class MongoDocumentStore:
             await client.admin.command("ping")
             db = client[self.db_name]
             await db.research_events.create_index([("user_id", 1), ("event", 1)], name="research_user_event")
+            await db.research_events.create_index(
+                [("user_id", 1), ("_append_receipt", 1)], name="research_append_receipt",
+                partialFilterExpression={"_append_receipt": {"$exists": True}},
+            )
             await db.system_indexes.create_index(
                 [("doc_type", 1), ("status", 1), ("started_at", 1)], name="research_receipt_progress",
             )

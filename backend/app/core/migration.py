@@ -21,6 +21,7 @@ from redis.asyncio import Redis
 
 from app.core.mongo_client import MongoDocumentStore, close_mongo, init_mongo, mongo_store
 from app.core.redis_client import NULL_SENTINEL, close_redis, init_redis
+from app.research.events import research_event_document
 from app.research.keys import (
     consent_cycle_user_id, survey_answers_key, survey_transient_doc_key, survey_transient_redis_parts,
 )
@@ -317,16 +318,11 @@ async def migrate_redis_to_mongo(
                         doc_id = f"{user_id}:{entry_id}"
                         if await ev_col.find_one({"_id": doc_id}) is None:
                             props = _parse_json_or_raw(fields.get("props") or "{}")
-                            await ev_col.insert_one(
-                                {
-                                    "_id": doc_id,
-                                    "user_id": user_id,
-                                    "stream_entry_id": entry_id,
-                                    "event": fields.get("event"),
-                                    "ts": fields.get("ts"),
-                                    "props": props if isinstance(props, dict) else {},
-                                }
-                            )
+                            await ev_col.insert_one(research_event_document(
+                                user_id, fields.get("event"), props if isinstance(props, dict) else {},
+                                entry_id, fields.get("ts"), fields.get("append_consent_cycle"),
+                                append_receipt=fields.get("append_receipt"),
+                            ))
                             stats["migrated_events"] += 1
                     if len(entries) < 1000:
                         break

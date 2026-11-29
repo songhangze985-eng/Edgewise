@@ -347,6 +347,51 @@ async def check_feedback_survey_confirmation(redis):
     print("PASS: feedback receipt resumed after confirmation loss without repeating the survey count")
 
 
+async def check_expired_event_append(redis):
+    from app.core.migration import migrate_redis_to_mongo
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.research.auto_fields import get_auto_fields
+    from app.services.research_survey_service import ingest_events
+
+    receipts = mongo_store.collection("system_indexes")
+    update_one = receipts.update_one
+
+    async def lose_checkpoint(query, update, **kwargs):
+        if update.get("$set", {}).get("phase") == "stream_appended":
+            raise OSError("injected interruption after stream append")
+        return await update_one(query, update, **kwargs)
+
+    for migrated in (False, True):
+        user = SimpleNamespace(id=f"expired-append-smoke-{int(migrated)}")
+        await set_json(redis, f"user:{user.id}", {"id": user.id, "research_consent": {"accepted": True}})
+        stream_key = f"research:event:{user.id}"
+        item = {"event": "nav.change", "props": {"reselect": True, "_client_event_id": "before-checkpoint"}}
+        with patch.object(receipts, "update_one", side_effect=lose_checkpoint):
+            _, _, outcomes = await ingest_events(redis, user, [item])
+        assert outcomes[0]["status"] == "retry"
+        [(event_id, payload)] = await redis.xrange(stream_key)
+        receipt_key = payload["append_receipt"]
+        await receipts.update_one(
+            {"_id": receipt_key.removesuffix(":stream")},
+            {"$set": {"started_at": "2000-01-01T00:00:00+00:00"}},
+            upsert=False,
+        )
+        await redis.delete(receipt_key)
+        if migrated:
+            assert (await migrate_redis_to_mongo(redis, mongo_store))["errors"] == 0
+            await redis.delete(stream_key)
+        _, ids, outcomes = await ingest_events(redis, user, [item])
+        assert ids == [event_id] and outcomes == [{"status": "accepted", "event_id": event_id}]
+        _, _, duplicate = await ingest_events(redis, user, [item])
+        assert duplicate == [{"status": "duplicate", "event_id": event_id}]
+        assert len(await redis.xrange(stream_key)) == (0 if migrated else 1)
+        events = mongo_store.collection("research_events")
+        assert await events.count_documents({"user_id": user.id, "_append_receipt": receipt_key}) == 1
+        assert (await get_auto_fields(redis, user.id))["entry_reselect_count"] == 1
+    print("PASS: expired append receipts reused exact evidence from Redis and from MongoDB after migration")
+
+
 async def check_survey_cycle_withdrawal(redis):
     from app.core.mongo_client import mongo_store
     from app.core.redis_client import set_json
@@ -1577,6 +1622,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                         client, root, {**env, "REDIS_URL": f"redis://127.0.0.1:{redis_port}/1"},
                     )
                     await check_feedback_survey_confirmation(client)
+                    await check_expired_event_append(client)
                     await check_survey_cycle_withdrawal(client)
                     await check_survey_answer_cycle(client)
                 finally:

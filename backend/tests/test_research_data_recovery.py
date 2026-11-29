@@ -55,7 +55,9 @@ class StreamRedis(FakeRedis):
             return saved
         if datetime.now(timezone.utc).timestamp() * 1000 >= deadline:
             return None
-        event_id = await self.xadd(stream, {"event": event, "ts": ts, "props": props})
+        event_id = await self.xadd(stream, {
+            "event": event, "ts": ts, "props": props, "append_receipt": receipt, "append_consent_cycle": cycle,
+        })
         saved = json.dumps([event_id, ts, cycle])
         await self.set(receipt, saved)
         return saved
@@ -70,8 +72,11 @@ class StreamRedis(FakeRedis):
     async def xrange(self, key, min="-", max="+", count=1000):
         entries = self.streams.get(key, [])
         if min != "-":
-            previous = int(min.removeprefix("(").split("-")[-1])
-            entries = [entry for entry in entries if int(entry[0].split("-")[-1]) > previous]
+            previous = tuple(map(int, min.removeprefix("(").split("-")))
+            entries = [entry for entry in entries if tuple(map(int, entry[0].split("-"))) > previous]
+        if max != "+":
+            last = tuple(map(int, max.split("-")))
+            entries = [entry for entry in entries if tuple(map(int, entry[0].split("-"))) <= last]
         return entries[:count]
 
 
@@ -254,6 +259,27 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(session[FOLLOWUP_DELIVERIES]["request-expired-append"]["events"])
         stream = [row["event"] for _, row in self.redis.streams.get("research:event:u1", [])]
         self.assertNotIn("feedback.view", stream)
+
+    async def test_daily_derive_recovers_followup_when_its_redis_receipt_expires(self):
+        user = await self.prepare_followup()
+        payload = ResearchFollowupUpdate(revised=True, submission_id="expired-checkpoint")
+        receipts = mongo_store.collection("system_indexes")
+        with patch.object(receipts, "update_one", side_effect=OSError("append checkpoint unavailable")):
+            with self.assertRaises(HTTPException) as pending:
+                await apply_research_followup(self.redis, "followup", user, payload)
+        self.assertEqual(pending.exception.status_code, 503)
+        receipt = await receipts.find_one({"doc_type": "research_event_receipt", "phase": "awaiting_stream"})
+        await receipts.update_one(
+            {"_id": receipt["_id"]}, {"$set": {"started_at": "2000-01-01T00:00:00+00:00"}}, upsert=False,
+        )
+        await self.redis.delete(f"{receipt['_id']}:stream")
+
+        self.assertEqual(await run_daily_derive(self.redis, user.id), 1)
+
+        session = await mongo_store.find_by_cache_key("session:followup")
+        self.assertNotIn("events", session[FOLLOWUP_DELIVERIES]["request-expired-checkpoint"])
+        self.assertEqual((await get_auto_fields(self.redis, user.id))["revision_count"], 1)
+        self.assertEqual([fields["event"] for _, fields in self.redis.streams["research:event:u1"]], ["answer.revise"])
 
     async def test_research_followup_does_not_replay_across_consent_cycles(self):
         user = await self.prepare_followup()
@@ -1187,9 +1213,9 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(durable["consent_cycle"], cycle)
         self.assertEqual((await get_auto_fields(self.redis, "u1"))["entry_reselect_count"], 1)
 
-    async def test_expired_stream_receipt_cannot_append_a_second_event(self):
+    async def test_expired_stream_receipt_recovers_the_original_entry_and_dispatches_once(self):
         user = SimpleNamespace(id="u1")
-        item = {"event": "nav.change", "props": {"_client_event_id": "expired"}}
+        item = {"event": "nav.change", "props": {"_client_event_id": "expired", "reselect": True}}
         receipts = mongo_store.collection("system_indexes")
         with patch.object(receipts, "update_one", side_effect=OSError("checkpoint unavailable")):
             _, _, first = await ingest_events(self.redis, user, [item])
@@ -1200,9 +1226,69 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
             {"$set": {"started_at": (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()}},
         )
         await self.redis.delete(f"{receipt['_id']}:stream")
-        _, _, repeated = await ingest_events(self.redis, user, [item])
-        self.assertEqual(repeated[0]["status"], "retry")
+        event_id = self.redis.streams["research:event:u1"][0][0]
+        results = await asyncio.gather(
+            ingest_events(self.redis, user, [item]),
+            ingest_events(self.redis, user, [item]),
+        )
+        self.assertEqual(sum(outcomes == [{"status": "accepted", "event_id": event_id}] for _, _, outcomes in results), 1)
+        _, _, duplicate = await ingest_events(self.redis, user, [item])
+        self.assertEqual(duplicate, [{"status": "duplicate", "event_id": event_id}])
         self.assertEqual(len(self.redis.streams["research:event:u1"]), 1)
+        self.assertEqual((await get_auto_fields(self.redis, user.id))["entry_reselect_count"], 1)
+
+    async def test_expired_awaiting_stream_receipt_recovers_from_a_migrated_event(self):
+        user = SimpleNamespace(id="u1")
+        cycle = "2026-01-01T00:00:00+00:00"
+        await set_json(self.redis, "user:u1", {"id": user.id, "research_consent": {"accepted": True, "accepted_at": cycle}})
+        item = {"event": "nav.change", "props": {"_client_event_id": "migrated-expired", "reselect": True}}
+        receipts = mongo_store.collection("system_indexes")
+        with patch.object(receipts, "update_one", side_effect=OSError("checkpoint unavailable")):
+            _, _, first = await ingest_events(self.redis, user, [item])
+        self.assertEqual(first[0]["status"], "retry")
+        event_id, fields = self.redis.streams["research:event:u1"][0]
+        token = fields["append_receipt"]
+        self.assertEqual((await migrate_redis_to_mongo(self.redis, mongo_store))["migrated_events"], 1)
+        await receipts.update_one(
+            {"_id": token.removesuffix(":stream")},
+            {"$set": {"started_at": "2000-01-01T00:00:00+00:00"}},
+        )
+        self.redis.streams.pop("research:event:u1")
+        await self.redis.delete(token)
+
+        _, ids, outcome = await ingest_events(self.redis, user, [item])
+
+        self.assertEqual(outcome, [{"status": "accepted", "event_id": event_id}])
+        self.assertEqual(ids, [event_id])
+        self.assertFalse(self.redis.streams.get("research:event:u1"))
+        self.assertEqual((await get_auto_fields(self.redis, user.id))["entry_reselect_count"], 1)
+        stored = await mongo_store.collection("research_events").find_one({"_id": f"u1:{event_id}"})
+        self.assertEqual((stored["_append_receipt"], stored["consent_cycle"]), (token, cycle))
+        exported = await read_event_stream(self.redis, user.id)
+        self.assertEqual(set(exported[0]), {"id", "event", "ts", "props", "consent_cycle"})
+
+    async def test_expired_legacy_event_with_matching_payload_is_not_used_as_append_proof(self):
+        user = SimpleNamespace(id="u1")
+        item = {"event": "nav.change", "props": {"_client_event_id": "historical", "reselect": True}}
+        receipts = mongo_store.collection("system_indexes")
+        with patch.object(receipts, "update_one", side_effect=OSError("checkpoint unavailable")):
+            _, _, first = await ingest_events(self.redis, user, [item])
+        self.assertEqual(first[0]["status"], "retry")
+        _, fields = self.redis.streams["research:event:u1"][0]
+        token = fields.pop("append_receipt")
+        fields.pop("append_consent_cycle")
+        await receipts.update_one(
+            {"_id": token.removesuffix(":stream")},
+            {"$set": {"started_at": "2000-01-01T00:00:00+00:00"}},
+        )
+        await self.redis.delete(token)
+
+        _, ids, outcome = await ingest_events(self.redis, user, [item])
+
+        self.assertEqual(ids, [])
+        self.assertEqual(outcome, [{"status": "retry", "reason": "processing_unconfirmed"}])
+        self.assertEqual(len(self.redis.streams["research:event:u1"]), 1)
+        self.assertNotIn("entry_reselect_count", await get_auto_fields(self.redis, user.id))
 
     async def test_concurrent_retries_resume_survey_without_reapplying_derivation(self):
         user = SimpleNamespace(id="u1")
