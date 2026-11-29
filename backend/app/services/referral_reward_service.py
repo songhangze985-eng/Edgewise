@@ -9,7 +9,6 @@ from typing import Any
 
 from redis.asyncio import Redis
 
-from app.core.redis_client import get_json, set_json
 from app.research.experiment_config import FORCED_BY_ARM
 
 REFERRAL_INCENTIVE_OPTIONS = ("task_equity", "cash", "none")
@@ -24,28 +23,19 @@ def pick_referral_incentive_for_user(user_id: str) -> str:
     return REFERRAL_INCENTIVE_OPTIONS[digest % len(REFERRAL_INCENTIVE_OPTIONS)]
 
 
-async def ensure_experiment_referral_incentive(redis: Redis, user_data: dict[str, Any]) -> dict[str, Any]:
-    """When experiment forces incentive type, assign once at consent/arm time."""
-    if not FORCED_BY_ARM.get("referral_incentive"):
-        return user_data
-    assignment = user_data.get("experiment_assignment") or {}
-    if not assignment.get("arm"):
-        return user_data
-    if user_data.get("referral_incentive_assigned"):
-        return user_data
-
+def apply_experiment_referral_incentive(user_data: dict[str, Any], assigned_at: str) -> bool:
+    """Assign the forced incentive as part of an experiment assignment update."""
+    if not FORCED_BY_ARM.get("referral_incentive") or user_data.get("referral_incentive_assigned"):
+        return False
     incentive = pick_referral_incentive_for_user(user_data["id"])
     user_data["referral_incentive"] = incentive
     user_data["referral_incentive_assigned"] = True
-    assigned_at = _now_iso()
     user_data["referral_incentive_assignment"] = {
         "type": incentive,
         "assigned_at": assigned_at,
         "source": "user_hash_bucket",
     }
-    user_data["updated_at"] = assigned_at
-    await set_json(redis, f"user:{user_data['id']}", user_data)
-    return user_data
+    return True
 
 
 async def append_reward_entry(

@@ -1172,8 +1172,14 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_research_referrals_exclude_withdrawals_and_old_bindings(self):
         inviter = {"id": "u1", "research_consent": {"accepted": True},
                    "experiment_assignment": {"arm": "00"}}
-        from app.services.referral_reward_service import ensure_experiment_referral_incentive
-        await ensure_experiment_referral_incentive(self.redis, inviter)
+        await set_json(self.redis, "user:u1", inviter)
+
+        async def publish(redis, key):
+            record = await mongo_store.find_by_cache_key(key)
+            await redis.set(key, json.dumps(record))
+
+        with patch("app.core.document_updates.refresh_json_cache", side_effect=publish):
+            await research_service.assign_experiment_arm(self.redis, "u1")
         invitee = {"id": "u2", "referred_by": "u1", "research_consent": {"accepted": True}}
         await set_json(self.redis, "user:u2", invitee)
         await set_json(self.redis, "research:invite_event:u1:u2", {"created_at": "2026-01-01T00:00:00Z"})

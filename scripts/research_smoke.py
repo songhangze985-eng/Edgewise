@@ -140,9 +140,26 @@ def check_lgd_completion(port, token):
 
 
 async def check_practice_completion_with_withdrawal(port, token):
+    from pymongo import MongoClient
+
     consent = "/api/v1/research/consent"
     sessions = "/api/v1/interview/sessions"
-    request(port, consent, {"accepted": True}, token)
+    accepted = await asyncio.gather(*(
+        asyncio.to_thread(request, port, consent, {"accepted": True, "experiment_arm": "11"}, token)
+        for _ in range(5)
+    ))
+    assert len({result["accepted_at"] for result in accepted}) == 1, accepted
+    public_user = request(port, "/api/v1/auth/me", token=token)
+    with MongoClient(mongo_uri) as mongo:
+        db = mongo[mongo_db_name]
+        record = db.users.find_one({"_id": f"user:{public_user['id']}"})
+        assert record["experiment_assignment"] == public_user["experiment_assignment"]
+        assert record["experiment_assignment"]["arm"] == "11"
+        assert record["referral_incentive_assignment"]["type"] == public_user["referral_incentive"]
+        assert db.research_events.count_documents({
+            "user_id": public_user["id"], "event": "research.arm.assigned",
+        }) == 1
+    print("PASS: concurrent first consents saved one assignment, incentive and assignment event")
     practice = request(port, sessions, {
         "type": "interview",
         "topic": "实验指派练习",

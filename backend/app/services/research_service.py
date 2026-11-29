@@ -33,6 +33,7 @@ from app.research.auto_fields import set_auto_field
 from app.research.events import current_cycle_posttest_dates
 from app.research.pipeline import emit_server_event
 from app.research.survey_engine import clear_survey_on_withdraw
+from app.services.referral_reward_service import apply_experiment_referral_incentive
 from app.services.session_access import require_accessible_session
 from app.services.referral_service import ensure_user_invite_code
 
@@ -142,54 +143,59 @@ def _schedule_research_dates(assigned_at: str) -> tuple[str, str]:
 
 async def assign_experiment_arm(
     redis: Redis,
-    user_data: dict[str, Any],
+    user_id: str,
     *,
     override_arm: str | None = None,
     source: str = "random_balanced",
 ) -> dict[str, Any]:
-    existing = user_data.get("experiment_assignment")
-    if existing and existing.get("arm"):
-        from app.services.referral_reward_service import ensure_experiment_referral_incentive
+    selected: dict[str, Any] | None = None
 
-        await ensure_experiment_referral_incentive(redis, user_data)
-        return existing
+    async def change(record: dict[str, Any]) -> bool | Unchanged[bool]:
+        nonlocal selected
+        now = datetime.now(timezone.utc).isoformat()
+        new_assignment = not (record.get("experiment_assignment") or {}).get("arm")
+        if new_assignment:
+            if selected is None:
+                override = override_arm.strip() if override_arm else None
+                if override is not None:
+                    parse_experiment_arm(override)
+                arm, origin = await _pick_balanced_arm(
+                    redis, user_id, override_arm=override,
+                    source="query_override" if override_arm else source,
+                )
+                selected = _assignment_record(arm, source=origin, assigned_at=now)
+            record["experiment_assignment"] = selected
+            posttest_due, followup_due = _schedule_research_dates(selected["assigned_at"])
+            record["posttest_due_at"] = posttest_due
+            record["followup_task_due_at"] = followup_due
+        assigned_incentive = apply_experiment_referral_incentive(record, now)
+        if not (new_assignment or assigned_incentive):
+            return Unchanged(False)
+        record["updated_at"] = now
+        return new_assignment
 
-    now = datetime.now(timezone.utc).isoformat()
-    if override_arm:
-        override_arm = override_arm.strip()
-        parse_experiment_arm(override_arm)
-        source = "query_override"
-    arm, source = await _pick_balanced_arm(redis, user_data["id"], override_arm=override_arm, source=source)
-
-    assignment = _assignment_record(arm, source=source, assigned_at=now)
-    user_data["experiment_assignment"] = assignment
-    posttest_due, followup_due = _schedule_research_dates(now)
-    user_data["posttest_due_at"] = posttest_due
-    user_data["followup_task_due_at"] = followup_due
-    user_data["updated_at"] = now
-    await set_json(redis, f"user:{user_data['id']}", user_data)
-    await emit_server_event(
-        redis,
-        user_data["id"],
-        "research.arm.assigned",
-        {
-            "arm": assignment["arm"],
-            "factors": assignment["factors"],
-        },
-    )
-    from app.services.referral_reward_service import ensure_experiment_referral_incentive
-
-    user_data = await ensure_experiment_referral_incentive(redis, user_data)
-    return user_data.get("experiment_assignment") or assignment
+    updated = await update_cached_document(redis, f"user:{user_id}", change)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    record, new_assignment, _ = updated
+    assignment = record["experiment_assignment"]
+    if new_assignment:
+        await emit_server_event(
+            redis, user_id, "research.arm.assigned",
+            {"arm": assignment["arm"], "factors": assignment["factors"]},
+        )
+    return assignment
 
 
-async def accelerate_research_dates(redis: Redis, user_data: dict[str, Any]) -> dict[str, Any]:
-    now = datetime.now(timezone.utc).isoformat()
-    user_data["posttest_due_at"] = now
-    user_data["followup_task_due_at"] = now
-    user_data["updated_at"] = now
-    await set_json(redis, f"user:{user_data['id']}", user_data)
-    return user_data
+async def accelerate_research_dates(redis: Redis, user_id: str) -> dict[str, Any] | None:
+    def change(record: dict[str, Any]) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        record["posttest_due_at"] = now
+        record["followup_task_due_at"] = now
+        record["updated_at"] = now
+
+    updated = await update_cached_document(redis, f"user:{user_id}", change)
+    return updated[0] if updated is not None else None
 
 
 def experiment_participation_mode(user_data: dict[str, Any]) -> str | None:
@@ -348,7 +354,7 @@ async def set_research_consent(
         if payload.experiment_arm or not user_data.get("experiment_assignment"):
             await assign_experiment_arm(
                 redis,
-                user_data,
+                user.id,
                 override_arm=payload.experiment_arm,
                 source="query_override" if payload.experiment_arm else "consent_accept",
             )
@@ -463,7 +469,9 @@ async def get_posttest_status(
         return ResearchPosttestStatus()
 
     if accelerate:
-        user_data = await accelerate_research_dates(redis, user_data)
+        user_data = await accelerate_research_dates(redis, user.id)
+        if user_data is None or not user_research_eligible(user_data):
+            return ResearchPosttestStatus()
 
     now = datetime.now(timezone.utc)
     due_at = _parse_iso(user_data.get("posttest_due_at"))

@@ -100,10 +100,9 @@ async def accelerate_posttest_dates(
     redis: Redis = Depends(get_redis),
     current_user: UserInDB = Depends(get_current_user),
 ) -> MessageResponse:
-    user_data = await get_json(redis, f"user:{current_user.id}")
+    user_data = await accelerate_research_dates(redis, current_user.id)
     if user_data is None:
         return MessageResponse(message="User not found")
-    await accelerate_research_dates(redis, user_data)
     return MessageResponse(message="Research due dates set to now")
 
 

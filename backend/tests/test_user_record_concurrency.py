@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from document_update_fixture import overlap_document_writes
 from test_mongo_cache_ratelimit_memory import FakeRedis
@@ -11,7 +11,7 @@ from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.core.redis_client import set_json
 from app.core.security import hash_password
 from app.models.schemas import UserLogin
-from app.services import auth_service, referral_service
+from app.services import auth_service, referral_service, research_service
 
 
 class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
@@ -112,3 +112,40 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
             recovered = await referral_service.ensure_user_invite_code(self.redis, self.user)
         self.assertEqual(recovered["invite_code"], "SAVEDCODE")
         self.assertIsNone(await lookup_user_id_by_invite_code(self.redis, "UNUSEDCODE"))
+
+    async def test_concurrent_initial_assignments_share_one_saved_group_and_event(self):
+        await set_json(self.redis, self.key, self.user)
+        assignments = []
+
+        async def assign():
+            assignments.append(await research_service.assign_experiment_arm(self.redis, self.user["id"]))
+
+        with (
+            patch.object(research_service, "_pick_balanced_arm", AsyncMock(return_value=("11", "random_balanced"))),
+            patch.object(research_service, "emit_server_event", new_callable=AsyncMock) as emit,
+        ):
+            self.assertIsNone(await overlap_document_writes(self.users, assign, assign))
+        record = await mongo_store.find_by_cache_key(self.key)
+        self.assertEqual(assignments, [record["experiment_assignment"]] * 2)
+        emit.assert_awaited_once_with(
+            self.redis, self.user["id"], "research.arm.assigned",
+            {"arm": "11", "factors": {"continuity": 1, "participation": 1}},
+        )
+        self.assertEqual(record["referral_incentive"], record["referral_incentive_assignment"]["type"])
+        self.assertEqual(json.loads(await self.redis.get(self.key)), record)
+
+    async def test_research_date_acceleration_preserves_concurrent_withdrawal(self):
+        await set_json(self.redis, self.key, self.user)
+
+        def accelerate():
+            return research_service.accelerate_research_dates(self.redis, self.user["id"])
+
+        async def withdraw():
+            await set_json(self.redis, self.key, {**self.user, "research_consent": {
+                "accepted": False, "version": "test",
+            }})
+
+        accelerated = await overlap_document_writes(self.users, accelerate, withdraw)
+        self.assertFalse(accelerated["research_consent"]["accepted"])
+        self.assertEqual(accelerated["posttest_due_at"], accelerated["followup_task_due_at"])
+        self.assertEqual(await mongo_store.find_by_cache_key(self.key), accelerated)

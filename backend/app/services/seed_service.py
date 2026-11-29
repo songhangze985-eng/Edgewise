@@ -250,7 +250,7 @@ async def seed_demo_user_if_needed(redis: Redis) -> dict | None:
         if user:
             user = await ensure_user_invite_code(redis, user)
             if user.get("research_consent", {}).get("accepted") and not user.get("experiment_assignment"):
-                await assign_experiment_arm(redis, user, source="seed")
+                await assign_experiment_arm(redis, existing_id, source="seed")
                 user = await get_json(redis, f"user:{existing_id}")
         return user
 
@@ -277,8 +277,8 @@ async def seed_demo_user_if_needed(redis: Redis) -> dict | None:
     }
     await set_json(redis, f"user:{user_id}", user_record)
     await index_user_registration(redis, user_id=user_id, email=DEMO_EMAIL)
-    user_record = await ensure_user_invite_code(redis, user_record)
-    await assign_experiment_arm(redis, user_record, source="seed")
+    await ensure_user_invite_code(redis, user_record)
+    await assign_experiment_arm(redis, user_id, source="seed")
     return await get_json(redis, f"user:{user_id}")
 
 
