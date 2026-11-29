@@ -45,6 +45,7 @@ from app.research.events import append_research_event
 from app.research.keys import survey_queue_key, survey_state_key
 from app.research.survey_engine import (
     get_survey_state,
+    _load_survey_scope,
     _set_state_field,
     enqueue_trigger,
     record_survey_response,
@@ -294,10 +295,11 @@ class TestMongoCacheRateLimitMemory(unittest.IsolatedAsyncioTestCase):
         )
 
         # Write multiple distinct survey state fields sequentially
-        await _set_state_field(self.redis, uid, "feedback_view_count", 2)
-        await _set_state_field(self.redis, uid, "report_view_count", 3)
-        await _set_state_field(self.redis, uid, "agent_used", True)
-        await _set_state_field(self.redis, uid, "declined_items", ["A1", "B2"])
+        scope = await _load_survey_scope(self.redis, uid)
+        await _set_state_field(self.redis, scope, "feedback_view_count", 2)
+        await _set_state_field(self.redis, scope, "report_view_count", 3)
+        await _set_state_field(self.redis, scope, "agent_used", True)
+        await _set_state_field(self.redis, scope, "declined_items", ["A1", "B2"])
 
         # Clear Redis hash completely and verify MongoDB retained ALL 4 fields without overwriting!
         await self.redis.delete(survey_state_key(uid))

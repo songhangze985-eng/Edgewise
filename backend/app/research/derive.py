@@ -512,7 +512,7 @@ async def derive_daily_aggregates(redis: Redis, user_id: str) -> None:
         await set_auto_field(redis, user_id, "inactive_3d", 1)
         from app.research.survey_engine import handle_survey_trigger_event
 
-        await handle_survey_trigger_event(redis, user_id, "inactive.3d", {})
+        await handle_survey_trigger_event(redis, user_id, "inactive.3d", {"_consent_accepted_at": cycle})
 
     counts = await get_research_referral_counts(redis, user_id, user_data)
     if counts:

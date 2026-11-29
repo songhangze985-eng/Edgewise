@@ -14,7 +14,7 @@ from redis.asyncio import Redis
 
 from app.core.index_store import get_all_user_ids
 from app.core.mongo_client import mongo_store
-from app.core.redis_client import get_json
+from app.core.redis_client import get_durable_json, get_json
 from app.models.schemas import ResearchSurveyContext, UserInDB
 from app.research.admin_stats.privacy import export_user_pseudonym
 from app.research.auto_fields import get_auto_metadata
@@ -39,13 +39,7 @@ async def pending_survey(
     *,
     context: str | None,
 ) -> dict[str, Any]:
-    user_data = await get_json(redis, f"user:{user.id}") or {}
-    return await get_pending_survey_items(
-        redis,
-        user.id,
-        context=context,
-        posttest_j1_done=bool(current_cycle_posttest_dates(user_data)["posttest_completed_at"]),
-    )
+    return await get_pending_survey_items(redis, user.id, context=context)
 
 
 async def submit_survey_answers(
@@ -59,7 +53,7 @@ async def submit_survey_answers(
 ) -> list[dict[str, Any]]:
     from app.research.admin_stats.cache import invalidate_stats_cache
 
-    user_data = await get_json(redis, f"user:{user.id}") or {}
+    user_data = await get_durable_json(redis, f"user:{user.id}") or {}
     consent = user_data.get("research_consent") or {}
     if not consent.get("accepted") or consent.get("withdrawn_at"):
         raise HTTPException(status_code=403, detail="Research consent required")
@@ -153,7 +147,7 @@ async def submit_survey_answers(
                 item_id,
                 value=item.get("value"),
                 skipped=bool(item.get("skipped")),
-                expected_consent_at=consent.get("accepted_at") if offer_event_id or answer_context else None,
+                expected_consent_at=consent.get("accepted_at"),
                 submission_receipt_id=receipt_id,
                 offer_event_id=offer_event_id,
             )

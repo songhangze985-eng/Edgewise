@@ -8,7 +8,7 @@ from typing import Any
 from redis.asyncio import Redis
 
 from app.core.mongo_client import mongo_store
-from app.core.redis_client import get_json
+from app.core.redis_client import get_durable_json, get_json
 from app.research.keys import event_stream_key
 
 _APPEND_CLIENT_STREAM_EVENT = """
@@ -229,6 +229,13 @@ async def persist_stream_event(
     })
 
 
+def event_matches_consent_cycle(props: dict[str, Any], consent: dict[str, Any]) -> bool:
+    reported = props.get("_consent_accepted_at")
+    if reported is not None:
+        return reported == consent.get("accepted_at")
+    return "_consent_accepted_at" not in props or not consent.get("had_declined")
+
+
 async def append_research_event(
     redis: Redis,
     user_id: str,
@@ -245,9 +252,14 @@ async def append_research_event(
     if event not in ALLOWED_CLIENT_EVENTS and event not in SERVER_EVENTS:
         return None
 
+    props = props or {}
     consent_cycle = None
     if not skip_consent_check:
-        user_data = await get_json(redis, f"user:{user_id}")
+        key = f"user:{user_id}"
+        if "_consent_accepted_at" in props:
+            user_data = await get_durable_json(redis, key)
+        else:
+            user_data = await get_json(redis, key)
         if not user_has_research_consent(user_data):
             if event not in (
                 "research.consent.granted",
@@ -261,14 +273,13 @@ async def append_research_event(
         else:
             consent = user_data["research_consent"]
             consent_cycle = consent.get("accepted_at")
-            reported_cycle = (props or {}).get("_consent_accepted_at")
-            if reported_cycle is not None and reported_cycle != consent_cycle:
+            if not event_matches_consent_cycle(props, consent):
                 return None
-            if not await session_matches_consent_cycle(redis, user_id, props or {}, consent):
+            if not await session_matches_consent_cycle(redis, user_id, props, consent):
                 return None
 
     if event in ("referral.bound", "referral.qualified_activation"):
-        invitee_id = (props or {}).get("invitee_id")
+        invitee_id = props.get("invitee_id")
         if not isinstance(invitee_id, str) or not invitee_id:
             return None
         invitee = await get_json(redis, f"user:{invitee_id}") or {}
@@ -279,7 +290,7 @@ async def append_research_event(
     payload = {
         "event": event,
         "ts": timestamp,
-        "props": json.dumps(props or {}, ensure_ascii=False),
+        "props": json.dumps(props, ensure_ascii=False),
     }
     stream_key = event_stream_key(user_id)
     if stream_receipt is None:
@@ -296,7 +307,7 @@ async def append_research_event(
         consent_cycle = redis_cycle or None
     if on_stream_append is not None:
         await on_stream_append(entry_id, timestamp, consent_cycle)
-    await persist_stream_event(user_id, event, props or {}, entry_id, timestamp, consent_cycle, source)
+    await persist_stream_event(user_id, event, props, entry_id, timestamp, consent_cycle, source)
     return entry_id
 
 

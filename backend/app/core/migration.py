@@ -228,11 +228,12 @@ async def migrate_redis_to_mongo(
                 continue
 
             if key.startswith("research:survey:") and key.endswith(":state") and hasattr(redis, "hgetall"):
-                user_id = key[len("research:survey:") : -len(":state")]
+                storage_id = key[len("research:survey:") : -len(":state")]
+                user_id = storage_id.partition(":cycle:")[0]
                 raw_hash = await redis.hgetall(key)
                 if raw_hash:
                     imported = await _import_missing_survey_fields(
-                        target_store, f"survey:state:{user_id}", user_id, "survey_state", raw_hash,
+                        target_store, f"survey:state:{storage_id}", user_id, "survey_state", raw_hash,
                     )
                     stats["migrated_surveys"] += int(imported)
                 continue

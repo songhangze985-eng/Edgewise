@@ -29,7 +29,7 @@ from app.research.blind_review import enqueue_posttest_for_blind_review, list_bl
 from app.research.keys import auto_hash_key, auto_meta_key, blind_pool_key, survey_hash_key, survey_queue_key, survey_shown_key, survey_state_key
 from app.research.pipeline import emit_server_event
 from app.research.client_events import ingest_client_events
-from app.research import events
+from app.research import events, survey_engine
 from app.research.events import read_event_stream
 from app.research.survey_engine import _is_answered_or_declined, enqueue_trigger, get_pending_survey_items, get_survey_answers, get_survey_state, handle_survey_trigger_event, record_survey_response
 from app.services.research_survey_service import export_research_panel, export_research_panel_csv, pending_survey, run_daily_derive, submit_survey_answers, ingest_events
@@ -342,6 +342,125 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(accepted.withdrawn_at)
         self.assertGreaterEqual(accepted.accepted_at, withdrawn.withdrawn_at)
         self.assertNotEqual(accepted.accepted_at, prior_cycle)
+
+    async def test_delayed_withdrawal_cleanup_preserves_new_survey_queue_state_and_quota(self):
+        user = await self.prepare_followup()
+        record = await mongo_store.find_by_cache_key("user:u1")
+        await set_json(self.redis, "user:u1", {**record, "invite_code": "ALREADY", "experiment_assignment": {"arm": "00"}})
+        await enqueue_trigger(self.redis, user.id, "feedback_view_first")
+        await get_pending_survey_items(self.redis, user.id)
+        cleanup = research_service.clear_survey_on_withdraw
+        reached, release = asyncio.Event(), asyncio.Event()
+
+        async def delay_cleanup(*args):
+            reached.set()
+            await release.wait()
+            await cleanup(*args)
+
+        with patch.object(research_service, "clear_survey_on_withdraw", side_effect=delay_cleanup):
+            withdrawn = asyncio.create_task(
+                research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=False)),
+            )
+            try:
+                await asyncio.wait_for(reached.wait(), 2)
+                accepted = await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=True))
+                await handle_survey_trigger_event(self.redis, user.id, "agent.message.user")
+                first = await get_pending_survey_items(self.redis, user.id)
+                second = await get_pending_survey_items(self.redis, user.id)
+                self.assertEqual(first["answer_context"]["consent_accepted_at"], accepted.accepted_at)
+                self.assertEqual([item["id"] for item in first["items"]], ["A1", "A2", "A3"])
+                self.assertTrue(second["items"])
+            finally:
+                release.set()
+                await withdrawn
+        state = await get_survey_state(self.redis, user.id)
+        self.assertIs(state["agent_used"], True)
+        self.assertEqual((await get_pending_survey_items(self.redis, user.id))["blocked_reason"], "rate_limit")
+
+    async def test_late_survey_offer_neither_displays_old_items_nor_uses_new_cycle_quota(self):
+        user = await self.prepare_followup()
+        record = await mongo_store.find_by_cache_key("user:u1")
+        await set_json(self.redis, "user:u1", {**record, "invite_code": "ALREADY", "experiment_assignment": {"arm": "00"}})
+        await enqueue_trigger(self.redis, user.id, "feedback_view_first")
+        reserve = survey_engine._reserve_survey_offer
+        reached, release = asyncio.Event(), asyncio.Event()
+
+        async def delay_reservation(*args):
+            reached.set()
+            await release.wait()
+            return await reserve(*args)
+
+        with patch.object(survey_engine, "_reserve_survey_offer", side_effect=delay_reservation):
+            late = asyncio.create_task(get_pending_survey_items(self.redis, user.id))
+            try:
+                await asyncio.wait_for(reached.wait(), 2)
+                await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=False))
+                accepted = await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=True))
+            finally:
+                release.set()
+                old_offer = await late
+        self.assertEqual(old_offer["blocked_reason"], "no_consent")
+        self.assertFalse(old_offer["items"])
+        for _ in range(2):
+            pending = await get_pending_survey_items(self.redis, user.id)
+            self.assertEqual(pending["answer_context"]["consent_accepted_at"], accepted.accepted_at)
+            self.assertEqual([item["id"] for item in pending["items"]], ["A1", "A2", "A3"])
+        self.assertEqual((await get_pending_survey_items(self.redis, user.id))["blocked_reason"], "rate_limit")
+
+    async def test_old_untagged_client_and_server_events_do_not_trigger_in_new_cycle(self):
+        for producer in ("client", "server"):
+            with self.subTest(producer=producer):
+                user_id = f"user-{producer}"
+                record = {"id": user_id, "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00Z"}}
+                await set_json(self.redis, f"user:{user_id}", record)
+                persist = events.persist_stream_event
+
+                async def persist_and_reconsent(*args, **kwargs):
+                    await persist(*args, **kwargs)
+                    await set_json(self.redis, f"user:{user_id}", {
+                        "id": user_id,
+                        "research_consent": {"accepted": True, "accepted_at": "2026-01-02T00:00:00Z", "had_declined": True},
+                    })
+
+                with patch.object(events, "persist_stream_event", side_effect=persist_and_reconsent):
+                    if producer == "client":
+                        _, ids, _ = await ingest_events(self.redis, SimpleNamespace(id=user_id), [{
+                            "event": "feedback.view", "props": {"_client_event_id": "old-cycle"},
+                        }])
+                        self.assertEqual(len(ids), 1)
+                    else:
+                        await emit_server_event(self.redis, user_id, "feedback.view")
+                self.assertIsNone(await mongo_store.find_by_cache_key(f"survey:state:{user_id}"))
+                self.assertNotIn("feedback_viewed", await get_auto_fields(self.redis, user_id))
+
+    async def test_existing_reconsented_account_keeps_legacy_queue_until_next_transition(self):
+        user = await self.prepare_followup()
+        await set_json(self.redis, "user:u1", {
+            "id": user.id, "invite_code": "ALREADY", "experiment_assignment": {"arm": "00"},
+            "research_consent": {"accepted": True, "accepted_at": "2026-01-10T00:00:00Z", "had_declined": True},
+        })
+        await enqueue_trigger(self.redis, user.id, "feedback_view_first")
+        accepted = await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=True))
+        self.assertEqual(accepted.accepted_at, "2026-01-10T00:00:00Z")
+        self.assertIn("F2b", (await mongo_store.find_by_cache_key("survey:queue:u1"))["items"])
+        self.assertTrue(await get_survey_state(self.redis, user.id))
+
+    async def test_scoped_survey_state_recovery_preserves_owner_and_storage_key(self):
+        user = await self.prepare_followup()
+        record = await mongo_store.find_by_cache_key("user:u1")
+        await set_json(self.redis, "user:u1", {**record, "invite_code": "ALREADY", "experiment_assignment": {"arm": "00"}})
+        await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=False))
+        await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=True))
+        await handle_survey_trigger_event(self.redis, user.id, "agent.message.user")
+        current = await mongo_store.find_by_cache_key("user:u1")
+        storage_id = survey_engine.survey_storage_id(user.id, current)
+        key = f"survey:state:{storage_id}"
+        await mongo_store.delete_by_cache_key(key)
+        report = await migrate_redis_to_mongo(self.redis, mongo_store)
+        self.assertEqual(report["errors"], 0)
+        restored = await mongo_store.find_by_cache_key(key)
+        self.assertEqual(restored["user_id"], user.id)
+        self.assertIs(restored["fields"]["agent_used"], True)
 
     async def test_recoverable_counters_write_the_fields_checked_by_replay(self):
         from app.research.derive import counter_derivation_is_saved

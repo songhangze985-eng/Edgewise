@@ -347,6 +347,49 @@ async def check_feedback_survey_confirmation(redis):
     print("PASS: feedback receipt resumed after confirmation loss without repeating the survey count")
 
 
+async def check_survey_cycle_withdrawal(redis):
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.models.schemas import ResearchConsentUpdate
+    from app.research.survey_engine import enqueue_trigger, get_pending_survey_items, get_survey_state, handle_survey_trigger_event
+    from app.services import research_service
+
+    user = SimpleNamespace(id="survey-cycle-smoke")
+    await set_json(redis, f"user:{user.id}", {
+        "id": user.id, "invite_code": "ALREADY", "experiment_assignment": {"arm": "00"},
+        "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00+00:00"},
+    })
+    await enqueue_trigger(redis, user.id, "feedback_view_first")
+    assert (await get_pending_survey_items(redis, user.id))["items"]
+    cleanup = research_service.clear_survey_on_withdraw
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_cleanup(*args):
+        started.set()
+        await release.wait()
+        await cleanup(*args)
+
+    with patch.object(research_service, "clear_survey_on_withdraw", side_effect=delayed_cleanup):
+        withdrawal = asyncio.create_task(
+            research_service.set_research_consent(redis, user, ResearchConsentUpdate(accepted=False)),
+        )
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            accepted = await research_service.set_research_consent(redis, user, ResearchConsentUpdate(accepted=True))
+            await handle_survey_trigger_event(redis, user.id, "agent.message.user")
+            for _ in range(2):
+                offered = await get_pending_survey_items(redis, user.id)
+                assert [item["id"] for item in offered["items"]] == ["A1", "A2", "A3"]
+                assert offered["answer_context"]["consent_accepted_at"] == accepted.accepted_at
+        finally:
+            release.set()
+            await withdrawal
+    assert await mongo_store.find_by_cache_key(f"survey:queue:{user.id}") is None
+    assert (await get_survey_state(redis, user.id))["agent_used"] is True
+    assert (await get_pending_survey_items(redis, user.id))["blocked_reason"] == "rate_limit"
+    print("PASS: late withdrawal cleanup preserved the new consent cycle's survey queue and quota")
+
+
 async def check_referral_and_membership(port, admin_token, invite_codes):
     from pymongo import MongoClient
     from app.core.mongo_client import key_to_collection_and_id
@@ -1371,6 +1414,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                         client, root, {**env, "REDIS_URL": f"redis://127.0.0.1:{redis_port}/1"},
                     )
                     await check_feedback_survey_confirmation(client)
+                    await check_survey_cycle_withdrawal(client)
                 finally:
                     await client.aclose()
                     await mongo_store._motor_client.drop_database(mongo_db_name)

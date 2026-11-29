@@ -31,6 +31,7 @@ from app.research.admin_stats.privacy import export_user_pseudonym
 from app.research.blind_review import enqueue_posttest_for_blind_review, get_posttest_review_export
 from app.research.auto_fields import set_auto_fields
 from app.research.events import current_cycle_posttest_dates
+from app.research.keys import SURVEY_STATE_CYCLE_FIELD, survey_storage_id
 from app.research.pipeline import emit_server_event
 from app.research.survey_engine import clear_survey_on_withdraw
 from app.services.referral_reward_service import apply_experiment_referral_incentive
@@ -359,10 +360,12 @@ async def set_research_consent(
                 source="query_override" if payload.experiment_arm else "consent_accept",
             )
 
-    def change(record: dict[str, Any]) -> dict[str, Any]:
+    def change(record: dict[str, Any]) -> tuple[dict[str, Any], str]:
         now = datetime.now(timezone.utc).isoformat()
         previous = record.get("research_consent") or {}
-        cycle = previous.get("accepted_at") if payload.accepted and user_research_eligible(record) else None
+        previous_storage_id = survey_storage_id(user.id, record)
+        continuing = user_research_eligible(record)
+        cycle = previous.get("accepted_at") if payload.accepted and continuing else None
         had_declined = bool(previous.get("had_declined")) or previous.get("accepted") is False
         consent = {
             "accepted": payload.accepted,
@@ -371,9 +374,11 @@ async def set_research_consent(
             "had_declined": had_declined or not payload.accepted,
             "withdrawn_at": None if payload.accepted else now,
         }
+        if payload.accepted and had_declined and not continuing:
+            record[SURVEY_STATE_CYCLE_FIELD] = consent["accepted_at"]
         record["research_consent"] = consent
         record["updated_at"] = now
-        return consent
+        return consent, previous_storage_id
 
     try:
         updated = await update_cached_document(redis, key, change)
@@ -381,17 +386,19 @@ async def set_research_consent(
         raise HTTPException(status_code=409, detail="User is being updated") from None
     if updated is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    _, consent_record, _ = updated
+    _, (consent_record, previous_storage_id), _ = updated
 
     from app.research.admin_stats.cache import invalidate_stats_cache
 
     await invalidate_stats_cache(redis)
 
     if payload.accepted:
-        await emit_server_event(redis, user.id, "research.consent.granted", {"version": RESEARCH_CONSENT_VERSION})
+        await emit_server_event(redis, user.id, "research.consent.granted", {
+            "version": RESEARCH_CONSENT_VERSION, "_consent_accepted_at": consent_record["accepted_at"],
+        })
     else:
         await emit_server_event(redis, user.id, "research.consent.withdrawn", {})
-        await clear_survey_on_withdraw(redis, user.id)
+        await clear_survey_on_withdraw(redis, previous_storage_id)
 
     return ResearchConsentView.model_validate(consent_record)
 

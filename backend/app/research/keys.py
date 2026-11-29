@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hashlib
+
 RULE_VERSION = "2026-11-03-v1"
 SURVEY_ITEMS_VERSION = "2026-11-03-v1"
+SURVEY_STATE_CYCLE_FIELD = "survey_state_cycle"
 
 POSTTEST_PROBE_TEXT = (
     "请回忆你练习过的那段经历，回答下面这个问题："
@@ -11,6 +14,16 @@ POSTTEST_PROBE_TEXT = (
 
 def event_stream_key(user_id: str) -> str:
     return f"research:event:{user_id}"
+
+
+def consent_cycle_storage_id(user_id: str, cycle: str) -> str:
+    digest = hashlib.sha256(cycle.encode()).hexdigest()
+    return f"{user_id}:cycle:{digest}"
+
+
+def survey_storage_id(user_id: str, user: dict) -> str:
+    cycle = user.get(SURVEY_STATE_CYCLE_FIELD)
+    return consent_cycle_storage_id(user_id, cycle) if cycle else user_id
 
 
 def auto_hash_key(user_id: str) -> str:

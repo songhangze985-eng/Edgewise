@@ -83,7 +83,7 @@ async def load_cohort(redis: Redis, filters: StatsFilters) -> tuple[list[dict[st
 
         survey = await get_current_survey_answers(redis, user_id, consent)
 
-        state = await get_survey_state(redis, user_id)
+        state = await get_survey_state(redis, user_id, user_data=user_data)
 
         row: dict[str, Any] = {
             "user_id": user_id,

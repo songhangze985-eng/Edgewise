@@ -8,7 +8,7 @@ from redis.asyncio import Redis
 from app.core.redis_client import get_durable_json, get_json
 from app.research.derive import derive_event_fields
 from app.services.referral_reward_service import append_reward_entry
-from app.research.events import append_research_event, user_has_research_consent
+from app.research.events import append_research_event, event_matches_consent_cycle, user_has_research_consent
 from app.research.survey_engine import handle_survey_trigger_event
 
 
@@ -26,29 +26,34 @@ async def on_research_event(
 ) -> str | None:
     props = props or {}
     if not skip_append:
+        exempt = event in (
+            "research.consent.granted",
+            "research.consent.withdrawn",
+            "research.arm.assigned",
+            "auth.register",
+        )
+
+        async def bind_consent(_event_id: str, _timestamp: str, cycle: str | None) -> None:
+            nonlocal props
+            props = {**props, "_consent_accepted_at": cycle}
+
         event_id = await append_research_event(
             redis,
             user_id,
             event,
             props=props,
-            skip_consent_check=event
-            in (
-                "research.consent.granted",
-                "research.consent.withdrawn",
-                "research.arm.assigned",
-                "auth.register",
-            ),
+            skip_consent_check=exempt,
+            on_stream_append=None if exempt else bind_consent,
         )
         if event_id is None:
             return None
 
-    cycle = props.get("_consent_accepted_at")
     key = f"user:{user_id}"
-    if cycle is None:
+    if "_consent_accepted_at" not in props:
         user_data = await get_json(redis, key)
     else:
         user_data = await get_durable_json(redis, key)
-        if ((user_data or {}).get("research_consent") or {}).get("accepted_at") != cycle:
+        if not event_matches_consent_cycle(props, (user_data or {}).get("research_consent") or {}):
             return event_id
     if user_has_research_consent(user_data) or event in (
         "research.consent.granted",

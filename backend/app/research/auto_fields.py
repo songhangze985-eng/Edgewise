@@ -1,7 +1,6 @@
 """Derived research fields and their evidence in the current consent cycle."""
 from __future__ import annotations
 
-import hashlib
 import json
 from datetime import datetime, timezone
 from typing import Any
@@ -11,7 +10,7 @@ from redis.asyncio import Redis
 from app.core.mongo_client import mongo_store
 from app.core.redis_client import get_json
 from app.research.counter_receipts import preserve_counter_receipt
-from app.research.keys import RULE_VERSION, auto_hash_key, auto_meta_key
+from app.research.keys import RULE_VERSION, auto_hash_key, auto_meta_key, consent_cycle_storage_id
 
 
 def _now_iso() -> str:
@@ -20,9 +19,7 @@ def _now_iso() -> str:
 
 def _storage_id_for_consent(user_id: str, consent: dict[str, Any]) -> str:
     if consent.get("had_declined"):
-        cycle = consent.get("accepted_at") or "unknown"
-        digest = hashlib.sha256(cycle.encode()).hexdigest()
-        return f"{user_id}:cycle:{digest}"
+        return consent_cycle_storage_id(user_id, consent.get("accepted_at") or "unknown")
     return user_id
 
 

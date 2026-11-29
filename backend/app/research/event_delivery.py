@@ -40,6 +40,7 @@ async def deliver_research_event(
     redis: Redis, user_id: str, item: dict[str, Any], *, receipt_id: str | None,
 ) -> dict[str, Any]:
     event_name, ts, props = item["event"], item["ts"], item["props"]
+    dispatch_props = props
     unconfirmed = {"status": "retry", "reason": "processing_unconfirmed"}
     entry_id = None
     saved_append = None
@@ -68,6 +69,8 @@ async def deliver_research_event(
                 return {"status": "duplicate", "event_id": receipt["event_id"]}
             if receipt.get("status") == "rejected":
                 return {"status": "rejected", "reason": receipt["reason"]}
+            if "event_consent_cycle" in receipt:
+                dispatch_props = {**props, "_consent_accepted_at": receipt["event_consent_cycle"]}
             if receipt.get("phase") == "awaiting_stream":
                 started_at = datetime.fromisoformat(receipt["started_at"])
             elif receipt.get("phase") == "triggering_survey" and receipt.get("event_id") and can_replay_survey_event(
@@ -88,6 +91,10 @@ async def deliver_research_event(
         stream_receipt = (f"{receipt_id}:stream", deadline)
 
     async def record_stream_append(event_id: str, timestamp: str, cycle: str | None) -> None:
+        nonlocal dispatch_props
+        dispatch_props = {**props, "_consent_accepted_at": cycle}
+        if receipt_id is None:
+            return
         await receipts.update_one(
             {"_id": receipt_id, "status": "processing", "phase": "awaiting_stream"},
             {"$set": {
@@ -102,7 +109,7 @@ async def deliver_research_event(
         if entry_id is None:
             entry_id = await append_research_event(
                 redis, user_id, event_name, props=props, ts=ts,
-                on_stream_append=record_stream_append if receipt_id else None,
+                on_stream_append=record_stream_append,
                 stream_receipt=stream_receipt,
             )
         elif saved_append is not None:
@@ -154,7 +161,7 @@ async def deliver_research_event(
                 return bool(claim["matched_count"])
 
             dispatched_id = await pipeline.on_research_event(
-                redis, user_id, event_name, props=props, event_id=entry_id, skip_append=True,
+                redis, user_id, event_name, props=dispatch_props, event_id=entry_id, skip_append=True,
                 skip_derivation=resume_survey, receipt_id=receipt_id,
                 before_survey=claim_survey if receipt_id and not replaying_survey else None,
             )
