@@ -19,6 +19,7 @@ from app.models.schemas import (
     UserInDB,
 )
 from app.research.pipeline import emit_server_event
+from app.services.practice_completion import mark_practice_completed
 from app.services.session_access import require_accessible_session
 from app.services.session_service import create_interview_session
 
@@ -226,9 +227,7 @@ async def complete_coding_session(
     session = await require_accessible_session(redis, session_id, current_user, forbidden_detail="Forbidden")
 
     now = datetime.now(timezone.utc).isoformat()
-    session["status"] = "completed"
-    session["completed_at"] = now
-    session["updated_at"] = now
+    mark_practice_completed(session, now=now)
     final = score_coding_from_attempts(session)
     session["score"] = final
     session["score_status"] = "ok" if final is not None else "insufficient"

@@ -7,6 +7,7 @@ from uuid import uuid4
 from redis.asyncio import Redis
 
 from app.core.redis_client import get_json, set_json
+from app.services.practice_completion import mark_practice_completed
 from app.services.assessment_loader import load_aptitude_bank, load_personality_bank
 from app.services.consistency_checker import evaluate_personality_consistency
 
@@ -275,9 +276,7 @@ async def complete_assessment_session(
         load_personality_bank()["items"],
     )
 
-    record["status"] = "completed"
-    record["completed_at"] = now
-    record["updated_at"] = now
+    mark_practice_completed(record, now=now)
     record["report"] = {
         "aptitude": aptitude_report,
         "personality": personality_report,

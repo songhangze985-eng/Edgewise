@@ -11,6 +11,7 @@ from app.core.index_store import index_add_user_session
 from app.core.redis_client import get_json, set_json
 from app.models.schemas import InterviewSessionComplete, InterviewSessionCreate, SessionResponse, UserInDB
 from app.research.pipeline import emit_server_event
+from app.services.practice_completion import mark_practice_completed
 from app.services.session_access import require_accessible_session
 from app.services.answer_validity import assess_answer
 from app.services.copilot_triage import get_copilot_practice_attribution
@@ -746,7 +747,6 @@ async def complete_interview_session(
     session = await require_accessible_session(redis, session_id, current_user)
 
     now = datetime.now(timezone.utc).isoformat()
-    session["status"] = "completed"
     rounds = session.get("rounds") or []
     if payload.metadata and payload.metadata.get("rounds"):
         session["rounds"] = payload.metadata["rounds"]
@@ -762,8 +762,7 @@ async def complete_interview_session(
         session["score"] = final_from_rounds if final_from_rounds is not None else payload.score
     session["score_status"] = score_status
     session["duration_minutes"] = payload.duration_minutes
-    session["completed_at"] = session.get("completed_at") or now
-    session["updated_at"] = now
+    mark_practice_completed(session, now=now)
     dimensions = dict(payload.dimensions or {})
     if rounds:
         logicality = _aggregate_logicality(rounds)
