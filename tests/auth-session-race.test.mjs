@@ -127,3 +127,30 @@ test('practice completion belongs to its originating account and survives a hist
   assert.equal(await completePractice('practice', payload, 'alice'), null)
   assert.equal(completions, 2)
 })
+
+test('an older history refresh cannot roll back a newer result for the same account', async t => {
+  const { server, api, signIn } = await setup(t)
+  const { default: sessions } = await server.ssrLoadModule('/src/stores/sessionStore.js')
+  signIn('alice')
+  let release
+  let started
+  const pending = new Promise(resolve => { started = resolve })
+  api.defaults.adapter = async config => {
+    if (config.url.endsWith('/overview')) return { config, status: 200, data: {} }
+    await new Promise(resolve => {
+      release = resolve
+      started()
+    })
+    return { config, status: 200, data: [{ id: 'old' }] }
+  }
+  const old = sessions.getState().refresh()
+  await pending
+  api.defaults.adapter = async config => ({
+    config, status: 200, data: config.url.endsWith('/recent-sessions') ? [{ id: 'new' }] : {},
+  })
+  await sessions.getState().refresh()
+  release()
+  await old
+  assert.deepEqual(sessions.getState().sessions.map(session => session.id), ['new'])
+  assert.equal(sessions.getState().loading, false)
+})

@@ -51,6 +51,8 @@ function aggregateRadar(sessions) {
   }))
 }
 
+let latestRefresh = 0
+
 const useSessionStore = create((set, get) => ({
   sessions: [],
   radarData: aggregateRadar([]),
@@ -68,6 +70,7 @@ const useSessionStore = create((set, get) => ({
   async refresh() {
     const token = useAuthStore.getState().accessToken
     if (!token || !ownsSession(token)) return []
+    const refresh = ++latestRefresh
     const config = { headers: { Authorization: `Bearer ${token}` } }
     set({ loading: true, error: null })
     try {
@@ -75,7 +78,7 @@ const useSessionStore = create((set, get) => ({
         dashboardApi.getOverview(config),
         dashboardApi.getRecentSessions(config),
       ])
-      if (!ownsSession(token)) return []
+      if (refresh !== latestRefresh || !ownsSession(token)) return []
       const sessions = recent.map(mapSession)
       const totalDuration = sessions.reduce(
         (sum, s) => sum + (s.durationMinutes || 0),
@@ -96,7 +99,7 @@ const useSessionStore = create((set, get) => ({
       })
       return sessions
     } catch (error) {
-      if (!ownsSession(token)) return []
+      if (refresh !== latestRefresh || !ownsSession(token)) return []
       set({ loading: false, error })
       throw error
     }
@@ -180,6 +183,7 @@ const useSessionStore = create((set, get) => ({
 
 const unsubscribe = useAuthStore.subscribe((current, previous) => {
   if (current.accessToken !== previous.accessToken) {
+    latestRefresh++
     useSessionStore.setState(useSessionStore.getInitialState())
   }
 })
