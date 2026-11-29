@@ -1,5 +1,4 @@
 import unittest
-from copy import deepcopy
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -27,12 +26,6 @@ class TestPracticeCompletion(unittest.IsolatedAsyncioTestCase):
         self.user = SimpleNamespace(id="learner", is_admin=False)
         self.redis = AsyncMock()
 
-    async def read(self, redis, key):
-        return deepcopy(self.record)
-
-    async def write(self, redis, key, record):
-        self.record = deepcopy(record)
-
     async def test_coding_completion_keeps_first_timestamp_and_recalculates_score(self):
         self.record["type"] = "coding"
         self.record["rounds"] = [{"questions": [{"tests_passed": 1, "tests_total": 2}]}]
@@ -55,17 +48,19 @@ class TestPracticeCompletion(unittest.IsolatedAsyncioTestCase):
     async def test_interview_retry_runs_publication_after_an_interrupted_write(self):
         payload = InterviewSessionComplete(score=85, metadata={"score_status": "ok"})
         with (
-            patch("app.services.session_access.get_json", side_effect=self.read),
-            patch.object(session_service, "set_json", side_effect=self.write),
+            patch.object(mongo_store, "collection", return_value=LocalMongoCollection("sessions")),
+            patch("app.services.session_access.refresh_json_cache", new_callable=AsyncMock),
             patch.object(session_service, "record_session_completion", new_callable=AsyncMock) as record_completion,
             patch.object(session_service, "emit_server_event", new_callable=AsyncMock) as emit,
             patch.object(session_service, "datetime") as clock,
         ):
             clock.now.side_effect = [datetime.fromisoformat(FIRST), datetime.fromisoformat(RETRY)]
+            await mongo_store.upsert_by_cache_key("session:practice", self.record)
             emit.side_effect = [RuntimeError("event store unavailable"), None]
             with self.assertRaisesRegex(RuntimeError, "event store unavailable"):
                 await session_service.complete_interview_session(self.redis, "practice", self.user, payload)
-            self.assertEqual(self.record["completed_at"], FIRST)
+            saved = await mongo_store.find_by_cache_key("session:practice")
+            self.assertEqual(saved["completed_at"], FIRST)
             retry = await session_service.complete_interview_session(self.redis, "practice", self.user, payload)
 
         self.assertEqual((retry.completed_at, retry.updated_at, retry.score), (FIRST, RETRY, 85))

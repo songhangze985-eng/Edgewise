@@ -738,24 +738,18 @@ async def submit_reverse_qa(
     }
 
 
-async def complete_interview_session(
-    redis: Redis,
-    session_id: str,
-    current_user: UserInDB,
-    payload: InterviewSessionComplete,
-) -> SessionResponse:
-    session = await require_accessible_session(redis, session_id, current_user)
-
+def _apply_interview_completion(session: dict[str, Any], payload: InterviewSessionComplete) -> dict | None:
     now = datetime.now(timezone.utc).isoformat()
-    rounds = session.get("rounds") or []
-    if payload.metadata and payload.metadata.get("rounds"):
-        session["rounds"] = payload.metadata["rounds"]
-        rounds = session["rounds"]
+    client_metadata = payload.metadata or {}
+    supplied_rounds = client_metadata.get("rounds")
+    rounds = supplied_rounds or session.get("rounds") or []
+    if supplied_rounds:
+        session["rounds"] = supplied_rounds
     final_from_rounds = _compute_weighted_final(rounds) if rounds else None
     transcript = payload.transcript or payload.messages
     score_status = _compute_score_status(rounds) if rounds else _score_status_from_transcript(transcript)
-    if payload.metadata and payload.metadata.get("score_status"):
-        score_status = payload.metadata["score_status"]
+    if client_metadata.get("score_status"):
+        score_status = client_metadata["score_status"]
     if score_status == "insufficient":
         session["score"] = None
     else:
@@ -784,17 +778,11 @@ async def complete_interview_session(
     research_path = dict(metadata.get("research_path") or {})
     research_path["answered_at"] = now
     metadata["research_path"] = research_path
-    if payload.metadata:
-        metadata = {**metadata, **payload.metadata}
+    if client_metadata:
+        metadata = {**metadata, **client_metadata}
         metadata["research_path"] = {**research_path, **(metadata.get("research_path") or {})}
-        if payload.metadata.get("rounds"):
-            session["rounds"] = payload.metadata["rounds"]
-            rounds = session["rounds"]
-            metadata["round_scores"] = [
-                {"name": r.get("name"), "score": r.get("score"), "completed_count": r.get("completed_count")}
-                for r in rounds
-                if r.get("score") is not None
-            ]
+        if supplied_rounds:
+            metadata["round_scores"] = metadata_round_scores
     # Keep the entry references recorded at creation across completion updates.
     entry_fields = ("copilot_attribution", "task_entry_click_id")
     original_metadata = session.get("metadata") or {}
@@ -810,6 +798,7 @@ async def complete_interview_session(
         metadata["transcript"] = transcript
         metadata["messages"] = payload.messages or transcript
 
+    lgd_metrics = None
     if session.get("type") == "lgd" and transcript:
         lgd_meta = metadata.get("lgd") or {}
         lgd_metrics = score_lgd_discussion(
@@ -822,7 +811,6 @@ async def complete_interview_session(
         metadata["lgd_metrics"] = lgd_metrics
         if lgd_metrics.get("lgd_report"):
             metadata["lgd_report"] = lgd_metrics["lgd_report"]
-            await set_json(redis, f"lgd_report:{session['user_id']}", lgd_metrics["lgd_report"])
         if lgd_metrics.get("timeline"):
             metadata["lgd_timeline"] = lgd_metrics["timeline"]
         if not lgd_metrics.get("spoke"):
@@ -839,6 +827,22 @@ async def complete_interview_session(
         metadata["dimensions"] = dimensions
         metadata["score_status"] = score_status
         session["score_status"] = score_status
+    session["metadata"] = metadata
+    return lgd_metrics
+
+
+async def complete_interview_session(
+    redis: Redis,
+    session_id: str,
+    current_user: UserInDB,
+    payload: InterviewSessionComplete,
+) -> SessionResponse:
+    session, lgd_metrics = await update_accessible_session(
+        redis, session_id, current_user, lambda record: _apply_interview_completion(record, payload),
+    )
+    if lgd_metrics is not None:
+        if lgd_report := lgd_metrics.get("lgd_report"):
+            await set_json(redis, f"lgd_report:{session['user_id']}", lgd_report)
         await emit_server_event(
             redis,
             session["user_id"],
@@ -849,10 +853,8 @@ async def complete_interview_session(
                 "overall_score": lgd_metrics.get("overall_score"),
             },
         )
-
-    session["metadata"] = metadata
-
-    await set_json(redis, f"session:{session_id}", session)
+    metadata = session["metadata"]
+    score_status = session["score_status"]
     await record_session_completion(redis, session)
     await emit_server_event(
         redis,

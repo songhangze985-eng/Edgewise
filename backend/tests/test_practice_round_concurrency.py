@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 from document_update_fixture import overlap_document_writes
 
 from app.core.mongo_client import LocalMongoCollection, mongo_store
+from app.models.schemas import InterviewSessionComplete
 from app.services import case_service, session_service
 
 
@@ -93,3 +94,58 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record["rounds"][1]["reverse_qa_items"], result["items"])
         self.assertEqual(len(record["rounds"][1]["negotiation"]["turns"]), 1)
         self.assertEqual([call.args[2] for call in emit.await_args_list], ["negotiation.turn", "reverse_qa.count"])
+
+    async def test_completion_preserves_recently_committed_rounds_and_metadata(self):
+        async def complete():
+            return await session_service.complete_interview_session(
+                self.redis, "rounds", self.user, InterviewSessionComplete(
+                    score=85, metadata={"score_status": "ok"},
+                ),
+            )
+
+        async def write_evidence():
+            await session_service.post_negotiation_turn(
+                self.redis, "rounds", self.user, round_index=1, message="我想了解总包结构。",
+            )
+            await session_service.patch_interview_session_metadata(
+                self.redis, "rounds", self.user, {"saved_during_completion": True},
+            )
+
+        self.record.update({
+            "type": "interview", "status": "in_progress", "date": "2026-01-01", "time": "10:00",
+            "created_at": "2026-01-01T10:00:00Z", "updated_at": "2026-01-01T10:00:00Z",
+        })
+        self.redis.get.return_value = json.dumps(self.record)
+        await mongo_store.upsert_by_cache_key(self.key, self.record)
+        with (
+            patch.object(session_service, "record_session_completion", new_callable=AsyncMock),
+            patch.object(session_service, "emit_server_event", new_callable=AsyncMock) as emit,
+        ):
+            saved = await overlap_document_writes(self.collection, complete, write_evidence)
+        self.assertEqual(saved.status, "completed")
+        self.assertEqual(len(saved.rounds[1]["negotiation"]["turns"]), 1)
+        self.assertTrue(saved.metadata["saved_during_completion"])
+        self.assertEqual([call.args[2] for call in emit.await_args_list], ["negotiation.turn", "interview.complete"])
+
+    async def test_failed_lgd_completion_does_not_publish_handoff_or_metrics(self):
+        self.record.update({
+            "type": "lgd", "status": "in_progress", "rounds": [],
+        })
+        self.redis.get.return_value = json.dumps(self.record)
+        await mongo_store.upsert_by_cache_key(self.key, self.record)
+        with (
+            patch.object(self.collection, "update_one", side_effect=OSError("write interrupted")),
+            patch.object(session_service, "set_json", wraps=session_service.set_json) as handoff,
+            patch.object(session_service, "emit_server_event", new_callable=AsyncMock) as emit,
+            patch.object(session_service, "score_lgd_discussion", return_value={
+                "spoke": True, "lgd_report": {"summary": "handoff"},
+            }),
+        ):
+            with self.assertRaisesRegex(OSError, "write interrupted"):
+                await session_service.complete_interview_session(
+                    self.redis, "rounds", self.user, InterviewSessionComplete(
+                        transcript=[{"role": "user", "text": "我建议先根据用户反馈验证需求，再比较成本。"}],
+                    ),
+                )
+        handoff.assert_not_awaited()
+        emit.assert_not_awaited()

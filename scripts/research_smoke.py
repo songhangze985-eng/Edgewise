@@ -115,9 +115,28 @@ async def check_practice_round_concurrency(port, token):
             "round_index": 0, "questions": ["入职前三个月的目标是什么？"],
         }, token),
     )
-    saved = request(port, room, token=token)["rounds"][0]
+    completed = request(port, f"{room}/complete", {"duration_minutes": 5}, token)
+    assert completed["status"] == "completed"
+    saved = completed["rounds"][0]
     assert len(saved["negotiation"]["turns"]) == len(saved["reverse_qa_items"]) == 1
     print("PASS: concurrent Case steps, clarifications, negotiations and reverse questions reached their reports")
+
+
+def check_lgd_completion(port, token):
+    interview = "/api/v1/interview/sessions"
+    started = request(port, interview, {"type": "lgd"}, token)
+    completed = request(port, f"{interview}/{started['id']}/complete", {
+        "transcript": [
+            {"role": "agent", "speaker": "小林", "text": "我建议从三方面分析。"},
+            {"role": "user", "speaker": "你", "text": "同意小林。我们分工调研，我来写方案。还剩五分钟，建议先收敛两个优先方向。"},
+        ],
+        "metadata": {"user_role": "timekeeper"},
+    }, token)
+    report = request(port, "/api/v1/lgd/handoff", token=token)
+    assert completed["status"] == "completed"
+    assert completed["lgd_metrics"]["spoke"] is True
+    assert report == completed["metadata"]["lgd_report"]
+    print("PASS: LGD completion persisted the report and published the matching handoff")
 
 
 def download_event_rows(port, token):
@@ -293,6 +312,7 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
             asyncio.run(check_assessment_concurrency(api_port, token))
             practice_token = asyncio.run(check_coding_concurrency(api_port))
             asyncio.run(check_practice_round_concurrency(api_port, practice_token))
+            check_lgd_completion(api_port, practice_token)
         result = request(api_port, base + "/research/events", {"events": [{"event": "feedback.view"}]}, token)
         assert result["accepted"] == 0 and result["outcomes"][0]["reason"] == "consent_required", result
         try:
