@@ -139,6 +139,27 @@ def check_lgd_completion(port, token):
     print("PASS: LGD completion persisted the report and published the matching handoff")
 
 
+async def check_practice_completion_with_withdrawal(port, token):
+    consent = "/api/v1/research/consent"
+    sessions = "/api/v1/interview/sessions"
+    request(port, consent, {"accepted": True}, token)
+    practice = request(port, sessions, {
+        "type": "interview",
+        "topic": "实验指派练习",
+        "metadata": {"source": "experiment_assigned_practice", "task_continuity": "linked"},
+    }, token)
+    await asyncio.gather(
+        asyncio.to_thread(request, port, f"{sessions}/{practice['id']}/complete", {"duration_minutes": 1}, token),
+        asyncio.to_thread(request, port, consent, {"accepted": False}, token),
+    )
+    context = request(port, "/api/v1/research/experiment", token=token)
+    assert context["experiment_practice_completed"] is True, context
+    assert context["continuity_prefill"]["topic"] == practice["topic"], context
+    current_consent = request(port, "/api/v1/auth/me", token=token)["research_consent"]
+    assert current_consent["accepted"] is False, current_consent
+    print("PASS: concurrent practice completion and consent withdrawal both reached their read endpoints")
+
+
 async def check_interview_answer_concurrency(port, token):
     root = "/api/v1/interview/sessions"
     started = request(port, root, {"rounds": [{"name": "Interview", "question_count": 2}]}, token)
@@ -417,6 +438,7 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
             asyncio.run(check_interview_revision(api_port, practice_token))
             asyncio.run(check_interview_followup(api_port, practice_token))
             asyncio.run(check_diagnostic_metadata(api_port, practice_token))
+            asyncio.run(check_practice_completion_with_withdrawal(api_port, practice_token))
         result = request(api_port, base + "/research/events", {"events": [{"event": "feedback.view"}]}, token)
         assert result["accepted"] == 0 and result["outcomes"][0]["reason"] == "consent_required", result
         try:

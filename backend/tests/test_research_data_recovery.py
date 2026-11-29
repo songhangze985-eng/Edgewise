@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from document_update_fixture import overlap_document_writes
 from fastapi import HTTPException
 from app.core.mongo_client import LocalMongoCollection, MongoDocumentStore, mongo_store
 from app.config import Settings
@@ -18,7 +19,7 @@ from app.api.v1.research import read_posttest_status, read_blind_review_pending
 from app.core.migration import migrate_redis_to_mongo
 from app.core.redis_client import set_json
 from app.core.index_store import get_all_user_ids, get_user_session_ids, index_add_user_session, index_user_registration
-from app.models.schemas import ResearchEventsBatch
+from app.models.schemas import ResearchConsentUpdate, ResearchEventsBatch
 from app.research.auto_fields import get_auto_fields, get_auto_metadata, set_auto_field
 from app.research.derive import derive_daily_aggregates, derive_event_fields
 from app.research.admin_stats.loader import aggregate_trigger_rows, load_cohort, load_user_timeline, summarize_event_identifiers
@@ -31,6 +32,7 @@ from app.research.client_events import ingest_client_events
 from app.research.events import read_event_stream
 from app.research.survey_engine import _is_answered_or_declined, enqueue_trigger, get_pending_survey_items, get_survey_answers, handle_survey_trigger_event, record_survey_response
 from app.services.research_survey_service import export_research_panel, export_research_panel_csv, pending_survey, submit_survey_answers, ingest_events
+from app.services import research_service
 from app.services.research_service import _pick_balanced_arm, get_posttest_status, submit_posttest_answer, _iter_consented_sessions, export_research_jsonl, export_research_csv
 from app.core.index_store import get_referral_invitee_ids
 from app.services.series_service import list_series, upsert_series
@@ -74,6 +76,69 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.collections_patch.stop)
         self.redis = StreamRedis()
         await set_json(self.redis, "user:u1", {"id": "u1", "research_consent": {"accepted": True}})
+
+    async def test_practice_completion_and_consent_withdrawal_preserve_each_other(self):
+        completed_at = "2026-01-01T10:00:00+00:00"
+        session = {
+            "user_id": "u1", "completed_at": completed_at, "topic": "案例",
+            "metadata": {"source": "experiment_assigned_practice", "task_continuity": "linked"},
+        }
+        user = SimpleNamespace(id="u1")
+        key = "user:u1"
+
+        async def complete():
+            await research_service.record_session_completion(self.redis, session)
+
+        async def withdraw():
+            await research_service.set_research_consent(
+                self.redis, user, ResearchConsentUpdate(accepted=False),
+            )
+
+        async def publish(_, cache_key):
+            record = await mongo_store.find_by_cache_key(cache_key)
+            await self.redis.set(cache_key, json.dumps(record))
+
+        users = mongo_store.collection("users")
+        for delayed, meanwhile in ((complete, withdraw), (withdraw, complete)):
+            with self.subTest(delayed=delayed.__name__):
+                await set_json(self.redis, key, {"id": "u1", "research_consent": {"accepted": True}})
+                with patch.object(research_service, "refresh_json_cache", side_effect=publish):
+                    self.assertIsNone(await overlap_document_writes(users, delayed, meanwhile))
+                record = await mongo_store.find_by_cache_key(key)
+                self.assertEqual(record["experiment_practice_completed_at"], completed_at)
+                self.assertEqual(record["continuity_anchor"]["topic"], session["topic"])
+                self.assertFalse(record["research_consent"]["accepted"])
+                self.assertEqual(json.loads(await self.redis.get(key)), record)
+
+    async def test_acceptance_restarts_the_cycle_after_a_concurrent_withdrawal(self):
+        key = "user:u1"
+        prior_cycle = "2026-01-01T00:00:00+00:00"
+        await set_json(self.redis, key, {
+            "id": "u1",
+            "invite_code": "already-allocated",
+            "experiment_assignment": {"arm": "00"},
+            "research_consent": {"accepted": True, "accepted_at": prior_cycle},
+        })
+        user = SimpleNamespace(id="u1")
+        withdrawn = None
+
+        def accept():
+            return research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=True))
+
+        async def withdraw():
+            nonlocal withdrawn
+            withdrawn = await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=False))
+
+        with (
+            patch.object(research_service, "refresh_json_cache", new_callable=AsyncMock),
+            patch.object(research_service, "emit_server_event", new_callable=AsyncMock),
+        ):
+            accepted = await overlap_document_writes(mongo_store.collection("users"), accept, withdraw)
+        self.assertTrue(accepted.accepted)
+        self.assertTrue(accepted.had_declined)
+        self.assertIsNone(accepted.withdrawn_at)
+        self.assertGreaterEqual(accepted.accepted_at, withdrawn.withdrawn_at)
+        self.assertNotEqual(accepted.accepted_at, prior_cycle)
 
     async def test_recoverable_counters_write_the_fields_checked_by_replay(self):
         from app.research.derive import counter_derivation_is_saved

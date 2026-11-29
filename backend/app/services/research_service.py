@@ -12,9 +12,10 @@ from uuid import uuid4
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
+from app.core.document_updates import DocumentUpdateConflict, Unchanged, update_document
 from app.core.index_store import get_all_user_ids, get_user_session_ids, index_add_user_session
 from app.core.mongo_client import mongo_store
-from app.core.redis_client import get_json, set_json
+from app.core.redis_client import get_json, refresh_json_cache, set_json
 from app.data.posttest_probes import POSTTEST_PROBES
 from app.models.schemas import (
     ExperimentAssignmentView,
@@ -343,22 +344,11 @@ async def set_research_consent(
     user: UserInDB,
     payload: ResearchConsentUpdate,
 ) -> ResearchConsentView:
-    user_data = await get_json(redis, f"user:{user.id}")
-    if user_data is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-
-    now = datetime.now(timezone.utc).isoformat()
-    previous = user_data.get("research_consent") or {}
-    had_declined = bool(previous.get("had_declined")) or previous.get("accepted") is False
-
-    consent_record: dict[str, Any] = {
-        "accepted": payload.accepted,
-        "accepted_at": previous.get("accepted_at") if payload.accepted and user_research_eligible(user_data) and previous.get("accepted_at") else now,
-        "version": RESEARCH_CONSENT_VERSION,
-        "had_declined": had_declined or payload.accepted is False,
-    }
+    key = f"user:{user.id}"
     if payload.accepted:
-        consent_record["withdrawn_at"] = None
+        user_data = await get_json(redis, key)
+        if user_data is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
         await ensure_user_invite_code(redis, user_data)
         if payload.experiment_arm or not user_data.get("experiment_assignment"):
             await assign_experiment_arm(
@@ -367,13 +357,31 @@ async def set_research_consent(
                 override_arm=payload.experiment_arm,
                 source="query_override" if payload.experiment_arm else "consent_accept",
             )
-            user_data = await get_json(redis, f"user:{user.id}") or user_data
-    else:
-        consent_record["withdrawn_at"] = now
 
-    user_data["research_consent"] = consent_record
-    user_data["updated_at"] = now
-    await set_json(redis, f"user:{user.id}", user_data)
+    def change(record: dict[str, Any]) -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat()
+        previous = record.get("research_consent") or {}
+        cycle = previous.get("accepted_at") if payload.accepted and user_research_eligible(record) else None
+        had_declined = bool(previous.get("had_declined")) or previous.get("accepted") is False
+        consent = {
+            "accepted": payload.accepted,
+            "accepted_at": cycle or now,
+            "version": RESEARCH_CONSENT_VERSION,
+            "had_declined": had_declined or not payload.accepted,
+            "withdrawn_at": None if payload.accepted else now,
+        }
+        record["research_consent"] = consent
+        record["updated_at"] = now
+        return consent
+
+    try:
+        updated = await update_document(redis, key, change)
+    except DocumentUpdateConflict:
+        raise HTTPException(status_code=409, detail="User is being updated") from None
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    _, consent_record, _ = updated
+    await refresh_json_cache(redis, key)
 
     from app.research.admin_stats.cache import invalidate_stats_cache
 
@@ -672,33 +680,33 @@ async def get_research_invite(redis: Redis, user: UserInDB) -> ResearchInviteVie
 
 
 async def record_session_completion(redis: Redis, session: dict[str, Any]) -> None:
-    user_data = await get_json(redis, f"user:{session['user_id']}")
-    if not user_data:
-        return
-
     metadata = session.get("metadata") or {}
-    now_iso = session.get("completed_at") or datetime.now(timezone.utc).isoformat()
-    changed = False
+    assigned = metadata.get("source") == "experiment_assigned_practice"
+    linked = metadata.get("task_continuity") == "linked"
+    if not (assigned or linked):
+        return
+    completed_at = session.get("completed_at") or datetime.now(timezone.utc).isoformat()
 
-    if metadata.get("source") == "experiment_assigned_practice" and not user_data.get(
-        "experiment_practice_completed_at"
-    ):
-        user_data["experiment_practice_completed_at"] = now_iso
-        changed = True
+    def change(record: dict[str, Any]) -> None | Unchanged[None]:
+        first_assigned = assigned and not record.get("experiment_practice_completed_at")
+        if first_assigned:
+            record["experiment_practice_completed_at"] = completed_at
+        if linked:
+            record["continuity_anchor"] = {
+                "difficulty": session.get("difficulty"),
+                "position": session.get("position"),
+                "question_ids": metadata.get("question_ids"),
+                "task_id": metadata.get("task_id"),
+                "topic": session.get("topic"),
+            }
+        if not (first_assigned or linked):
+            return Unchanged(None)
+        record["updated_at"] = datetime.now(timezone.utc).isoformat()
 
-    if metadata.get("task_continuity") == "linked":
-        user_data["continuity_anchor"] = {
-            "difficulty": session.get("difficulty"),
-            "position": session.get("position"),
-            "question_ids": metadata.get("question_ids"),
-            "task_id": metadata.get("task_id"),
-            "topic": session.get("topic"),
-        }
-        changed = True
-
-    if changed:
-        user_data["updated_at"] = datetime.now(timezone.utc).isoformat()
-        await set_json(redis, f"user:{user_data['id']}", user_data)
+    key = f"user:{session['user_id']}"
+    updated = await update_document(redis, key, change)
+    if updated is not None and updated[2]:
+        await refresh_json_cache(redis, key)
 
 
 async def apply_research_followup(
