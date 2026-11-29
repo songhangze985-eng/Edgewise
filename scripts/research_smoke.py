@@ -139,6 +139,27 @@ def check_lgd_completion(port, token):
     print("PASS: LGD completion persisted the report and published the matching handoff")
 
 
+async def check_interview_answer_concurrency(port, token):
+    root = "/api/v1/interview/sessions"
+    started = request(port, root, {"rounds": [{"name": "Interview", "question_count": 2}]}, token)
+    session = f"{root}/{started['id']}"
+    texts = [
+        "我先访谈用户汇总需求，再安排团队验证方案，最后比较效果。",
+        "我先按影响和概率排序风险，再为每个风险设定负责人和应急方案。",
+    ]
+    await asyncio.gather(*(
+        asyncio.to_thread(request, port, f"{session}/score-answer", {
+            "round_index": 0, "question_index": index, "answer_text": text,
+        }, token)
+        for index, text in enumerate(texts)
+    ))
+    completed = request(port, f"{session}/complete", {"duration_minutes": 5}, token)
+    round_data = completed["rounds"][0]
+    assert [question["answer"] for question in round_data["questions"][:2]] == texts
+    assert round_data["completed_count"] == 2
+    print("PASS: concurrent interview answers stayed in the completed report")
+
+
 def download_event_rows(port, token):
     req = Request(f"http://127.0.0.1:{port}/api/v1/research/export/events",
                   headers={"Authorization": f"Bearer {token}"})
@@ -313,6 +334,7 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
             practice_token = asyncio.run(check_coding_concurrency(api_port))
             asyncio.run(check_practice_round_concurrency(api_port, practice_token))
             check_lgd_completion(api_port, practice_token)
+            asyncio.run(check_interview_answer_concurrency(api_port, practice_token))
         result = request(api_port, base + "/research/events", {"events": [{"event": "feedback.view"}]}, token)
         assert result["accepted"] == 0 and result["outcomes"][0]["reason"] == "consent_required", result
         try:

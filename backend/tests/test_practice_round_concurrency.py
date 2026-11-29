@@ -149,3 +149,48 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
                 )
         handoff.assert_not_awaited()
         emit.assert_not_awaited()
+
+    async def test_concurrent_answers_preserve_both_questions_and_recompute_round(self):
+        self.record["rounds"] = [{"type": "standard", "questions": [
+            {"id": "q1", "type": "general", "title": "如何验证用户需求？"},
+            {"id": "q2", "type": "professional", "title": "如何控制项目风险？"},
+        ]}]
+        self.redis.get.return_value = json.dumps(self.record)
+        await mongo_store.upsert_by_cache_key(self.key, self.record)
+        answers = (
+            "我先访谈用户汇总问题，再安排团队验证需求，最后比较各方案的效果。",
+            "我先按影响和概率排序风险，然后为每项风险设定负责人、观察指标和应急方案。",
+        )
+
+        def score(index):
+            return session_service.score_interview_answer(
+                self.redis, "rounds", self.user, round_index=0, question_index=index,
+                answer_text=answers[index],
+            )
+
+        with (
+            patch.object(session_service, "record_first_valid_answer", new_callable=AsyncMock),
+            patch.object(session_service, "emit_server_event", new_callable=AsyncMock) as emit,
+        ):
+            result = await overlap_document_writes(self.collection, lambda: score(0), lambda: score(1))
+        self.assertEqual(result["question_index"], 0)
+        stored = (await mongo_store.find_by_cache_key(self.key))["rounds"][0]
+        self.assertEqual(tuple(item["answer"] for item in stored["questions"]), answers)
+        self.assertEqual(stored["completed_count"], 2)
+        self.assertEqual([call.args[2] for call in emit.await_args_list], ["question.type", "question.type"])
+
+    async def test_failed_answer_write_does_not_emit_invalid_event(self):
+        self.record["rounds"] = [{"type": "standard", "questions": [{"id": "q1", "type": "general"}]}]
+        self.redis.get.return_value = json.dumps(self.record)
+        await mongo_store.upsert_by_cache_key(self.key, self.record)
+
+        with (
+            patch.object(self.collection, "update_one", side_effect=OSError("write interrupted")),
+            patch.object(session_service, "emit_server_event", new_callable=AsyncMock) as emit,
+        ):
+            with self.assertRaisesRegex(OSError, "write interrupted"):
+                await session_service.score_interview_answer(
+                    self.redis, "rounds", self.user, round_index=0, question_index=0,
+                    answer_text="短", stt_failed=True,
+                )
+        emit.assert_not_awaited()

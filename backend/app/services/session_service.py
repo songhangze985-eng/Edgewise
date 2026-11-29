@@ -414,59 +414,130 @@ async def score_interview_answer(
     takes_used: int | None = None,
 ) -> dict:
     received_at = datetime.now(timezone.utc)
-    session = await require_accessible_session(redis, session_id, current_user)
 
-    rounds = session.get("rounds") or []
-    if round_index >= len(rounds):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid round index")
-    questions = rounds[round_index].get("questions") or []
-    if question_index >= len(questions):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid question index")
+    def apply(session):
+        rounds = session.get("rounds") or []
+        if round_index >= len(rounds):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid round index")
+        questions = rounds[round_index].get("questions") or []
+        if question_index >= len(questions):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid question index")
 
-    question = questions[question_index]
-    qtype = question.get("type") or "professional"
-    if declined_personal and qtype == "hr" and question.get("declinable"):
-        question["answer"] = None
-        question["declined"] = True
-        question["score"] = None
-        question["logic_score"] = None
-        question["logic_rule_version"] = None
-        question["answer_valid"] = True
-        question["invalid_reason"] = None
-        _recompute_round_score(rounds[round_index])
-        session["rounds"] = rounds
-        session["updated_at"] = datetime.now(timezone.utc).isoformat()
-        await set_json(redis, f"session:{session_id}", session)
-        return {
-            "round_index": round_index,
-            "question_index": question_index,
-            "type": qtype,
-            "score": None,
-            "declined": True,
-        }
-
-    question["answer"] = answer_text
-    question["declined"] = False
-    _store_delivery_fields(question, speech=speech, delivery=delivery, presence=presence)
-    session_meta = session.get("metadata") or {}
-    interview_lang = session_meta.get("lang") or question.get("lang")
-    if session_meta.get("mode") == "one_way" or session_meta.get("interview_mode") == "one_way":
-        if take_no is not None:
-            question["final_take_no"] = take_no
-        if takes_used is not None:
-            question["takes_used"] = takes_used
-        elif take_no is not None:
-            question["takes_used"] = take_no
-
-    validity = assess_answer(answer_text, stt_failed=stt_failed)
-    question["answer_valid"] = validity["answer_valid"]
-    question["invalid_reason"] = validity["invalid_reason"]
-
-    if not validity["answer_valid"]:
-        if validity["score"] is None:
+        question = questions[question_index]
+        qtype = question.get("type") or "professional"
+        scoring_event = None
+        if declined_personal and qtype == "hr" and question.get("declinable"):
+            question["answer"] = None
+            question["declined"] = True
             question["score"] = None
             question["logic_score"] = None
             question["logic_rule_version"] = None
+            question["answer_valid"] = True
+            question["invalid_reason"] = None
+            _recompute_round_score(rounds[round_index])
+            session["rounds"] = rounds
+            session["updated_at"] = datetime.now(timezone.utc).isoformat()
+            return {
+                "round_index": round_index,
+                "question_index": question_index,
+                "type": qtype,
+                "score": None,
+                "declined": True,
+            }, None, False
+
+        question["answer"] = answer_text
+        question["declined"] = False
+        _store_delivery_fields(question, speech=speech, delivery=delivery, presence=presence)
+        session_meta = session.get("metadata") or {}
+        interview_lang = session_meta.get("lang") or question.get("lang")
+        if session_meta.get("mode") == "one_way" or session_meta.get("interview_mode") == "one_way":
+            if take_no is not None:
+                question["final_take_no"] = take_no
+            if takes_used is not None:
+                question["takes_used"] = takes_used
+            elif take_no is not None:
+                question["takes_used"] = take_no
+
+        validity = assess_answer(answer_text, stt_failed=stt_failed)
+        question["answer_valid"] = validity["answer_valid"]
+        question["invalid_reason"] = validity["invalid_reason"]
+
+        if not validity["answer_valid"]:
+            if validity["score"] is None:
+                question["score"] = None
+                question["logic_score"] = None
+                question["logic_rule_version"] = None
+            elif qtype == "structured":
+                structured_cfg = session_meta.get("structured") or {}
+                panel_size = int(structured_cfg.get("panel_size") or 5)
+                structured_result = score_structured_answer(
+                    answer_text,
+                    structured_category=question.get("structured_category"),
+                    question_title=question.get("title") or "",
+                    panel_size=panel_size,
+                    session_id=session_id,
+                    question_index=question_index,
+                )
+                question["structured_score"] = structured_result
+                question["structured_rule_version"] = structured_result["structured_rule_version"]
+                question["score"] = float(structured_result["panel_final"])
+                question["logic_score"] = None
+                question["logic_rule_version"] = None
+            elif qtype in ("general", "resume_specific", "hr"):
+                logic = score_logic_answer(
+                    answer_text,
+                    question_title=question.get("title") or "",
+                    keywords=question.get("keywords") or [],
+                    lang=interview_lang,
+                )
+                question["logic_score"] = logic
+                question["logic_rule_version"] = logic["logic_rule_version"]
+                question["score"] = float(logic["total"])
+                if qtype == "hr":
+                    meta = session.setdefault("metadata", {})
+                    signals = meta.setdefault("hr_consistency_signals", {})
+                    adj = apply_hr_consistency(
+                        {"theme": question.get("theme"), "answer": answer_text},
+                        signals,
+                    )
+                    question["score"] = max(0.0, min(100.0, float(logic["total"]) + adj))
+                    meta["hr_consistency_signals"] = signals
+            else:
+                question["score"] = float(validity["score"])
+                question["logic_score"] = None
+                question["logic_rule_version"] = None
+            scoring_event = ("question.invalid", {
+                "session_id": session_id,
+                "round_index": round_index,
+                "question_index": question_index,
+                "reason": validity["invalid_reason"],
+                "type": qtype,
+            })
+        elif qtype == "hr":
+            meta = session.setdefault("metadata", {})
+            signals = meta.setdefault("hr_consistency_signals", {})
+            hr_result = score_hr_answer(
+                answer_text,
+                question_title=question.get("title") or "",
+                keywords=question.get("keywords") or [],
+                theme=question.get("theme") or "motivation",
+                session_signals=signals,
+                declined=False,
+            )
+            question["logic_score"] = hr_result.get("logic_score")
+            question["logic_rule_version"] = hr_result.get("logic_rule_version")
+            question["score"] = hr_result.get("score")
+            meta["hr_consistency_signals"] = signals
+        elif qtype in ("general", "resume_specific"):
+            logic = score_logic_answer(
+                answer_text,
+                question_title=question.get("title") or "",
+                keywords=question.get("keywords") or [],
+                lang=interview_lang,
+            )
+            question["logic_score"] = logic
+            question["logic_rule_version"] = logic["logic_rule_version"]
+            question["score"] = float(logic["total"])
         elif qtype == "structured":
             structured_cfg = session_meta.get("structured") or {}
             panel_size = int(structured_cfg.get("panel_size") or 5)
@@ -483,140 +554,68 @@ async def score_interview_answer(
             question["score"] = float(structured_result["panel_final"])
             question["logic_score"] = None
             question["logic_rule_version"] = None
-        elif qtype in ("general", "resume_specific", "hr"):
-            logic = score_logic_answer(
-                answer_text,
-                question_title=question.get("title") or "",
-                keywords=question.get("keywords") or [],
-                lang=interview_lang,
-            )
-            question["logic_score"] = logic
-            question["logic_rule_version"] = logic["logic_rule_version"]
-            question["score"] = float(logic["total"])
-            if qtype == "hr":
-                meta = session.setdefault("metadata", {})
-                signals = meta.setdefault("hr_consistency_signals", {})
-                adj = apply_hr_consistency(
-                    {"theme": question.get("theme"), "answer": answer_text},
-                    signals,
-                )
-                question["score"] = max(0.0, min(100.0, float(logic["total"]) + adj))
-                meta["hr_consistency_signals"] = signals
-        else:
-            question["score"] = float(validity["score"])
-            question["logic_score"] = None
-            question["logic_rule_version"] = None
-        await emit_server_event(
-            redis,
-            session["user_id"],
-            "question.invalid",
-            {
-                "session_id": session_id,
-                "round_index": round_index,
-                "question_index": question_index,
-                "reason": validity["invalid_reason"],
-                "type": qtype,
-            },
-        )
-    elif qtype == "hr":
-        meta = session.setdefault("metadata", {})
-        signals = meta.setdefault("hr_consistency_signals", {})
-        hr_result = score_hr_answer(
-            answer_text,
-            question_title=question.get("title") or "",
-            keywords=question.get("keywords") or [],
-            theme=question.get("theme") or "motivation",
-            session_signals=signals,
-            declined=False,
-        )
-        question["logic_score"] = hr_result.get("logic_score")
-        question["logic_rule_version"] = hr_result.get("logic_rule_version")
-        question["score"] = hr_result.get("score")
-        meta["hr_consistency_signals"] = signals
-    elif qtype in ("general", "resume_specific"):
-        logic = score_logic_answer(
-            answer_text,
-            question_title=question.get("title") or "",
-            keywords=question.get("keywords") or [],
-            lang=interview_lang,
-        )
-        question["logic_score"] = logic
-        question["logic_rule_version"] = logic["logic_rule_version"]
-        question["score"] = float(logic["total"])
-    elif qtype == "structured":
-        structured_cfg = session_meta.get("structured") or {}
-        panel_size = int(structured_cfg.get("panel_size") or 5)
-        structured_result = score_structured_answer(
-            answer_text,
-            structured_category=question.get("structured_category"),
-            question_title=question.get("title") or "",
-            panel_size=panel_size,
-            session_id=session_id,
-            question_index=question_index,
-        )
-        question["structured_score"] = structured_result
-        question["structured_rule_version"] = structured_result["structured_rule_version"]
-        question["score"] = float(structured_result["panel_final"])
-        question["logic_score"] = None
-        question["logic_rule_version"] = None
-        await emit_server_event(
-            redis,
-            session["user_id"],
-            "structured.category_score",
-            {
+            scoring_event = ("structured.category_score", {
                 "session_id": session_id,
                 "round_index": round_index,
                 "question_index": question_index,
                 "category": structured_result.get("category"),
                 "panel_final": structured_result.get("panel_final"),
                 "simulated": True,
-            },
+            })
+        else:
+            score, _reason = score_professional_answer(answer_text)
+            question["score"] = score
+            question["logic_score"] = None
+            question["logic_rule_version"] = None
+
+        from app.services.single_interview_taxonomy import evaluate_subtype_answer_signals
+
+        subtype_eval = evaluate_subtype_answer_signals(
+            answer_text,
+            subtype=question.get("taxonomy_subtype"),
+            question_title=question.get("title") or "",
         )
-    else:
-        score, _reason = score_professional_answer(answer_text)
-        question["score"] = score
-        question["logic_score"] = None
-        question["logic_rule_version"] = None
+        question["taxonomy_evaluation"] = subtype_eval
+        if validity["answer_valid"] and isinstance(question.get("score"), (int, float)):
+            question["score"] = round(
+                min(100.0, float(question["score"]) + min(6.0, float(subtype_eval.get("rubric_bonus") or 0.0))),
+                1,
+            )
 
-    from app.services.single_interview_taxonomy import evaluate_subtype_answer_signals
+        _recompute_round_score(rounds[round_index])
+        session["rounds"] = rounds
+        session["updated_at"] = datetime.now(timezone.utc).isoformat()
 
-    subtype_eval = evaluate_subtype_answer_signals(
-        answer_text,
-        subtype=question.get("taxonomy_subtype"),
-        question_title=question.get("title") or "",
+        payload: dict[str, Any] = {
+            "round_index": round_index,
+            "question_index": question_index,
+            "type": qtype,
+            "score": question["score"],
+            "logic_score": question.get("logic_score"),
+            "taxonomy_evaluation": subtype_eval,
+        }
+        if qtype == "structured":
+            payload["structured_score"] = question.get("structured_score")
+        return payload, scoring_event, validity["answer_valid"]
+
+    session, (response, scoring_event, answer_valid) = await update_accessible_session(
+        redis, session_id, current_user, apply,
     )
-    question["taxonomy_evaluation"] = subtype_eval
-    if validity["answer_valid"] and isinstance(question.get("score"), (int, float)):
-        question["score"] = round(
-            min(100.0, float(question["score"]) + min(6.0, float(subtype_eval.get("rubric_bonus") or 0.0))),
-            1,
-        )
-
-    _recompute_round_score(rounds[round_index])
-    session["rounds"] = rounds
-    session["updated_at"] = datetime.now(timezone.utc).isoformat()
-    await set_json(redis, f"session:{session_id}", session)
-
-    if validity["answer_valid"] and current_user.id == session["user_id"]:
+    if response.get("declined"):
+        return response
+    if scoring_event is not None:
+        event, props = scoring_event
+        await emit_server_event(redis, session["user_id"], event, props)
+    if answer_valid and current_user.id == session["user_id"]:
         await record_first_valid_answer(redis, session, received_at, round_index, question_index)
 
     await emit_server_event(
         redis,
         session["user_id"],
         "question.type",
-        {"session_id": session_id, "type": qtype, "round_index": round_index},
+        {"session_id": session_id, "type": response["type"], "round_index": round_index},
     )
-    payload: dict[str, Any] = {
-        "round_index": round_index,
-        "question_index": question_index,
-        "type": qtype,
-        "score": question["score"],
-        "logic_score": question.get("logic_score"),
-        "taxonomy_evaluation": subtype_eval,
-    }
-    if qtype == "structured":
-        payload["structured_score"] = question.get("structured_score")
-    return payload
+    return response
 
 
 async def post_negotiation_turn(
