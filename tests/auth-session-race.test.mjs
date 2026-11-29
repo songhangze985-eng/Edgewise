@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createServer } from 'vite'
 
-test('late responses cannot replace the newly signed-in account', async t => {
+async function setup(t) {
   const storage = new Map()
   const redirects = []
   const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
@@ -24,6 +24,11 @@ test('late responses cannot replace the newly signed-in account', async t => {
   installResponseHandling(store.getState().clearSession)
   const signIn = id => store.setState({ accessToken: id, user: { id }, isAuthenticated: true })
 
+  return { server, store, api, redirects, signIn }
+}
+
+test('late responses cannot replace the newly signed-in account', async t => {
+  const { store, api, redirects, signIn } = await setup(t)
   for (const [action, status] of [['fetchMe', 200], ['fetchMe', 401], ['logout', 200]]) {
     signIn('alice')
     let finish
@@ -46,4 +51,43 @@ test('late responses cannot replace the newly signed-in account', async t => {
     assert.equal(store.getState().accessToken, 'bob')
     assert.deepEqual(redirects, [])
   }
+})
+
+test('account changes clear practice history and isolate pending reads and writes', async t => {
+  const { server, api, signIn } = await setup(t)
+  const { default: sessions } = await server.ssrLoadModule('/src/stores/sessionStore.js')
+  const requests = []
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  let started
+  const pending = new Promise(resolve => { started = resolve })
+  let holdAlice = false
+  api.defaults.adapter = async config => {
+    const owner = config.headers.Authorization
+    requests.push([config.url, owner])
+    if (holdAlice && owner === 'Bearer alice') {
+      started()
+      await gate
+    }
+    const data = config.url.endsWith('/recent-sessions') ? [{ id: owner }] : { id: 'created' }
+    return { config, status: 200, data }
+  }
+  signIn('alice')
+  await sessions.getState().refresh()
+  assert.equal(sessions.getState().sessions[0].id, 'Bearer alice')
+  holdAlice = true
+  const read = sessions.getState().refresh()
+  const save = sessions.getState().recordAndComplete({ topic: 'Alice practice' })
+  await pending
+  signIn('bob')
+  const visibleAfterSwitch = sessions.getState().sessions
+  await sessions.getState().refresh()
+  release()
+  const [oldHistory, oldCompletion] = await Promise.all([read, save])
+  assert.deepEqual(oldHistory, [])
+  assert.equal(oldCompletion, null)
+  assert.deepEqual(visibleAfterSwitch, [])
+  assert.equal(sessions.getState().sessions[0].id, 'Bearer bob')
+  assert.ok(requests.some(([url, owner]) => url === '/interview/sessions' && owner === 'Bearer alice'))
+  assert.ok(!requests.some(([url]) => url.endsWith('/complete')))
 })

@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import * as dashboardApi from '../api/dashboard'
 import * as interviewApi from '../api/interview'
+import useAuthStore, { ownsSession } from './authStore'
 import useResearchStore from './researchStore'
 
 function mapSession(session) {
@@ -52,14 +53,7 @@ function aggregateRadar(sessions) {
 
 const useSessionStore = create((set, get) => ({
   sessions: [],
-  radarData: [
-    { axis: '表达力', value: 0, fullMark: 100 },
-    { axis: '逻辑力', value: 0, fullMark: 100 },
-    { axis: '逻辑性', value: 0, fullMark: 100 },
-    { axis: '领导力', value: 0, fullMark: 100 },
-    { axis: '协作力', value: 0, fullMark: 100 },
-    { axis: '应变力', value: 0, fullMark: 100 },
-  ],
+  radarData: aggregateRadar([]),
   stats: {
     totalSessions: 0,
     totalDuration: 0,
@@ -72,12 +66,16 @@ const useSessionStore = create((set, get) => ({
   error: null,
 
   async refresh() {
+    const token = useAuthStore.getState().accessToken
+    if (!token || !ownsSession(token)) return []
+    const config = { headers: { Authorization: `Bearer ${token}` } }
     set({ loading: true, error: null })
     try {
       const [overview, recent] = await Promise.all([
-        dashboardApi.getOverview(),
-        dashboardApi.getRecentSessions(),
+        dashboardApi.getOverview(config),
+        dashboardApi.getRecentSessions(config),
       ])
+      if (!ownsSession(token)) return []
       const sessions = recent.map(mapSession)
       const totalDuration = sessions.reduce(
         (sum, s) => sum + (s.durationMinutes || 0),
@@ -98,6 +96,7 @@ const useSessionStore = create((set, get) => ({
       })
       return sessions
     } catch (error) {
+      if (!ownsSession(token)) return []
       set({ loading: false, error })
       throw error
     }
@@ -116,6 +115,9 @@ const useSessionStore = create((set, get) => ({
     transcript = null,
     sessionId = null,
   }) {
+    const token = useAuthStore.getState().accessToken
+    if (!token || !ownsSession(token)) return null
+    const config = { skipErrorToast: true, headers: { Authorization: `Bearer ${token}` } }
     let id = sessionId
     const researchMeta = useResearchStore.getState().getSessionMetadata()
     const mergedMetadata = { ...researchMeta, ...metadata }
@@ -128,8 +130,9 @@ const useSessionStore = create((set, get) => ({
           difficulty,
           metadata: mergedMetadata,
         },
-        { skipErrorToast: true },
+        config,
       )
+      if (!ownsSession(token)) return null
       id = created.id
     }
     const completed = await interviewApi.completeSession(
@@ -142,10 +145,11 @@ const useSessionStore = create((set, get) => ({
         transcript: transcript || undefined,
         metadata: Object.keys(mergedMetadata).length ? mergedMetadata : undefined,
       },
-      { skipErrorToast: true },
+      config,
     )
+    if (!ownsSession(token)) return null
     await get().refresh()
-    return mapSession(completed)
+    return ownsSession(token) ? mapSession(completed) : null
   },
 
   getRecentSessions(limit = 5) {
@@ -160,5 +164,12 @@ const useSessionStore = create((set, get) => ({
     return get().sessions.find((s) => s.id === id) || null
   },
 }))
+
+const unsubscribe = useAuthStore.subscribe((current, previous) => {
+  if (current.accessToken !== previous.accessToken) {
+    useSessionStore.setState(useSessionStore.getInitialState())
+  }
+})
+if (import.meta.hot) import.meta.hot.dispose(unsubscribe)
 
 export default useSessionStore
