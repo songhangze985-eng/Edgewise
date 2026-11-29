@@ -42,10 +42,11 @@ jobs:
       - name: 3. Execute Frontend Unit & E2E Regression Suite
         run: npm test
 
-      - name: Verify LGD room switches in the production build
+      - name: Verify room switching and timed assessment in the production build
         run: |
           npm run build
           python scripts/lgd_room_switch_smoke.py google-chrome
+          python scripts/assessment_smoke.py google-chrome
 
       - name: 4. Execute Backend Python Unit Test Suite
         run: npm run test:backend

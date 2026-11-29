@@ -43,6 +43,10 @@ document.addEventListener('DOMContentLoaded', async () => {
 </script>"""
 
 
+class BrowserServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
 def exercise(chrome):
     room_ready = threading.Event()
     release = threading.Event()
@@ -101,7 +105,7 @@ def exercise(chrome):
                 finished.set()
             self.reply('{"id":"saved"}')
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirectory() as profile:
+    with BrowserServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirectory() as profile:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         proc = subprocess.Popen([chrome, "--headless=new", "--disable-gpu", "--no-first-run",
                                  "--disable-background-networking", f"--user-data-dir={profile}",

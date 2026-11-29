@@ -40,7 +40,7 @@ export default function Assessment() {
   const [blockRemaining, setBlockRemaining] = useState(0)
   const blockStartedRef = useRef(null)
   const itemStartedRef = useRef(null)
-  const blockExpireHandledRef = useRef(false)
+  const aptitudePendingRef = useRef(false)
 
   const blocks = session?.aptitude_blocks || []
   const currentBlock = blocks[blockIndex]
@@ -52,69 +52,56 @@ export default function Assessment() {
   const personalityItems = session?.personality_items || []
   const currentPersonality = personalityItems[personalityIndex]
 
-  const syncBlockTimer = useCallback(() => {
-    if (!currentBlock) return
-    setBlockRemaining(currentBlock.time_limit_sec || 180)
-    blockStartedRef.current = Date.now()
-    itemStartedRef.current = Date.now()
-  }, [currentBlock])
-
-  useEffect(() => {
-    if (phase !== PHASE.APTITUDE || !currentBlock) return undefined
-    blockExpireHandledRef.current = false
-    syncBlockTimer()
-    const id = window.setInterval(() => {
-      setBlockRemaining((prev) => {
-        if (prev <= 1) return 0
-        return prev - 1
-      })
-    }, 1000)
-    return () => window.clearInterval(id)
-  }, [phase, blockIndex, currentBlock?.category, syncBlockTimer])
-
+  const sessionId = session?.id
+  const blockCategory = currentBlock?.category
+  const blockLimit = currentBlock?.time_limit_sec || 180
   const writeAnswer = useCallback(payload => requestForSession(token, config =>
-    submitAssessmentAnswer(session.id, payload, config),
-  ), [session?.id, token])
+    submitAssessmentAnswer(sessionId, payload, config),
+  ), [sessionId, token])
 
-  const flushBlockTime = useCallback(async () => {
-    if (!session?.id || !currentBlock) return
-    const spent = Math.max(
-      0,
-      Math.round((Date.now() - (blockStartedRef.current || Date.now())) / 1000),
-    )
+  const finishBlock = useCallback(async () => {
+    const spent = Math.max(0, Math.round((Date.now() - blockStartedRef.current) / 1000))
     try {
       const next = await writeAnswer({
         section: 'aptitude',
-        block_category: currentBlock.category,
+        block_category: blockCategory,
         block_time_spent_sec: spent,
       })
-      if (!next) return
-      setSession(next)
+      if (next) setSession(next)
     } catch {
       /* best effort */
     }
-  }, [session?.id, currentBlock, writeAnswer])
+    if (!ownsSession(token)) return
+    if (blockIndex + 1 < blocks.length) {
+      setBlockIndex(index => index + 1)
+      setQIndexInBlock(0)
+    } else {
+      setPhase(PHASE.PERSONALITY)
+      setPersonalityIndex(0)
+    }
+  }, [blockCategory, blockIndex, blocks.length, token, writeAnswer])
 
   useEffect(() => {
-    if (phase !== PHASE.APTITUDE || blockRemaining !== 0 || !currentBlock) return
-    if (blockExpireHandledRef.current) return
-    blockExpireHandledRef.current = true
-    let cancelled = false
-    ;(async () => {
-      await flushBlockTime()
-      if (cancelled || !ownsSession(token)) return
-      if (blockIndex + 1 < blocks.length) {
-        setBlockIndex((i) => i + 1)
-        setQIndexInBlock(0)
-      } else {
-        setPhase(PHASE.PERSONALITY)
-        setPersonalityIndex(0)
-      }
-    })()
-    return () => {
-      cancelled = true
-    }
-  }, [blockRemaining, phase, blockIndex, blocks.length, currentBlock, flushBlockTime, token])
+    if (phase !== PHASE.APTITUDE || !blockCategory) return undefined
+    const startedAt = Date.now()
+    blockStartedRef.current = startedAt
+    itemStartedRef.current = startedAt
+    const deadline = startedAt + blockLimit * 1000
+    setBlockRemaining(blockLimit)
+    const timer = window.setInterval(() => {
+      const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
+      setBlockRemaining(remaining)
+      if (remaining || aptitudePendingRef.current) return
+      window.clearInterval(timer)
+      aptitudePendingRef.current = true
+      setLoading(true)
+      finishBlock().finally(() => {
+        aptitudePendingRef.current = false
+        setLoading(false)
+      })
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [phase, blockCategory, blockLimit, finishBlock])
 
   const handleStart = async () => {
     setLoading(true)
@@ -137,7 +124,9 @@ export default function Assessment() {
     Math.max(0, Math.round((Date.now() - (itemStartedRef.current || Date.now())) / 1000))
 
   const submitAptitudeChoice = async (choiceIndex) => {
-    if (!session?.id || !currentAptitudeItem) return
+    if (!sessionId || !currentAptitudeItem || aptitudePendingRef.current) return
+    if (Date.now() - blockStartedRef.current >= blockLimit * 1000) return
+    aptitudePendingRef.current = true
     setLoading(true)
     try {
       const next = await writeAnswer({
@@ -151,20 +140,13 @@ export default function Assessment() {
       itemStartedRef.current = Date.now()
       if (qIndexInBlock + 1 < blockItems.length) {
         setQIndexInBlock((i) => i + 1)
-      } else if (blockIndex + 1 < blocks.length) {
-        await flushBlockTime()
-        if (!ownsSession(token)) return
-        setBlockIndex((i) => i + 1)
-        setQIndexInBlock(0)
       } else {
-        await flushBlockTime()
-        if (!ownsSession(token)) return
-        setPhase(PHASE.PERSONALITY)
-        setPersonalityIndex(0)
+        await finishBlock()
       }
     } catch (err) {
       showToast(getErrorMessage(err, choiceIndex === undefined ? '跳过失败' : '保存答案失败'), 'error')
     } finally {
+      aptitudePendingRef.current = false
       setLoading(false)
     }
   }
@@ -268,7 +250,7 @@ export default function Assessment() {
                 className={`${styles.option} ${
                   currentAptitudeItem.choice_index === idx ? styles.optionSelected : ''
                 }`}
-                disabled={loading}
+                disabled={loading || blockRemaining === 0}
                 onClick={() => submitAptitudeChoice(idx)}
               >
                 {String.fromCharCode(65 + idx)}
@@ -282,7 +264,7 @@ export default function Assessment() {
             <button
               type="button"
               className={styles.btnGhost}
-              disabled={loading}
+              disabled={loading || blockRemaining === 0}
               onClick={() => submitAptitudeChoice()}
             >
               跳过本题
