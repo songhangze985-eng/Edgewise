@@ -38,6 +38,24 @@ def request(port, path, body=None, token=None):
         return json.load(response)
 
 
+async def check_assessment_concurrency(port, token):
+    prefix = "/api/v1/assessment/sessions"
+    started = request(port, prefix, {}, token)
+    answers = f"{prefix}/{started['id']}/answers"
+    item_ids = [item["id"] for item in started["aptitude_items"][:2]]
+
+    await asyncio.gather(*(
+        asyncio.to_thread(request, port, answers, {
+            "section": "aptitude", "item_id": item_id, "choice_index": 0,
+        }, token)
+        for item_id in item_ids
+    ))
+    completed = request(port, f"{prefix}/{started['id']}/complete", {}, token)
+    assert [item["id"] for item in completed["aptitude_items"] if item["answered"]] == item_ids
+    assert sum(row["answered"] for row in completed["report"]["aptitude"]["by_category"].values()) == 2
+    print("PASS: assessment retained concurrent answers and scored both in the report")
+
+
 def download_event_rows(port, token):
     req = Request(f"http://127.0.0.1:{port}/api/v1/research/export/events",
                   headers={"Authorization": f"Bearer {token}"})
@@ -207,6 +225,8 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
         request(api_port, base + "/auth/register", {"email": "research-smoke@example.test", "password": "Testing123!", "name": "Smoke"})
         login = request(api_port, base + "/auth/login", {"email": "research-smoke@example.test", "password": "Testing123!"})
         token = login["access_token"]
+        if mongo_uri:
+            asyncio.run(check_assessment_concurrency(api_port, token))
         result = request(api_port, base + "/research/events", {"events": [{"event": "feedback.view"}]}, token)
         assert result["accepted"] == 0 and result["outcomes"][0]["reason"] == "consent_required", result
         try:

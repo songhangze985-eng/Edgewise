@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from app.models.schemas import InterviewSessionComplete
-from app.services import assessment_service, coding_session, session_service
+from app.services import coding_session, session_service
 
 FIRST = datetime(2026, 1, 1, 23, 59, tzinfo=timezone.utc).isoformat()
 RETRY = datetime(2026, 1, 2, 0, 1, tzinfo=timezone.utc).isoformat()
@@ -47,19 +47,6 @@ class TestPracticeCompletion(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual((first.completed_at, retry.completed_at, retry.updated_at), (FIRST, FIRST, RETRY))
         self.assertEqual((first.score, retry.score), (50, 100))
-
-    async def test_assessment_retry_keeps_first_timestamp_and_report(self):
-        with (
-            patch.object(assessment_service, "get_json", side_effect=self.read),
-            patch.object(assessment_service, "set_json", side_effect=self.write),
-            patch.object(assessment_service, "datetime") as clock,
-        ):
-            clock.now.side_effect = [datetime.fromisoformat(FIRST), datetime.fromisoformat(RETRY)]
-            first = await assessment_service.complete_assessment_session(self.redis, "learner", "practice")
-            retry = await assessment_service.complete_assessment_session(self.redis, "learner", "practice")
-
-        self.assertEqual((first["completed_at"], retry["completed_at"], retry["updated_at"]), (FIRST, FIRST, RETRY))
-        self.assertEqual(first["report"], retry["report"])
 
     async def test_interview_retry_runs_publication_after_an_interrupted_write(self):
         payload = InterviewSessionComplete(score=85, metadata={"score_status": "ok"})

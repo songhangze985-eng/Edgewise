@@ -1,25 +1,18 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
 from redis.asyncio import Redis
 
-from app.core.redis_client import get_json, set_json
-from app.services.practice_completion import mark_practice_completed
 from app.services.assessment_loader import load_aptitude_bank, load_personality_bank
+from app.services.assessment_store import save_new_assessment, update_assessment
 from app.services.consistency_checker import evaluate_personality_consistency
+from app.services.practice_completion import mark_practice_completed
 
 APTITUDE_CATEGORIES = ("verbal", "quant", "figural", "data")
-
-
-def _assessment_key(assessment_id: str) -> str:
-    return f"assessment:{assessment_id}"
-
-
-def _user_assessments_zset(user_id: str) -> str:
-    return f"user:{user_id}:assessments"
 
 
 def _public_aptitude_item(row: dict[str, Any]) -> dict[str, Any]:
@@ -126,23 +119,7 @@ def _build_new_record(user_id: str) -> dict[str, Any]:
 
 async def create_assessment_session(redis: Redis, user_id: str) -> dict[str, Any]:
     record = _build_new_record(user_id)
-    assessment_id = record["id"]
-    await set_json(redis, _assessment_key(assessment_id), record)
-    await redis.zadd(
-        _user_assessments_zset(user_id),
-        {assessment_id: datetime.fromisoformat(record["created_at"]).timestamp()},
-    )
-    return assessment_to_public(record)
-
-
-async def get_assessment_for_user(
-    redis: Redis, user_id: str, assessment_id: str
-) -> dict[str, Any]:
-    record = await get_json(redis, _assessment_key(assessment_id))
-    if record is None:
-        raise KeyError("not_found")
-    if record.get("user_id") != user_id:
-        raise PermissionError("forbidden")
+    await save_new_assessment(redis, record)
     return assessment_to_public(record)
 
 
@@ -209,11 +186,26 @@ async def record_assessment_answer(
     block_category: str | None = None,
     block_time_spent_sec: int | None = None,
 ) -> dict[str, Any]:
-    record = await get_json(redis, _assessment_key(assessment_id))
-    if record is None:
-        raise KeyError("not_found")
-    if record.get("user_id") != user_id:
-        raise PermissionError("forbidden")
+    change = partial(
+        _apply_answer, section=section, item_id=item_id, choice_index=choice_index,
+        choice=choice, time_spent_sec=time_spent_sec, block_category=block_category,
+        block_time_spent_sec=block_time_spent_sec,
+    )
+    record = await update_assessment(redis, user_id, assessment_id, change)
+    return assessment_to_public(record)
+
+
+def _apply_answer(
+    record: dict[str, Any],
+    *,
+    section: str,
+    item_id: str,
+    choice_index: int | None,
+    choice: str | None,
+    time_spent_sec: int | None,
+    block_category: str | None,
+    block_time_spent_sec: int | None,
+) -> None:
     if record.get("status") == "completed":
         raise ValueError("already_completed")
 
@@ -256,19 +248,16 @@ async def record_assessment_answer(
                 block["completed"] = True
 
     record["updated_at"] = now
-    await set_json(redis, _assessment_key(assessment_id), record)
-    return assessment_to_public(record)
 
 
 async def complete_assessment_session(
     redis: Redis, user_id: str, assessment_id: str
 ) -> dict[str, Any]:
-    record = await get_json(redis, _assessment_key(assessment_id))
-    if record is None:
-        raise KeyError("not_found")
-    if record.get("user_id") != user_id:
-        raise PermissionError("forbidden")
+    record = await update_assessment(redis, user_id, assessment_id, _apply_completion)
+    return assessment_to_public(record)
 
+
+def _apply_completion(record: dict[str, Any]) -> None:
     now = datetime.now(timezone.utc).isoformat()
     aptitude_report = _score_aptitude(record)
     personality_report = evaluate_personality_consistency(
@@ -281,5 +270,3 @@ async def complete_assessment_session(
         "aptitude": aptitude_report,
         "personality": personality_report,
     }
-    await set_json(redis, _assessment_key(assessment_id), record)
-    return assessment_to_public(record)
