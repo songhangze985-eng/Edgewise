@@ -50,7 +50,7 @@ class TestPracticeSessionAccess(unittest.IsolatedAsyncioTestCase):
             with self.subTest(user=user.id):
                 row = await get_session("practice", user, self.redis)
                 self.assertEqual(row.user_id, self.owner.id)
-                with patch("app.api.v1.coding.set_json", new_callable=AsyncMock) as save:
+                with patch("app.services.coding_session.set_json", new_callable=AsyncMock) as save:
                     row = await complete_coding_session("practice", user, self.redis)
                 self.assertEqual(row.status, "completed")
                 self.assertEqual(row.user_id, self.owner.id)

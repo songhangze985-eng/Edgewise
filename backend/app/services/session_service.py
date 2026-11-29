@@ -136,6 +136,8 @@ async def create_interview_session(
     redis: Redis,
     current_user: UserInDB,
     payload: InterviewSessionCreate,
+    *,
+    coding_rounds: list[dict] | None = None,
 ) -> SessionResponse:
     created_at, date_value, time_value = _now_strings()
     session_id = uuid4().hex
@@ -194,7 +196,7 @@ async def create_interview_session(
             },
         )
 
-    session_rounds: list[dict] | None = None
+    session_rounds = coding_rounds
     rounds_notice: str | None = None
 
     exp_prompts = metadata.get("experience_practice_questions")
@@ -327,6 +329,10 @@ async def create_interview_session(
         "metadata": metadata,
     }
 
+    if coding_rounds is not None:
+        session_record["code_attempts"] = []
+        session_record["explain_transcript"] = ""
+
     await set_json(redis, f"session:{session_id}", session_record)
     await index_add_user_session(
         redis,
@@ -355,7 +361,7 @@ async def create_interview_session(
                 "lang": metadata.get("lang"),
             },
         )
-    if session_rounds:
+    if session_rounds and coding_rounds is None:
         await emit_server_event(
             redis,
             current_user.id,
