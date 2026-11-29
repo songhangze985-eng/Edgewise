@@ -160,6 +160,31 @@ async def check_interview_answer_concurrency(port, token):
     print("PASS: concurrent interview answers stayed in the completed report")
 
 
+async def check_interview_revision(port, token):
+    root = "/api/v1/interview/sessions"
+    started = request(port, root, {"metadata": {"taxonomy_mode": "60_40_blueprint"}}, token)
+    session = f"{root}/{started['id']}"
+    question_index, item = next(
+        (index, row) for index, row in enumerate(started["rounds"][0]["questions"])
+        if row["type"] == "general"
+    )
+    question = f"{session}/questions/{item['id']}"
+    position = {"round_index": 0, "question_index": question_index}
+    first, second = await asyncio.gather(*(
+        asyncio.to_thread(request, port, f"{question}/attempts", {**position, "answer_text": answer}, token)
+        for answer in ("我先收集反馈，再确定方案。", "我会把访谈结果分类，然后用小样本测试验证。")
+    ))
+    assert sum(bool(row["feedback"]) for row in (first, second)) == 1
+    revised = request(port, f"{question}/revision-decision", {
+        **position, "decision": "revise", "feedback_viewed": True,
+        "revised_text": "我先分别访谈三类用户，再用小样本对照验证，并记录转化率与反馈。",
+    }, token)
+    saved = request(port, session, token=token)["rounds"][0]["questions"][question_index]
+    assert [attempt["kind"] for attempt in saved["attempts"]] == ["initial", "resubmit", "revision"]
+    assert saved["revision"] == revised["revision"] and revised["revision"]["status"] == "revised"
+    print("PASS: concurrent interview attempts and the revision survived in session history")
+
+
 def download_event_rows(port, token):
     req = Request(f"http://127.0.0.1:{port}/api/v1/research/export/events",
                   headers={"Authorization": f"Bearer {token}"})
@@ -335,6 +360,7 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
             asyncio.run(check_practice_round_concurrency(api_port, practice_token))
             check_lgd_completion(api_port, practice_token)
             asyncio.run(check_interview_answer_concurrency(api_port, practice_token))
+            asyncio.run(check_interview_revision(api_port, practice_token))
         result = request(api_port, base + "/research/events", {"events": [{"event": "feedback.view"}]}, token)
         assert result["accepted"] == 0 and result["outcomes"][0]["reason"] == "consent_required", result
         try:

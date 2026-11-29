@@ -7,7 +7,7 @@ from document_update_fixture import overlap_document_writes
 
 from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.models.schemas import InterviewSessionComplete
-from app.services import case_service, session_service
+from app.services import case_service, revision_service, session_service
 
 
 class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
@@ -194,3 +194,69 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
                     answer_text="短", stt_failed=True,
                 )
         emit.assert_not_awaited()
+
+    async def test_concurrent_attempts_generate_one_initial_feedback(self):
+        self.record["rounds"] = [{"type": "standard", "questions": [{"id": "q1", "type": "general"}]}]
+        self.redis.get.return_value = json.dumps(self.record)
+        await mongo_store.upsert_by_cache_key(self.key, self.record)
+
+        def attempt(text):
+            return revision_service.record_question_attempt(
+                self.redis, "rounds", "q1", self.user, round_index=0, question_index=0, answer_text=text,
+            )
+
+        with patch.object(revision_service.default_feedback_provider, "build", return_value={"gap_key": "impact"}):
+            result = await overlap_document_writes(
+                self.collection, lambda: attempt("第二个提交版本。"), lambda: attempt("第一个提交版本。"),
+            )
+        question = (await mongo_store.find_by_cache_key(self.key))["rounds"][0]["questions"][0]
+        self.assertEqual([item["kind"] for item in question["attempts"]], ["initial", "resubmit"])
+        self.assertEqual(question["revision"]["initial_answer"], "第一个提交版本。")
+        self.assertIsNone(result["feedback"])
+        self.assertEqual([call.args[1] for call in self.redis.hincrby.await_args_list],
+                         ["attempts_total", "feedback_generated", "attempts_total"])
+
+    async def test_failed_revision_write_does_not_publish_events_or_increment_counters(self):
+        self.record["rounds"] = [{"type": "standard", "questions": [{
+            "id": "q1", "type": "general", "revision": {"status": "feedback_ready"},
+        }]}]
+        self.redis.get.return_value = json.dumps(self.record)
+        await mongo_store.upsert_by_cache_key(self.key, self.record)
+
+        with (
+            patch.object(self.collection, "update_one", side_effect=OSError("write interrupted")),
+            patch.object(revision_service, "emit_server_event", new_callable=AsyncMock) as emit,
+        ):
+            with self.assertRaisesRegex(OSError, "write interrupted"):
+                await revision_service.apply_revision_decision(
+                    self.redis, "rounds", "q1", self.user, round_index=0, question_index=0,
+                    decision="decline", decline_reason="当前信息不足", feedback_viewed=True,
+                )
+        emit.assert_not_awaited()
+        self.redis.hincrby.assert_not_awaited()
+
+    async def test_revision_events_use_the_persisted_answer_in_original_order(self):
+        self.record["rounds"] = [{"type": "standard", "questions": [{
+            "id": "q1", "type": "general", "revision": {
+                "status": "feedback_ready", "feedback": {"gap_key": "impact"},
+            },
+        }]}]
+        self.redis.get.return_value = json.dumps(self.record)
+        await mongo_store.upsert_by_cache_key(self.key, self.record)
+
+        async def check_published(_redis, _owner, _event, _props):
+            row = await mongo_store.find_by_cache_key(self.key)
+            self.assertEqual(row["rounds"][0]["questions"][0]["revision"]["status"], "revised")
+
+        with patch.object(revision_service, "emit_server_event", side_effect=check_published) as emit:
+            response = await revision_service.apply_revision_decision(
+                self.redis, "rounds", "q1", self.user, round_index=0, question_index=0,
+                decision="revise", revised_text="我会根据数据和用户访谈验证改进。", probe_answer="用转化率验证。",
+                feedback_viewed=True,
+            )
+        self.assertEqual(response["revision"]["status"], "revised")
+        self.assertEqual([call.args[2] for call in emit.await_args_list], [
+            "revision.decision", "revision.submitted", "answer.revise", "revision.probe_answered",
+            "interview.followup.answer", "revision.feedback_shown", "feedback.view",
+        ])
+        self.assertEqual([call.args[1] for call in self.redis.hincrby.await_args_list], ["revised_total"])
