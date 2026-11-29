@@ -24,6 +24,7 @@ from app.research.events import current_cycle_posttest_dates, event_times_in_con
 from app.research.keys import RULE_VERSION, SURVEY_ITEMS_VERSION
 from app.research.survey_engine import get_pending_survey_items, get_current_survey_answers, load_survey_items, record_survey_response
 from app.research.blind_review import list_blind_review_batch, submit_blind_scores
+from app.services.research_followup import replay_pending_followups
 
 
 async def ingest_events(redis: Redis, user: UserInDB, events: list[Any]) -> tuple[int, list[str], list[dict[str, Any]]]:
@@ -173,6 +174,7 @@ async def submit_survey_answers(
 
 
 async def run_daily_derive(redis: Redis, user_id: str | None = None) -> int:
+    await replay_pending_followups(redis, user_id or None)
     if user_id:
         await derive_daily_aggregates(redis, user_id)
         return 1

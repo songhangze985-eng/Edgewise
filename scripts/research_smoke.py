@@ -267,14 +267,14 @@ async def check_posttest_completion_recovery(redis):
     print("PASS: posttest preserved a concurrent withdrawal and recovered cache publication without rewriting completion")
 
 
-async def check_followup_event_recovery(redis):
+async def check_followup_event_recovery(redis, root, job_env):
     from fastapi import HTTPException
     from app.core.mongo_client import mongo_store
     from app.core.redis_client import set_json
     from app.models.schemas import ResearchFollowupUpdate
     from app.research import events
     from app.research.auto_fields import get_auto_fields
-    from app.services.research_followup import apply_research_followup
+    from app.services.research_followup import FOLLOWUP_DELIVERIES, apply_research_followup
 
     user = SimpleNamespace(id="followup-retry-smoke", is_admin=False)
     await set_json(redis, f"user:{user.id}", {"id": user.id, "research_consent": {"accepted": True}})
@@ -294,6 +294,18 @@ async def check_followup_event_recovery(redis):
             raise AssertionError("Expected pending follow-up after storage interruption")
         except HTTPException as exc:
             assert exc.status_code == 503
+
+    scheduler = root / "scripts" / "run_daily_derive.py"
+    scheduler.parent.mkdir(exist_ok=True)
+    shutil.copyfile(Path(__file__).with_name(scheduler.name), scheduler)
+    job = await asyncio.to_thread(
+        subprocess.run, [python, str(scheduler), "--json"], cwd=root / "backend", env=job_env,
+        capture_output=True, text=True, timeout=30, check=True,
+    )
+    report = json.loads(job.stdout)
+    assert report["source"] == "redis_live" and report["processed_users"] > 0, report
+    durable = await mongo_store.find_by_cache_key(f"session:{session_id}")
+    assert all("events" not in delivery for delivery in durable[FOLLOWUP_DELIVERIES].values()), durable
     recovered = await apply_research_followup(redis, session_id, user, payload)
     assert recovered["metadata"]["research_path"]["revised"] is True
     stream = await redis.xrange(f"research:event:{user.id}")
@@ -302,7 +314,7 @@ async def check_followup_event_recovery(redis):
         "user_id": user.id, "event": "answer.revise",
     })
     assert persisted == (await get_auto_fields(redis, user.id))["revision_count"] == 1
-    print("PASS: follow-up recovered after event storage without repeating the stream or derived count")
+    print("PASS: daily derive recovered an abandoned follow-up without repeating the stream or derived count")
 
 
 async def check_feedback_survey_confirmation(redis):
@@ -1355,7 +1367,9 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                         assert (await target.find_one({"_id": "user:conflict"}))["name"] == "live"
                         assert (await target.find_one({"_id": "user:new"}))["name"] == "new"
                     await check_posttest_completion_recovery(client)
-                    await check_followup_event_recovery(client)
+                    await check_followup_event_recovery(
+                        client, root, {**env, "REDIS_URL": f"redis://127.0.0.1:{redis_port}/1"},
+                    )
                     await check_feedback_survey_confirmation(client)
                 finally:
                     await client.aclose()

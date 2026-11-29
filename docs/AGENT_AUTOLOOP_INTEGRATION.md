@@ -94,7 +94,7 @@ flowchart TD
   - STAR 完整度评分：结构化评估情境（Situation）、任务（Task）、行动（Action）、结果（Result）要素完整率。
 
 ### 5. 每日研究指标自动衍生调度器 (`scripts/autoloop/daily-derive-scheduler.py`)
-- **功能**：自动调用 `backend/app/services/research_derive_service.py`（及 `scripts/run_daily_derive.py`），将 `research:events` 埋点流与 `session:*` 聚合为每日被试面板特征（`research:derived:daily:YYYY-MM-DD`）。
+- **功能**：通过 `scripts/run_daily_derive.py` 调用 `research_survey_service.run_daily_derive`，恢复已保存的待发回访，再聚合实际研究事件和练习记录。脚本沿用应用的 MongoDB 和 Redis 配置。
 
 ### 6. 双盲专家评分任务派发与间信度守卫 (`scripts/autoloop/blind-review-dispatcher.py`)
 - **功能**：扫描 `research:blind_pool` 与 `research:blind_reviews:*`，监控双盲评分员完成进度并检验跨评分员一致性（Inter-Rater Reliability）。

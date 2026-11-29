@@ -32,8 +32,8 @@ from app.research.client_events import ingest_client_events
 from app.research import events
 from app.research.events import read_event_stream
 from app.research.survey_engine import _is_answered_or_declined, enqueue_trigger, get_pending_survey_items, get_survey_answers, get_survey_state, handle_survey_trigger_event, record_survey_response
-from app.services.research_survey_service import export_research_panel, export_research_panel_csv, pending_survey, submit_survey_answers, ingest_events
-from app.services import research_service
+from app.services.research_survey_service import export_research_panel, export_research_panel_csv, pending_survey, run_daily_derive, submit_survey_answers, ingest_events
+from app.services import research_followup, research_service
 from app.services.research_followup import FOLLOWUP_DELIVERIES, apply_research_followup
 from app.services.session_access import update_accessible_session
 from app.services.research_service import _pick_balanced_arm, get_posttest_status, submit_posttest_answer, _iter_consented_sessions, export_research_jsonl, export_research_csv
@@ -176,6 +176,80 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 await apply_research_followup(self.redis, "followup", user, payload)
         self.assertFalse(self.redis.streams.get("research:event:u1"))
 
+    async def test_daily_derive_recovers_abandoned_followups_with_user_scope(self):
+        user = await self.prepare_followup()
+        other = SimpleNamespace(id="u2", is_admin=False)
+        await set_json(self.redis, "user:u2", {"id": other.id, "research_consent": {"accepted": True}})
+        await set_json(self.redis, "session:other", {"id": "other", "user_id": other.id, "status": "completed"})
+        payload = ResearchFollowupUpdate(viewed_feedback=True, submission_id="abandoned-view")
+        with patch.object(self.redis, "eval", side_effect=OSError("append unavailable")):
+            with self.assertRaises(HTTPException) as pending:
+                await apply_research_followup(self.redis, "followup", user, payload)
+        self.assertEqual(pending.exception.status_code, 503)
+        with patch("app.core.document_updates.refresh_json_cache", side_effect=OSError("cache unavailable")):
+            with self.assertRaisesRegex(OSError, "cache unavailable"):
+                await apply_research_followup(self.redis, "other", other, payload)
+        await self.redis.delete("session:followup")
+
+        self.assertEqual(await run_daily_derive(self.redis, user.id), 1)
+        saved = await mongo_store.find_by_cache_key("session:followup")
+        self.assertEqual(set(saved[FOLLOWUP_DELIVERIES]["request-abandoned-view"]), {"fingerprint"})
+        self.assertFalse(self.redis.streams.get("research:event:u2"))
+        self.assertEqual(await run_daily_derive(self.redis), 2)
+        for session_id, owner in (("followup", user), ("other", other)):
+            saved = await mongo_store.find_by_cache_key(f"session:{session_id}")
+            self.assertEqual(set(saved[FOLLOWUP_DELIVERIES]["request-abandoned-view"]), {"fingerprint"})
+            stream = [row["event"] for _, row in self.redis.streams[f"research:event:{owner.id}"]]
+            self.assertEqual(stream.count("feedback.view"), 1)
+
+    async def test_daily_derive_and_browser_retry_share_a_single_followup_delivery(self):
+        user = await self.prepare_followup()
+        payload = ResearchFollowupUpdate(revised=True, submission_id="parallel-retry")
+        with patch.object(self.redis, "eval", side_effect=OSError("append unavailable")):
+            with self.assertRaises(HTTPException):
+                await apply_research_followup(self.redis, "followup", user, payload)
+
+        deliver = research_followup._deliver_followup
+        both = asyncio.Event()
+        arrivals = 0
+
+        async def deliver_together(*args):
+            nonlocal arrivals
+            arrivals += 1
+            if arrivals == 2:
+                both.set()
+            await both.wait()
+            return await deliver(*args)
+
+        with patch.object(research_followup, "_deliver_followup", side_effect=deliver_together):
+            count, session = await asyncio.wait_for(asyncio.gather(
+                run_daily_derive(self.redis, user.id),
+                apply_research_followup(self.redis, "followup", user, payload),
+            ), timeout=2)
+        self.assertEqual(count, 1)
+        self.assertTrue(session["metadata"]["research_path"]["revised"])
+        self.assertEqual((await get_auto_fields(self.redis, user.id))["revision_count"], 1)
+        stream = [row["event"] for _, row in self.redis.streams["research:event:u1"]]
+        self.assertEqual(stream.count("answer.revise"), 1)
+
+    async def test_daily_derive_leaves_an_expired_unconfirmed_append_pending(self):
+        user = await self.prepare_followup()
+        payload = ResearchFollowupUpdate(viewed_feedback=True, submission_id="expired-append")
+        with patch.object(self.redis, "eval", side_effect=OSError("append unconfirmed")):
+            with self.assertRaises(HTTPException):
+                await apply_research_followup(self.redis, "followup", user, payload)
+        receipts = mongo_store.collection("system_indexes")
+        receipt = await receipts.find_one({"doc_type": "research_event_receipt", "phase": "awaiting_stream"})
+        await receipts.update_one({"_id": receipt["_id"]}, {
+            "$set": {"started_at": "2000-01-01T00:00:00+00:00"},
+        }, upsert=False)
+
+        self.assertEqual(await run_daily_derive(self.redis, user.id), 1)
+        session = await mongo_store.find_by_cache_key("session:followup")
+        self.assertTrue(session[FOLLOWUP_DELIVERIES]["request-expired-append"]["events"])
+        stream = [row["event"] for _, row in self.redis.streams.get("research:event:u1", [])]
+        self.assertNotIn("feedback.view", stream)
+
     async def test_research_followup_does_not_replay_across_consent_cycles(self):
         user = await self.prepare_followup()
         payload = ResearchFollowupUpdate(viewed_feedback=True, submission_id="old-view")
@@ -186,7 +260,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await set_json(self.redis, "user:u1", {
             "id": user.id, "research_consent": {"accepted": True, "accepted_at": "2026-01-10T00:00:00Z", "had_declined": True},
         })
-        await apply_research_followup(self.redis, "followup", user, payload)
+        await run_daily_derive(self.redis, user.id)
         self.assertFalse(self.redis.streams.get("research:event:u1"))
         saved = await mongo_store.find_by_cache_key("session:followup")
         self.assertNotIn("events", saved[FOLLOWUP_DELIVERIES]["request-old-view"])

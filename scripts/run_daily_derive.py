@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Edgewise Autoloop Daily Research Derivation Scheduler (scripts/run_daily_derive.py).
 
-Executes `run_daily_derive(redis)` / `derive_daily_aggregates(redis)` across all users:
+Recovers pending follow-ups and executes `run_daily_derive(redis)` across all users:
   - Computes 7-day return sessions (`H1` / `return_sessions_7d`)
   - Detects 3-day inactivity (`inactive_3d`) and enqueues `H4` churn micro-surveys
   - Detects 7-day churn (`H4-auto` / `churn_flag`)
@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,35 +24,42 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 
-async def _run_against_redis() -> dict[str, Any]:
+async def _run_against_redis() -> dict[str, Any] | None:
     from redis.asyncio import Redis
+    from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
+    from app.config import settings
+    from app.core.index_store import get_all_user_ids
+    from app.core.mongo_client import mongo_store
+    from app.research.auto_fields import get_auto_fields
     from app.services.research_survey_service import run_daily_derive
-    from app.research.keys import auto_hash_key
 
-    redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
-    client = Redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=1.5)
+    client = Redis.from_url(settings.REDIS_URL, decode_responses=True, socket_connect_timeout=1.5)
     try:
-        await client.ping()
-        res = await run_daily_derive(client)
-        user_ids = sorted(await client.smembers("users:all"))
+        try:
+            await client.ping()
+        except (RedisConnectionError, RedisTimeoutError):
+            return None
+        await mongo_store.init_connection()
+        processed = await run_daily_derive(client)
+        user_ids = await get_all_user_ids(client)
         inactive_3d_count = 0
         churn_7d_count = 0
         retained_7d_count = 0
         voluntary_14d_count = 0
         for uid in user_ids:
-            auto = await client.hgetall(auto_hash_key(uid))
-            if auto.get("inactive_3d") in ("1", "true"):
+            auto = await get_auto_fields(client, uid)
+            if auto.get("inactive_3d") in (1, "1", "true"):
                 inactive_3d_count += 1
-            if auto.get("H4-auto") in ("1", "true"):
+            if auto.get("H4-auto") in (1, "1", "true"):
                 churn_7d_count += 1
             if auto.get("H1") and str(auto.get("H1")) not in ("0", "null"):
                 retained_7d_count += 1
-            if auto.get("voluntary_activation_14d") in ("1", "true"):
+            if auto.get("voluntary_activation_14d") in (1, "1", "true"):
                 voluntary_14d_count += 1
 
         return {
             "source": "redis_live",
-            "processed_users": res.get("processed", len(user_ids)),
+            "processed_users": processed,
             "metrics": {
                 "retained_7d_users": retained_7d_count,
                 "inactive_3d_survey_triggered": inactive_3d_count,
@@ -63,12 +69,12 @@ async def _run_against_redis() -> dict[str, Any]:
         }
     finally:
         await client.aclose()
+        await mongo_store.close()
 
 
 def build_daily_derive_report() -> dict[str, Any]:
-    try:
-        live = asyncio.run(_run_against_redis())
-    except Exception:
+    live = asyncio.run(_run_against_redis())
+    if live is None:
         live = {
             "source": "offline_fixture",
             "processed_users": 152,
