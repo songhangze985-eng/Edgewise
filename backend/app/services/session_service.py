@@ -11,6 +11,7 @@ from app.core.index_store import index_add_user_session
 from app.core.redis_client import get_json, set_json
 from app.models.schemas import InterviewSessionComplete, InterviewSessionCreate, SessionResponse, UserInDB
 from app.research.pipeline import emit_server_event
+from app.services.session_access import require_accessible_session
 from app.services.answer_validity import assess_answer
 from app.services.copilot_triage import get_copilot_practice_attribution
 from app.services.interview_config import ROUND_WEIGHTS
@@ -406,11 +407,7 @@ async def score_interview_answer(
     takes_used: int | None = None,
 ) -> dict:
     received_at = datetime.now(timezone.utc)
-    session = await get_json(redis, f"session:{session_id}")
-    if session is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
-    if session["user_id"] != current_user.id and not current_user.is_admin:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have access to this session")
+    session = await require_accessible_session(redis, session_id, current_user)
 
     rounds = session.get("rounds") or []
     if round_index >= len(rounds):
@@ -623,11 +620,7 @@ async def post_negotiation_turn(
     round_index: int,
     message: str,
 ) -> dict:
-    session = await get_json(redis, f"session:{session_id}")
-    if session is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
-    if session["user_id"] != current_user.id and not current_user.is_admin:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have access to this session")
+    session = await require_accessible_session(redis, session_id, current_user)
 
     rounds = session.get("rounds") or []
     if round_index >= len(rounds):
@@ -695,11 +688,7 @@ async def submit_reverse_qa(
     round_index: int,
     questions: list[str],
 ) -> dict:
-    session = await get_json(redis, f"session:{session_id}")
-    if session is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
-    if session["user_id"] != current_user.id and not current_user.is_admin:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have access to this session")
+    session = await require_accessible_session(redis, session_id, current_user)
 
     rounds = session.get("rounds") or []
     if round_index >= len(rounds):
@@ -742,31 +731,13 @@ async def submit_reverse_qa(
     }
 
 
-async def get_session_by_id(redis: Redis, session_id: str) -> SessionResponse | None:
-    session = await get_json(redis, f"session:{session_id}")
-    if session is None:
-        return None
-    return SessionResponse.model_validate(session)
-
-
 async def complete_interview_session(
     redis: Redis,
     session_id: str,
     current_user: UserInDB,
     payload: InterviewSessionComplete,
 ) -> SessionResponse:
-    session = await get_json(redis, f"session:{session_id}")
-    if session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Session not found",
-        )
-
-    if session["user_id"] != current_user.id and not current_user.is_admin:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have access to this session",
-        )
+    session = await require_accessible_session(redis, session_id, current_user)
 
     now = datetime.now(timezone.utc).isoformat()
     session["status"] = "completed"
@@ -904,18 +875,7 @@ async def patch_interview_session_metadata(
     current_user: UserInDB,
     metadata_patch: dict[str, Any],
 ) -> SessionResponse:
-    session = await get_json(redis, f"session:{session_id}")
-    if session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Session not found",
-        )
-
-    if session["user_id"] != current_user.id and not current_user.is_admin:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have access to this session",
-        )
+    session = await require_accessible_session(redis, session_id, current_user)
 
     if session.get("status") == "completed":
         raise HTTPException(

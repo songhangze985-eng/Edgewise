@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, status
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 
@@ -22,6 +22,7 @@ from app.models.schemas import (
     SessionResponse,
     UserInDB,
 )
+from app.services.session_access import find_accessible_session, require_accessible_session
 from app.services.followup_service import handle_question_followup
 from app.services.recruiting_dossier_service import (
     analyze_lgd_footprint_for_hr,
@@ -34,7 +35,6 @@ from app.services.revision_service import apply_revision_decision, record_questi
 from app.services.session_service import (
     complete_interview_session,
     create_interview_session,
-    get_session_by_id,
     patch_interview_session_metadata,
     post_negotiation_turn,
     score_interview_answer,
@@ -59,18 +59,8 @@ async def get_session(
     current_user: UserInDB = Depends(get_current_user),
     redis: Redis = Depends(get_redis),
 ) -> SessionResponse:
-    session = await get_session_by_id(redis, session_id)
-    if session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Session not found",
-        )
-    if session.user_id != current_user.id and not current_user.is_admin:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have access to this session",
-        )
-    return session
+    session = await require_accessible_session(redis, session_id, current_user)
+    return SessionResponse.model_validate(session)
 
 
 @router.post("/sessions/{session_id}/score-answer")
@@ -278,11 +268,7 @@ async def run_session_resume_screener(
     current_user: UserInDB = Depends(get_current_user),
     redis: Redis = Depends(get_redis),
 ) -> dict[str, Any]:
-    raw_session = await get_json(redis, f"session:{session_id}")
-    if raw_session is not None:
-        if raw_session.get("user_id") != current_user.id and not current_user.is_admin:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
-
+    raw_session = await find_accessible_session(redis, session_id, current_user, forbidden_detail="Forbidden")
     dossier = run_resume_screener_agent(
         position=payload.position,
         education=payload.education,
@@ -307,11 +293,9 @@ async def record_session_lgd_footprint(
     current_user: UserInDB = Depends(get_current_user),
     redis: Redis = Depends(get_redis),
 ) -> dict[str, Any]:
-    raw_session = await get_json(redis, f"session:{session_id}")
+    raw_session = await find_accessible_session(redis, session_id, current_user, forbidden_detail="Forbidden")
     dossier = None
     if raw_session is not None:
-        if raw_session.get("user_id") != current_user.id and not current_user.is_admin:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
         dossier = (raw_session.get("metadata") or {}).get("candidate_dossier")
 
     footprint = analyze_lgd_footprint_for_hr(
@@ -343,12 +327,10 @@ async def create_session_hr_pressure_probe(
     current_user: UserInDB = Depends(get_current_user),
     redis: Redis = Depends(get_redis),
 ) -> dict[str, Any]:
-    raw_session = await get_json(redis, f"session:{session_id}")
+    raw_session = await find_accessible_session(redis, session_id, current_user, forbidden_detail="Forbidden")
     dossier = None
     lgd_footprint = None
     if raw_session is not None:
-        if raw_session.get("user_id") != current_user.id and not current_user.is_admin:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
         meta = raw_session.get("metadata") or {}
         dossier = meta.get("candidate_dossier")
         lgd_footprint = meta.get("lgd_footprint")
@@ -409,11 +391,9 @@ async def create_session_post_deep_dive_probes(
         generate_post_deep_dive_handoff_probes,
     )
 
-    raw_session = await get_json(redis, f"session:{session_id}")
+    raw_session = await find_accessible_session(redis, session_id, current_user, forbidden_detail="Forbidden")
     session_meta: dict[str, Any] = {}
     if raw_session is not None:
-        if raw_session.get("user_id") != current_user.id and not current_user.is_admin:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
         session_meta = dict(raw_session.get("metadata") or {})
 
     existing_handoff = session_meta.get("context_handoff") or {}

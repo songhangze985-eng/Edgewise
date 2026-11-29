@@ -11,6 +11,7 @@ from redis.asyncio import Redis
 from app.core.redis_client import get_json, set_json
 from app.models.schemas import UserInDB
 from app.research.pipeline import emit_server_event
+from app.services.session_access import require_accessible_session
 from app.services.answer_validity import assess_answer
 from app.services.followup_engine import (
     OPEN_TYPES,
@@ -73,11 +74,7 @@ async def handle_question_followup(
     speech: dict[str, Any] | None = None,
     delivery: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    session = await get_json(redis, f"session:{session_id}")
-    if session is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
-    if session["user_id"] != current_user.id and not current_user.is_admin:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have access to this session")
+    session = await require_accessible_session(redis, session_id, current_user)
 
     located = _find_question(
         session,

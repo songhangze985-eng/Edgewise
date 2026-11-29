@@ -9,9 +9,10 @@ from uuid import uuid4
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
-from app.core.redis_client import get_json, set_json
+from app.core.redis_client import set_json
 from app.models.schemas import UserInDB
 from app.research.pipeline import emit_server_event
+from app.services.session_access import require_accessible_session
 from app.services.answer_validity import assess_answer
 from app.services.logic_scorer import score_logic_answer
 from app.services.professional_scorer import score_professional_answer
@@ -131,11 +132,7 @@ async def record_question_attempt(
     speech: dict[str, Any] | None = None,
     delivery: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    session = await get_json(redis, f"session:{session_id}")
-    if session is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
-    if session["user_id"] != current_user.id and not current_user.is_admin:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have access to this session")
+    session = await require_accessible_session(redis, session_id, current_user)
 
     located = _find_question(
         session,
@@ -241,11 +238,7 @@ async def apply_revision_decision(
     feedback_viewed: bool = False,
     skip: bool = False,
 ) -> dict[str, Any]:
-    session = await get_json(redis, f"session:{session_id}")
-    if session is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
-    if session["user_id"] != current_user.id and not current_user.is_admin:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have access to this session")
+    session = await require_accessible_session(redis, session_id, current_user)
 
     located = _find_question(
         session,

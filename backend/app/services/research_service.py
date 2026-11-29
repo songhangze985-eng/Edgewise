@@ -32,6 +32,7 @@ from app.research.auto_fields import set_auto_field
 from app.research.events import current_cycle_posttest_dates
 from app.research.pipeline import emit_server_event
 from app.research.survey_engine import clear_survey_on_withdraw
+from app.services.session_access import require_accessible_session
 from app.services.referral_service import ensure_user_invite_code
 
 PRODUCT_VERSION = "1.0.0-mvp"
@@ -706,15 +707,7 @@ async def apply_research_followup(
     current_user: UserInDB,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    session = await get_json(redis, f"session:{session_id}")
-    if session is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
-
-    if session["user_id"] != current_user.id and not current_user.is_admin:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have access to this session",
-        )
+    session = await require_accessible_session(redis, session_id, current_user)
 
     if session.get("status") != "completed":
         raise HTTPException(

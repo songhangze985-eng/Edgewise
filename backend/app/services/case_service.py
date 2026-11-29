@@ -8,8 +8,9 @@ from typing import Any
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
-from app.core.redis_client import get_json, set_json
+from app.core.redis_client import set_json
 from app.models.schemas import UserInDB
+from app.services.session_access import require_accessible_session
 from app.services.case_flow import (
     default_case_interviewer,
     step_ids_for_kind,
@@ -45,11 +46,7 @@ async def handle_case_clarify(
     round_index: int,
     text: str,
 ) -> dict[str, Any]:
-    session = await get_json(redis, f"session:{session_id}")
-    if session is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
-    if session["user_id"] != current_user.id and not current_user.is_admin:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have access to this session")
+    session = await require_accessible_session(redis, session_id, current_user)
 
     rounds = session.get("rounds") or []
     if round_index >= len(rounds):
@@ -92,11 +89,7 @@ async def handle_case_step_complete(
     answer: str,
     whiteboard_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    session = await get_json(redis, f"session:{session_id}")
-    if session is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
-    if session["user_id"] != current_user.id and not current_user.is_admin:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have access to this session")
+    session = await require_accessible_session(redis, session_id, current_user)
 
     rounds = session.get("rounds") or []
     if round_index >= len(rounds):

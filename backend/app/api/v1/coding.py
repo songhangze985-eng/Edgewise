@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, status
 from redis.asyncio import Redis
 
 from app.api.deps import get_current_user, get_redis
@@ -11,10 +11,12 @@ from app.models.schemas import (
     CodingAttemptRecord,
     CodingExplainUpdate,
     CodingSessionCreate,
+    InterviewSessionCreate,
     SessionResponse,
     UserInDB,
 )
 from app.research.pipeline import emit_server_event
+from app.services.session_access import require_accessible_session
 from app.services.coding_session import (
     append_code_attempt,
     build_coding_session,
@@ -22,7 +24,6 @@ from app.services.coding_session import (
     update_explain_transcript,
 )
 from app.services.session_service import create_interview_session
-from app.models.schemas import InterviewSessionCreate
 
 router = APIRouter(prefix="/coding", tags=["coding"])
 
@@ -72,11 +73,7 @@ async def record_coding_attempt(
     current_user: UserInDB = Depends(get_current_user),
     redis: Redis = Depends(get_redis),
 ) -> dict:
-    session = await get_json(redis, f"session:{session_id}")
-    if session is None:
-        raise HTTPException(status_code=404, detail="Session not found")
-    if session["user_id"] != current_user.id and not current_user.is_admin:
-        raise HTTPException(status_code=403, detail="Forbidden")
+    session = await require_accessible_session(redis, session_id, current_user, forbidden_detail="Forbidden")
 
     now = datetime.now(timezone.utc).isoformat()
     attempt = {
@@ -122,11 +119,7 @@ async def patch_explain_transcript(
     current_user: UserInDB = Depends(get_current_user),
     redis: Redis = Depends(get_redis),
 ) -> SessionResponse:
-    session = await get_json(redis, f"session:{session_id}")
-    if session is None:
-        raise HTTPException(status_code=404, detail="Session not found")
-    if session["user_id"] != current_user.id and not current_user.is_admin:
-        raise HTTPException(status_code=403, detail="Forbidden")
+    session = await require_accessible_session(redis, session_id, current_user, forbidden_detail="Forbidden")
 
     update_explain_transcript(session, payload.transcript, payload.speech_metrics)
     session["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -152,11 +145,7 @@ async def complete_coding_session(
     current_user: UserInDB = Depends(get_current_user),
     redis: Redis = Depends(get_redis),
 ) -> SessionResponse:
-    session = await get_json(redis, f"session:{session_id}")
-    if session is None:
-        raise HTTPException(status_code=404, detail="Session not found")
-    if session["user_id"] != current_user.id and not current_user.is_admin:
-        raise HTTPException(status_code=403, detail="Forbidden")
+    session = await require_accessible_session(redis, session_id, current_user, forbidden_detail="Forbidden")
 
     now = datetime.now(timezone.utc).isoformat()
     session["status"] = "completed"
