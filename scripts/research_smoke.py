@@ -305,6 +305,36 @@ async def check_followup_event_recovery(redis):
     print("PASS: follow-up recovered after event storage without repeating the stream or derived count")
 
 
+async def check_feedback_survey_confirmation(redis):
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.research.pipeline import emit_server_event
+    from app.services.research_survey_service import ingest_events
+
+    user = SimpleNamespace(id="feedback-confirmation-smoke")
+    await set_json(redis, f"user:{user.id}", {"id": user.id, "research_consent": {"accepted": True}})
+    item = {"event": "feedback.view", "props": {"_client_event_id": "followup-ack-smoke"}}
+    receipts = mongo_store.collection("system_indexes")
+    update_one = receipts.update_one
+
+    async def interrupt_confirmation(query, update, **kwargs):
+        if update.get("$set", {}).get("status") == "accepted":
+            raise OSError("confirmation interrupted")
+        return await update_one(query, update, **kwargs)
+
+    with patch.object(receipts, "update_one", side_effect=interrupt_confirmation):
+        _, _, outcomes = await ingest_events(redis, user, [item])
+    assert outcomes[0]["status"] == "retry"
+    await emit_server_event(redis, user.id, "feedback.view")
+    _, ids, outcomes = await ingest_events(redis, user, [item])
+    assert outcomes == [{"status": "accepted", "event_id": ids[0]}]
+    state = await mongo_store.find_by_cache_key(f"survey:state:{user.id}")
+    assert state["trigger_counts"]["feedback_view_count"] == 2
+    stream = [event["event"] for _, event in await redis.xrange(f"research:event:{user.id}")]
+    assert stream.count("feedback.view") == 2 and stream.count("survey.enqueued") == 1
+    print("PASS: feedback receipt resumed after confirmation loss without repeating the survey count")
+
+
 async def check_referral_and_membership(port, admin_token, invite_codes):
     from pymongo import MongoClient
     from app.core.mongo_client import key_to_collection_and_id
@@ -1326,6 +1356,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                         assert (await target.find_one({"_id": "user:new"}))["name"] == "new"
                     await check_posttest_completion_recovery(client)
                     await check_followup_event_recovery(client)
+                    await check_feedback_survey_confirmation(client)
                 finally:
                     await client.aclose()
                     await mongo_store._motor_client.drop_database(mongo_db_name)

@@ -86,6 +86,17 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         record = await mongo_store.find_by_cache_key(key)
         await redis.set(key, json.dumps(record))
 
+    def interrupt_event_confirmation(self):
+        receipts = mongo_store.collection("system_indexes")
+        update_one = receipts.update_one
+
+        async def interrupt(query, update, **kwargs):
+            if update.get("$set", {}).get("status") == "accepted":
+                raise OSError("confirmation interrupted")
+            return await update_one(query, update, **kwargs)
+
+        return patch.object(receipts, "update_one", side_effect=interrupt)
+
     async def prepare_followup(self):
         record = {
             "id": "followup", "user_id": "u1", "type": "interview", "status": "completed",
@@ -627,6 +638,68 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(after["pending_triggers"]["feedback_view_first"])
         events = self.redis.streams["research:event:u1"]
         self.assertEqual(sum(row["event"] == "survey.enqueued" for _, row in events), 1)
+
+    async def test_feedback_receipt_resumes_pending_survey_without_counting_another_view(self):
+        item = {"event": "feedback.view", "props": {"_client_event_id": "feedback-queue-interrupted"}}
+        user = SimpleNamespace(id="u1")
+        with patch("app.research.survey_engine.enqueue_trigger", side_effect=OSError("queue unavailable")):
+            _, _, interrupted = await ingest_events(self.redis, user, [item])
+        self.assertEqual(interrupted[0]["status"], "retry")
+        before = await mongo_store.find_by_cache_key("survey:state:u1")
+        self.assertEqual(before["trigger_counts"]["feedback_view_count"], 1)
+        self.assertIsNotNone(before["pending_triggers"]["feedback_view_first"])
+
+        _, _, resumed = await ingest_events(self.redis, user, [item])
+        self.assertEqual(resumed[0]["status"], "accepted")
+        after = await mongo_store.find_by_cache_key("survey:state:u1")
+        self.assertEqual(after["trigger_counts"]["feedback_view_count"], 1)
+        self.assertIsNone(after["pending_triggers"]["feedback_view_first"])
+        stream = [row["event"] for _, row in self.redis.streams["research:event:u1"]]
+        self.assertEqual(stream.count("feedback.view"), 1)
+        self.assertEqual(stream.count("survey.enqueued"), 1)
+
+    async def test_feedback_receipt_keeps_its_counter_proof_after_a_new_view(self):
+        user = SimpleNamespace(id="u1")
+        item = {"event": "feedback.view", "props": {"_client_event_id": "feedback-ack-interrupted"}}
+        with self.interrupt_event_confirmation():
+            _, _, interrupted = await ingest_events(self.redis, user, [item])
+        self.assertEqual(interrupted[0]["status"], "retry")
+        await emit_server_event(self.redis, "u1", "feedback.view")
+        _, _, resumed = await ingest_events(self.redis, user, [item])
+        self.assertEqual(resumed[0]["status"], "accepted")
+        state = await mongo_store.find_by_cache_key("survey:state:u1")
+        self.assertEqual(state["trigger_counts"]["feedback_view_count"], 2)
+        stream = [row["event"] for _, row in self.redis.streams["research:event:u1"]]
+        self.assertEqual(stream.count("feedback.view"), 2)
+        self.assertEqual(stream.count("survey.enqueued"), 1)
+
+    async def test_legacy_feedback_receipt_does_not_recount_an_unconfirmed_view(self):
+        item = {"event": "feedback.view", "props": {"_client_event_id": "old-feedback-ack"}}
+        user = SimpleNamespace(id="u1")
+        with self.interrupt_event_confirmation():
+            _, _, interrupted = await ingest_events(self.redis, user, [item])
+        self.assertEqual(interrupted[0]["status"], "retry")
+
+        receipts = mongo_store.collection("system_indexes")
+        receipt = await receipts.find_one({"doc_type": "research_event_receipt", "phase": "triggering_survey"})
+        await receipts.update_one({"_id": receipt["_id"]}, {"$set": {"survey_counter_receipt": None}}, upsert=False)
+        _, _, still_unconfirmed = await ingest_events(self.redis, user, [item])
+        self.assertEqual(still_unconfirmed[0]["status"], "retry")
+        state = await mongo_store.find_by_cache_key("survey:state:u1")
+        self.assertEqual(state["trigger_counts"]["feedback_view_count"], 1)
+
+    async def test_followup_retries_revision_receipt_without_replaying_derivation_after_survey(self):
+        user = await self.prepare_followup()
+        payload = ResearchFollowupUpdate(revised=True, submission_id="revision-ack-interrupted")
+        with self.interrupt_event_confirmation():
+            with self.assertRaises(HTTPException) as pending:
+                await apply_research_followup(self.redis, "followup", user, payload)
+        self.assertEqual(pending.exception.status_code, 503)
+        saved = await apply_research_followup(self.redis, "followup", user, payload)
+        self.assertTrue(saved["metadata"]["research_path"]["revised"])
+        self.assertEqual((await get_auto_fields(self.redis, user.id))["revision_count"], 1)
+        stream = [row["event"] for _, row in self.redis.streams["research:event:u1"]]
+        self.assertEqual(stream.count("answer.revise"), 1)
 
     async def test_first_report_dwell_trigger_recovers_without_another_view(self):
         with patch("app.research.survey_engine.enqueue_trigger", side_effect=OSError("queue unavailable")):

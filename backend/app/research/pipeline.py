@@ -65,7 +65,7 @@ async def on_research_event(
                 await _record_referral_activation(redis, user_id, event_id=event_id)
         if before_survey is not None and not await before_survey():
             return None
-        await handle_survey_trigger_event(redis, user_id, event, props)
+        await handle_survey_trigger_event(redis, user_id, event, props, event_id=event_id, receipt_id=receipt_id)
 
     return event_id
 

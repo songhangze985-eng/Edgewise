@@ -15,6 +15,7 @@ from app.core.index_store import get_user_session_ids
 from app.core.mongo_client import mongo_store
 from app.core.redis_client import get_json
 from app.research.auto_fields import get_auto_fields
+from app.research.counter_receipts import preserve_counter_receipt
 from app.research.events import append_research_event, completed_research_practice_at, user_has_research_consent
 from app.research.keys import (
     SURVEY_ITEMS_VERSION,
@@ -30,6 +31,8 @@ MAX_POPUPS_PER_24H = 2
 MAX_CONSECUTIVE_SKIPS = 2
 
 BLOCKED_CONTEXTS = frozenset({"interview_room", "lgd_room"})
+SURVEY_COUNTER_RECEIPT_EVENTS = frozenset({"feedback.view"})
+_SURVEY_NOOP_EVENTS = frozenset({"answer.revise", "feedback.reject"})
 
 TRIGGER_EVENT_MAP = {
     "research.consent.granted": "consent_granted",
@@ -98,10 +101,14 @@ async def _advance_trigger_count(
     *,
     first_trigger: str | None = None,
     minimum_counts: tuple[tuple[str, int], ...] = (),
+    event_id: str | None = None,
+    receipt_id: str | None = None,
 ) -> int:
     state_id = f"survey:state:{user_id}"
     collection = mongo_store.collection("surveys")
     path = f"trigger_counts.{field}"
+    receipt_path = f"_trigger_counter_receipts.{field}"
+    tracking = {"receipt_id": receipt_id, "event_id": event_id} if receipt_id else None
     while True:
         doc = await collection.find_one({"_id": state_id})
         if doc is None:
@@ -114,9 +121,24 @@ async def _advance_trigger_count(
         baseline = previous
         if baseline is None:
             baseline = (doc.get("fields") or {}).get(field, legacy_count)
+
+        previous_receipt = (doc.get("_trigger_counter_receipts") or {}).get(field)
+        if tracking is not None:
+            if previous_receipt == tracking:
+                return int(baseline or 0)
+            receipt = await mongo_store.collection("system_indexes").find_one({"_id": receipt_id})
+            if receipt and receipt.get("event_id") == event_id and (
+                receipt.get("survey_count_saved") is True or receipt.get("status") == "accepted"
+            ):
+                return int(baseline or 0)
+        if previous_receipt:
+            await preserve_counter_receipt(previous_receipt, phase="triggering_survey")
+
         count = int(baseline or 0) + 1
         due_at = datetime.now(timezone.utc).isoformat()
         updates: dict[str, Any] = {path: count}
+        if previous_receipt or tracking:
+            updates[receipt_path] = tracking
         if count == 1 and first_trigger:
             updates[f"pending_triggers.{first_trigger}"] = due_at
         pending = doc.get("pending_triggers") or {}
@@ -339,13 +361,27 @@ async def _enqueue_pending_triggers(redis: Redis, user_id: str) -> None:
         )
 
 
+def can_replay_survey_event(event: str, *, counter_receipt: bool) -> bool:
+    return (
+        event == "survey.shown"
+        or event in _SURVEY_NOOP_EVENTS
+        or (counter_receipt and event in SURVEY_COUNTER_RECEIPT_EVENTS)
+    )
+
+
 async def handle_survey_trigger_event(
     redis: Redis,
     user_id: str,
     event: str,
     props: dict[str, Any] | None = None,
+    *,
+    event_id: str | None = None,
+    receipt_id: str | None = None,
 ) -> None:
     props = props or {}
+
+    if event in _SURVEY_NOOP_EVENTS:
+        return
 
     if event == "survey.shown":
         if not props.get("offer_event_id"):
@@ -371,6 +407,7 @@ async def handle_survey_trigger_event(
     if event == "feedback.view":
         await _advance_trigger_count(
             user_id, "feedback_view_count", state.get("feedback_view_count"), first_trigger="feedback_view_first",
+            event_id=event_id, receipt_id=receipt_id,
         )
         await _enqueue_pending_triggers(redis, user_id)
         return

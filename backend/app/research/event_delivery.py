@@ -13,6 +13,7 @@ from app.core.mongo_client import mongo_store
 from app.research import pipeline
 from app.research.derive import counter_derivation_is_saved
 from app.research.events import StreamAppendWindowElapsed, append_research_event, persist_stream_event
+from app.research.survey_engine import SURVEY_COUNTER_RECEIPT_EVENTS, can_replay_survey_event
 
 logger = logging.getLogger("app.research.events")
 STREAM_APPEND_WINDOW = timedelta(days=1)
@@ -43,7 +44,7 @@ async def deliver_research_event(
     entry_id = None
     saved_append = None
     resume_survey = False
-    replay_display = False
+    replaying_survey = False
     verify_derivation = False
     counter_saved = False
     stream_receipt = None
@@ -69,9 +70,11 @@ async def deliver_research_event(
                 return {"status": "rejected", "reason": receipt["reason"]}
             if receipt.get("phase") == "awaiting_stream":
                 started_at = datetime.fromisoformat(receipt["started_at"])
-            elif receipt.get("phase") == "triggering_survey" and event_name == "survey.shown" and receipt.get("event_id"):
+            elif receipt.get("phase") == "triggering_survey" and receipt.get("event_id") and can_replay_survey_event(
+                event_name, counter_receipt=receipt.get("survey_counter_receipt") is True,
+            ):
                 entry_id = receipt["event_id"]
-                resume_survey = replay_display = True
+                resume_survey = replaying_survey = True
             elif receipt.get("phase") in ("stream_appended", "event_stored", "dispatching", "derived") and receipt.get("event_id"):
                 entry_id = receipt["event_id"]
                 if receipt["phase"] == "stream_appended":
@@ -141,16 +144,19 @@ async def deliver_research_event(
                     )
                     if not checkpoint["matched_count"]:
                         return False
+                survey_checkpoint = {"phase": "triggering_survey"}
+                if event_name in SURVEY_COUNTER_RECEIPT_EVENTS:
+                    survey_checkpoint["survey_counter_receipt"] = True
                 claim = await receipts.update_one(
                     {"_id": receipt_id, "status": "processing", "phase": "derived"},
-                    {"$set": {"phase": "triggering_survey"}}, upsert=False,
+                    {"$set": survey_checkpoint}, upsert=False,
                 )
                 return bool(claim["matched_count"])
 
             dispatched_id = await pipeline.on_research_event(
                 redis, user_id, event_name, props=props, event_id=entry_id, skip_append=True,
                 skip_derivation=resume_survey, receipt_id=receipt_id,
-                before_survey=claim_survey if receipt_id and not replay_display else None,
+                before_survey=claim_survey if receipt_id and not replaying_survey else None,
             )
             if receipt_id and not dispatched_id:
                 return unconfirmed

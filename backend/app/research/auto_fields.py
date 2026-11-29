@@ -10,6 +10,7 @@ from redis.asyncio import Redis
 
 from app.core.mongo_client import mongo_store
 from app.core.redis_client import get_json
+from app.research.counter_receipts import preserve_counter_receipt
 from app.research.keys import RULE_VERSION, auto_hash_key, auto_meta_key
 
 
@@ -108,15 +109,7 @@ async def increment_auto_counter(
             expected = {"$exists": False}
         previous = (doc.get("_counter_receipts") or {}).get(field)
         if previous:
-            # Preserve the previous increment before replacing its last-source metadata.
-            await mongo_store.collection("system_indexes").update_one(
-                {
-                    "_id": previous["receipt_id"], "doc_type": "research_event_receipt",
-                    "event_id": previous["event_id"], "status": "processing", "phase": "dispatching",
-                },
-                {"$set": {"counter_saved": True}},
-                upsert=False,
-            )
+            await preserve_counter_receipt(previous, phase="dispatching")
         count = int(baseline or 0) + 1
         meta = {"computed_at": _now_iso(), "rule_version": RULE_VERSION, "source_event_id": source_event_id}
         updates = {f"fields.{name}": count for name in names}
