@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -23,12 +22,12 @@ from app.research.events import (
 )
 from app.research.keys import (
     SURVEY_ITEMS_VERSION,
-    survey_hash_key,
     survey_queue_key,
     survey_shown_key,
     survey_state_key,
     survey_storage_id,
 )
+from app.research.survey_answers import archive_replaced_answer, get_survey_answer, save_survey_answer
 
 SURVEY_YAML = Path(__file__).with_name("survey_items.yaml")
 MAX_ITEMS_PER_POPUP = 3
@@ -241,62 +240,16 @@ def survey_condition_matches(condition: str | None, auto: dict[str, Any], state:
     return True
 
 
-def _answer_matches_cycle(answer: Any, consent: dict[str, Any]) -> bool:
-    if not isinstance(answer, dict):
-        return False
-    cycle = answer.get("consent_accepted_at")
-    if cycle is None:
-        return not consent.get("had_declined")
-    return cycle == consent.get("accepted_at")
-
-
-async def get_current_survey_answers(redis: Redis, user_id: str, consent: dict[str, Any]) -> dict[str, Any]:
-    answers = await get_survey_answers(redis, user_id)
-    return {key: answer for key, answer in answers.items() if _answer_matches_cycle(answer, consent)}
-
-
 async def _is_answered_or_declined(
     redis: Redis, user_id: str, item_id: str, *, scope: _SurveyScope | None = None,
 ) -> bool:
     scope = scope or await _load_survey_scope(redis, user_id)
-    answers = await get_survey_answers(redis, user_id)
-    answer = answers.get(item_id)
-    if answer is None:
-        answer = await mongo_store.find_by_cache_key(f"survey:answer:{user_id}:{item_id}")
-        if isinstance(answer, dict):
-            await redis.hset(survey_hash_key(user_id), item_id, json.dumps(answer, ensure_ascii=False))
-    if _answer_matches_cycle(answer, scope.consent) and answer.get("status") in ("answered", "declined"):
+    answer = await get_survey_answer(redis, user_id, item_id, storage_id=scope.storage_id, consent=scope.consent)
+    if answer and answer.get("status") in ("answered", "declined"):
         return True
     state = await _read_survey_state(redis, scope)
     declined = state.get("declined_items") or []
     return item_id in declined
-
-
-async def get_survey_answers(redis: Redis, user_id: str) -> dict[str, Any]:
-    key = f"survey:answers:{user_id}"
-    doc = await mongo_store.find_by_cache_key(key)
-    if doc is None:
-        legacy = await mongo_store.list_collection_docs("surveys", {"user_id": user_id}, limit=10000)
-        answers = {
-            item["item_id"]: {k: v for k, v in item.items() if k not in ("user_id", "item_id")}
-            for item in legacy if item.get("item_id") and item.get("status")
-        }
-        if answers:
-            await mongo_store.collection("surveys").insert_if_absent(key, {
-                "_cache_key": key, "_collection": "surveys", "user_id": user_id,
-                "doc_type": "survey_answers", "answers": answers,
-            })
-            doc = await mongo_store.find_by_cache_key(key)
-
-    raw = await redis.hgetall(survey_hash_key(user_id))
-    result = {}
-    for item_id, value in raw.items():
-        try:
-            result[item_id] = json.loads(value)
-        except (json.JSONDecodeError, TypeError):
-            continue
-    result.update((doc or {}).get("answers") or {})
-    return result
 
 
 async def enqueue_trigger(
@@ -621,25 +574,20 @@ async def record_survey_response(
     value: str | int | None = None,
     skipped: bool = False,
     status_override: str | None = None,
-    expected_consent_at: str | None = None,
+    expected_user_data: dict[str, Any] | None = None,
     submission_receipt_id: str | None = None,
     offer_event_id: str | None = None,
 ) -> dict[str, Any]:
     scope = await _load_survey_scope(redis, user_id)
     consent = scope.consent
-    if expected_consent_at is not None and (
-        not scope.active or consent.get("accepted_at") != expected_consent_at
-    ):
-        raise HTTPException(status_code=409, detail="问卷同意周期已变更，请重新打开问卷")
-    answers = await get_survey_answers(redis, user_id)
-    previous = answers.get(item_id)
-    if previous is None:
-        previous = await mongo_store.find_by_cache_key(f"survey:answer:{user_id}:{item_id}")
-    if previous is not None and not _answer_matches_cycle(previous, consent):
-        snapshot = {"user_id": user_id, "survey_item": item_id, "answer": previous,
-                    "doc_type": "survey_answer_archive"}
-        digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
-        await mongo_store.collection("surveys").insert_if_absent(f"survey:archive:{digest}", snapshot)
+    if expected_user_data is not None:
+        expected = _survey_scope(user_id, expected_user_data)
+        if (
+            not scope.active or scope.storage_id != expected.storage_id
+            or consent.get("accepted_at") != expected.consent.get("accepted_at")
+        ):
+            raise HTTPException(status_code=409, detail="问卷同意周期已变更，请重新打开问卷")
+    await archive_replaced_answer(redis, user_id, item_id, storage_id=scope.storage_id, consent=consent)
     now = datetime.now(timezone.utc).isoformat()
     if skipped:
         status = status_override or "no_response"
@@ -674,22 +622,7 @@ async def record_survey_response(
     if offer_event_id is not None:
         record["offer_event_id"] = offer_event_id
     await _update_queue(redis, scope, removals=(item_id,))
-    await mongo_store.upsert_by_cache_key(
-        f"survey:answer:{user_id}:{item_id}",
-        {"user_id": user_id, "item_id": item_id, **record},
-    )
-    await mongo_store.update_nested_fields(
-        f"survey:answers:{user_id}",
-        nested_attr="answers",
-        updates={item_id: record},
-        base_fields={
-            "user_id": user_id, "doc_type": "survey_answers",
-            f"_submission_receipts.{item_id}": (
-                {"id": submission_receipt_id, "recorded_at": now} if submission_receipt_id else None
-            ),
-        },
-    )
-    await redis.hset(survey_hash_key(user_id), item_id, json.dumps(record, ensure_ascii=False))
+    await save_survey_answer(redis, user_id, scope.storage_id, item_id, record, receipt_id=submission_receipt_id)
     return record
 
 

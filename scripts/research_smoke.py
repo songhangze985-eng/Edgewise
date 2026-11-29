@@ -390,6 +390,62 @@ async def check_survey_cycle_withdrawal(redis):
     print("PASS: late withdrawal cleanup preserved the new consent cycle's survey queue and quota")
 
 
+async def check_survey_answer_cycle(redis):
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import get_durable_json, set_json
+    from app.models.schemas import ResearchConsentUpdate
+    from app.research.keys import survey_answers_key, survey_hash_key, survey_storage_id
+    from app.research.survey_answers import get_survey_answers
+    from app.services.research_service import set_research_consent
+    from app.services.research_survey_service import submit_survey_answers
+
+    user = SimpleNamespace(id="survey-answer-cycle-smoke")
+    user_key = f"user:{user.id}"
+    await set_json(redis, user_key, {
+        "id": user.id, "invite_code": "ALREADY", "experiment_assignment": {"arm": "00"},
+        "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00+00:00"},
+    })
+    surveys = mongo_store.collection("surveys")
+    original = surveys.update_one
+    reached, release = asyncio.Event(), asyncio.Event()
+    first_key = survey_answers_key(user.id)
+
+    async def interleave_answers(query, *args, **kwargs):
+        if query.get("_id") == first_key:
+            reached.set()
+            await release.wait()
+        if query.get("responses.A1") == "processing" and not release.is_set():
+            raise OSError("injected interruption before the new cycle's receipt confirmation")
+        return await original(query, *args, **kwargs)
+
+    old = [{"item_id": "A1", "value": "首次求职"}]
+    current = [{"item_id": "A1", "value": "在职考虑换工作"}]
+    with patch.object(surveys, "update_one", side_effect=interleave_answers):
+        delayed = asyncio.create_task(submit_survey_answers(redis, user, old, submission_id="old-cycle"))
+        try:
+            await asyncio.wait_for(reached.wait(), timeout=5)
+            await set_research_consent(redis, user, ResearchConsentUpdate(accepted=False))
+            await set_research_consent(redis, user, ResearchConsentUpdate(accepted=True))
+            try:
+                await submit_survey_answers(redis, user, current, submission_id="new-cycle")
+            except OSError:
+                pass
+            else:
+                raise AssertionError("Expected scoped receipt confirmation failure")
+        finally:
+            release.set()
+            old_result = await delayed
+        assert old_result[0]["value"] == old[0]["value"]
+    storage_id = survey_storage_id(user.id, await get_durable_json(redis, user_key))
+    await redis.delete(survey_hash_key(user.id), survey_hash_key(storage_id))
+    recovered = await submit_survey_answers(redis, user, current, submission_id="new-cycle")
+    assert (await get_survey_answers(redis, user.id)) == {"A1": {k: v for k, v in recovered[0].items() if k != "item_id"}}
+    assert recovered[0]["value"] == current[0]["value"]
+    archived = await mongo_store.find_by_cache_key(first_key)
+    assert archived["answers"]["A1"]["value"] == old[0]["value"]
+    print("PASS: isolated survey answers and recovered a new-cycle receipt after a delayed old-cycle write")
+
+
 async def check_referral_and_membership(port, admin_token, invite_codes):
     from pymongo import MongoClient
     from app.core.mongo_client import key_to_collection_and_id
@@ -1188,7 +1244,8 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
             from app.research.client_events import ingest_client_events
             from app.research.events import append_research_event, read_event_stream
             from app.research.keys import auto_hash_key, auto_meta_key, event_stream_key, survey_hash_key
-            from app.research.survey_engine import enqueue_trigger, get_pending_survey_items, get_survey_answers, record_survey_response
+            from app.research.survey_answers import get_survey_answers
+            from app.research.survey_engine import enqueue_trigger, get_pending_survey_items, record_survey_response
             from app.core.migration import migrate_redis_to_mongo
             from app.core.index_store import get_all_user_ids, index_user_registration
             from app.research.blind_review import BLIND_RUBRIC, enqueue_posttest_for_blind_review, get_posttest_review_export, list_blind_review_batch, submit_blind_scores
@@ -1415,6 +1472,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     )
                     await check_feedback_survey_confirmation(client)
                     await check_survey_cycle_withdrawal(client)
+                    await check_survey_answer_cycle(client)
                 finally:
                     await client.aclose()
                     await mongo_store._motor_client.drop_database(mongo_db_name)

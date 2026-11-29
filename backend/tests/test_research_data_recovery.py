@@ -26,12 +26,16 @@ from app.research.admin_stats.loader import aggregate_trigger_rows, load_cohort,
 from app.research.admin_stats.metrics import compute_overview, compute_passive
 from app.research.admin_stats.experiment import four_cell_means, manipulation_checks
 from app.research.blind_review import enqueue_posttest_for_blind_review, list_blind_review_batch, submit_blind_scores
-from app.research.keys import auto_hash_key, auto_meta_key, blind_pool_key, survey_hash_key, survey_queue_key, survey_shown_key, survey_state_key
+from app.research.keys import (
+    SURVEY_STATE_CYCLE_FIELD, auto_hash_key, auto_meta_key, blind_pool_key, survey_answers_key, survey_hash_key,
+    survey_queue_key, survey_shown_key, survey_state_key, survey_storage_id,
+)
 from app.research.pipeline import emit_server_event
 from app.research.client_events import ingest_client_events
 from app.research import events, survey_engine
 from app.research.events import read_event_stream
-from app.research.survey_engine import _is_answered_or_declined, enqueue_trigger, get_pending_survey_items, get_survey_answers, get_survey_state, handle_survey_trigger_event, record_survey_response
+from app.research.survey_answers import get_survey_answers
+from app.research.survey_engine import _is_answered_or_declined, enqueue_trigger, get_pending_survey_items, get_survey_state, handle_survey_trigger_event, record_survey_response
 from app.services.research_survey_service import export_research_panel, export_research_panel_csv, pending_survey, run_daily_derive, submit_survey_answers, ingest_events
 from app.services import research_followup, research_service
 from app.services.research_followup import FOLLOWUP_DELIVERIES, apply_research_followup
@@ -1407,6 +1411,101 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(after["survey"]["A1"]["consent_accepted_at"], "second")
         docs = await mongo_store.list_collection_docs("surveys", {"doc_type": "survey_answer_archive"})
         self.assertEqual([doc["answer"]["value"] for doc in docs], ["old"])
+
+    async def test_late_survey_write_cannot_replace_answer_in_new_consent_cycle(self):
+        from app.research.admin_stats.filters import StatsFilters
+
+        user = await self.prepare_followup()
+        record = await mongo_store.find_by_cache_key("user:u1")
+        await set_json(self.redis, "user:u1", {
+            **record, "invite_code": "ALREADY", "experiment_assignment": {"arm": "00"},
+        })
+
+        def submit_old():
+            return submit_survey_answers(
+                self.redis, user, [{"item_id": "A1", "value": "首次求职"}], submission_id="old-answer",
+            )
+
+        async def reconsent_and_submit():
+            await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=False))
+            await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=True))
+            await submit_survey_answers(
+                self.redis, user, [{"item_id": "A1", "value": "在职考虑换工作"}], submission_id="new-answer",
+            )
+
+        old = await overlap_document_writes(
+            mongo_store.collection("surveys"), submit_old, reconsent_and_submit, document_id="survey:answers:u1",
+        )
+        self.assertEqual(old[0]["value"], "首次求职")
+        user_data = await mongo_store.find_by_cache_key("user:u1")
+        storage_id = survey_storage_id("u1", user_data)
+        await self.redis.delete(survey_hash_key(storage_id), survey_hash_key("u1"))
+        await self.redis.set("user:u1", json.dumps(record))
+        panel = json.loads(await export_research_panel(self.redis, anonymize=False))
+        csv_panel = next(csv.DictReader(io.StringIO(await export_research_panel_csv(self.redis, anonymize=False))))
+        cohort, _ = await load_cohort(self.redis, StatsFilters())
+        timeline = [row for row in await load_user_timeline(self.redis, "u1") if row["source"] == "survey"]
+        expected = "在职考虑换工作"
+        self.assertEqual(panel["survey"]["A1"]["value"], expected)
+        self.assertEqual(csv_panel["A1"], expected)
+        self.assertEqual(cohort[0]["survey"]["A1"]["value"], expected)
+        self.assertEqual([row["props"]["value"] for row in timeline], [expected])
+        first_cycle = await mongo_store.find_by_cache_key(survey_answers_key("u1"))
+        self.assertEqual(first_cycle["answers"]["A1"]["value"], "首次求职")
+        self.assertIsNone(await mongo_store.find_by_cache_key("survey:answer:u1:A1"))
+
+    async def test_scoped_survey_migration_preserves_owner_and_durable_precedence(self):
+        user_data = await mongo_store.find_by_cache_key("user:u1")
+        cycle = "2026-01-02T00:00:00Z"
+        user_data["research_consent"] = {"accepted": True, "accepted_at": cycle, "had_declined": True}
+        user_data[SURVEY_STATE_CYCLE_FIELD] = cycle
+        await set_json(self.redis, "user:u1", user_data)
+        storage_id = survey_storage_id("u1", user_data)
+        await record_survey_response(self.redis, "u1", "A1", value="持久值")
+        for item_id, value in (("A1", "过期值"), ("A2", "待恢复值")):
+            await self.redis.hset(survey_hash_key(storage_id), item_id, json.dumps({
+                "status": "answered", "value": value, "consent_accepted_at": cycle,
+            }))
+        report = await migrate_redis_to_mongo(self.redis, mongo_store)
+        self.assertEqual(report["errors"], 0)
+        await self.redis.delete(survey_hash_key(storage_id))
+        restored = await get_survey_answers(self.redis, "u1")
+        self.assertEqual({item: answer["value"] for item, answer in restored.items()}, {"A1": "持久值", "A2": "待恢复值"})
+        summary = await mongo_store.find_by_cache_key(survey_answers_key(storage_id))
+        self.assertEqual(summary["user_id"], "u1")
+        self.assertIsNone(await mongo_store.find_by_cache_key("survey:answer:u1:A2"))
+
+    async def test_scoped_survey_recovers_legacy_answer_and_pending_receipt_for_current_cycle(self):
+        user = SimpleNamespace(id="u1")
+        cycle = "2026-01-02T00:00:00Z"
+        user_data = await mongo_store.find_by_cache_key("user:u1")
+        user_data["research_consent"] = {"accepted": True, "accepted_at": cycle, "had_declined": True}
+        await set_json(self.redis, "user:u1", user_data)
+        await mongo_store.upsert_by_cache_key("survey:answers:u1", {"answers": {
+            "A3": {"status": "answered", "value": "缺少周期"},
+            "A7b": {"status": "answered", "value": 3, "consent_accepted_at": "2026-01-01T00:00:00Z"},
+        }})
+        answers = [{"item_id": "A7a", "skipped": True}]
+        receipts = mongo_store.collection("surveys")
+        update = receipts.update_one
+
+        async def lose_confirmation(query, *args, **kwargs):
+            if query.get("responses.A7a") == "processing":
+                raise OSError("lost confirmation")
+            return await update(query, *args, **kwargs)
+
+        with patch.object(receipts, "update_one", side_effect=lose_confirmation):
+            with self.assertRaises(OSError):
+                await submit_survey_answers(self.redis, user, answers, submission_id="legacy-confirmation")
+
+        await set_json(self.redis, "user:u1", {**user_data, SURVEY_STATE_CYCLE_FIELD: cycle})
+        await self.redis.delete(survey_hash_key("u1"))
+        answer_map = await get_survey_answers(self.redis, "u1")
+        self.assertEqual(set(answer_map), {"A7a"})
+        retry = await submit_survey_answers(self.redis, user, answers, submission_id="legacy-confirmation")
+        self.assertEqual(retry, [{"item_id": "A7a", **answer_map["A7a"]}])
+        self.assertEqual(retry[0]["status"], "no_response")
+        self.assertEqual([event["event"] for _, event in self.redis.streams["research:event:u1"]], ["survey.skip"])
 
     async def test_answer_lookup_restores_all_answers_after_cache_loss(self):
         await record_survey_response(self.redis, "u1", "A1", value="one")

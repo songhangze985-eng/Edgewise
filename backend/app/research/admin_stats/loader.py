@@ -8,7 +8,7 @@ from redis.asyncio import Redis
 
 from app.core.index_store import get_all_user_ids
 from app.core.mongo_client import mongo_store
-from app.core.redis_client import get_json
+from app.core.redis_client import get_durable_json
 from app.research.admin_stats.filters import StatsFilters, row_matches_filters
 from app.research.admin_stats.privacy import user_hash
 from app.research.events import current_cycle_posttest_dates, event_times_in_consent_cycle, read_event_stream, user_has_research_consent
@@ -22,7 +22,8 @@ from app.research.keys import (
     survey_queue_key,
     survey_shown_key,
 )
-from app.research.survey_engine import get_survey_state, get_current_survey_answers, load_survey_items, survey_condition_matches
+from app.research.survey_answers import get_survey_answers
+from app.research.survey_engine import get_survey_state, load_survey_items, survey_condition_matches
 
 
 TRIGGER_ROWS = [
@@ -61,7 +62,7 @@ async def load_cohort(redis: Redis, filters: StatsFilters) -> tuple[list[dict[st
     registered = len(user_ids)
 
     for user_id in user_ids:
-        user_data = await get_json(redis, f"user:{user_id}") or {}
+        user_data = await get_durable_json(redis, f"user:{user_id}") or {}
         consent = user_data.get("research_consent") or {}
         if not consent.get("accepted") or consent.get("withdrawn_at"):
             continue
@@ -81,7 +82,7 @@ async def load_cohort(redis: Redis, filters: StatsFilters) -> tuple[list[dict[st
             except (AttributeError, TypeError):
                 pass
 
-        survey = await get_current_survey_answers(redis, user_id, consent)
+        survey = await get_survey_answers(redis, user_id, user_data=user_data)
 
         state = await get_survey_state(redis, user_id, user_data=user_data)
 
@@ -130,7 +131,7 @@ def cohort_to_dataframe(rows: list[dict[str, Any]]):
 
 
 async def load_user_timeline(redis: Redis, user_id: str) -> list[dict[str, Any]]:
-    user = await get_json(redis, f"user:{user_id}") or {}
+    user = await get_durable_json(redis, f"user:{user_id}") or {}
     consent = user.get("research_consent") or {}
     if not user_has_research_consent(user) or not consent.get("accepted_at"):
         return []
@@ -156,7 +157,7 @@ async def load_user_timeline(redis: Redis, user_id: str) -> list[dict[str, Any]]
                 "id": entry.get("id"),
             }
         )
-    for item_id, rec in (await get_current_survey_answers(redis, user_id, consent)).items():
+    for item_id, rec in (await get_survey_answers(redis, user_id, user_data=user)).items():
         timestamp = rec.get("answered_at") or rec.get("skipped_at")
         try:
             if datetime.fromisoformat(timestamp) < cutoff:

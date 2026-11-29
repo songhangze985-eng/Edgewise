@@ -21,6 +21,10 @@ def consent_cycle_storage_id(user_id: str, cycle: str) -> str:
     return f"{user_id}:cycle:{digest}"
 
 
+def consent_cycle_user_id(storage_id: str) -> str:
+    return storage_id.partition(":cycle:")[0]
+
+
 def survey_storage_id(user_id: str, user: dict) -> str:
     cycle = user.get(SURVEY_STATE_CYCLE_FIELD)
     return consent_cycle_storage_id(user_id, cycle) if cycle else user_id
@@ -34,8 +38,12 @@ def auto_meta_key(user_id: str) -> str:
     return f"research:auto:{user_id}:meta"
 
 
-def survey_hash_key(user_id: str) -> str:
-    return f"research:survey:{user_id}"
+def survey_hash_key(storage_id: str) -> str:
+    return f"research:survey:{storage_id}"
+
+
+def survey_answers_key(storage_id: str) -> str:
+    return f"survey:answers:{storage_id}"
 
 
 def survey_queue_key(user_id: str) -> str:

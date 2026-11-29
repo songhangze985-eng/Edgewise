@@ -87,7 +87,7 @@
 
 ## 用户问卷（版本 2026-11-03-v1）
 
-答案保存在 Redis `research:survey:{user_id}` 和 MongoDB `surveys` 的 `survey:answers:{user_id}` 等文档；新记录包含回答状态、时间和题目版本。旧记录版本未知时保持未知。触发条件和频控以 `survey_engine.py` 为准。
+每个同意周期的答案保存在 MongoDB `surveys` 的 `survey:answers:{storage_id}`，Redis `research:survey:{storage_id}` 保留缓存。首次同意和已存在的无周期键账号沿用账号 ID，重新同意使用新周期键。报表沿用同一份账号同意快照，并兼容带匹配周期的旧账号级记录。答案包含回答状态、时间和题目版本，版本未知的旧记录保持原状。触发条件和频控以 `survey_engine.py` 为准。
 
 | 题号 | 题目 | 类型 | 触发点 | 附加条件 | 反向题 |
 | --- | --- | --- | --- | --- | --- |

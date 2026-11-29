@@ -22,7 +22,8 @@ from app.research.derive import derive_daily_aggregates, get_report_auto_fields
 from app.research.client_events import ingest_client_events
 from app.research.events import current_cycle_posttest_dates, event_times_in_consent_cycle, get_survey_offer, user_has_research_consent
 from app.research.keys import RULE_VERSION, SURVEY_ITEMS_VERSION
-from app.research.survey_engine import get_pending_survey_items, get_current_survey_answers, load_survey_items, record_survey_response
+from app.research.survey_answers import find_survey_answer_for_receipt, get_survey_answers
+from app.research.survey_engine import get_pending_survey_items, load_survey_items, record_survey_response
 from app.research.blind_review import list_blind_review_batch, submit_blind_scores
 from app.services.research_followup import replay_pending_followups
 
@@ -132,12 +133,7 @@ async def submit_survey_answers(
                     results.append({"item_id": item_id, **saved})
                     continue
                 if saved == "processing":
-                    durable = await receipts.find_one({"_id": f"survey:answers:{user.id}"}) or {}
-                    proof = (durable.get("_submission_receipts") or {}).get(item_id) or {}
-                    candidate = (durable.get("answers") or {}).get(item_id) or {}
-                    recorded_at = candidate.get("answered_at") or candidate.get("skipped_at")
-                    if proof.get("id") == receipt_id and proof.get("recorded_at") == recorded_at:
-                        record = candidate
+                    record = await find_survey_answer_for_receipt(user.id, user_data, item_id, receipt_id)
                 if not isinstance(record, dict):
                     raise HTTPException(status_code=503, detail="Survey submission could not be confirmed")
         if record is None:
@@ -147,7 +143,7 @@ async def submit_survey_answers(
                 item_id,
                 value=item.get("value"),
                 skipped=bool(item.get("skipped")),
-                expected_consent_at=consent.get("accepted_at"),
+                expected_user_data=user_data,
                 submission_receipt_id=receipt_id,
                 offer_event_id=offer_event_id,
             )
@@ -220,14 +216,14 @@ async def export_research_panel(redis: Redis, *, anonymize: bool) -> str:
     user_ids = await get_all_user_ids(redis)
     lines: list[str] = []
     for user_id in user_ids:
-        user_data = await get_json(redis, f"user:{user_id}")
+        user_data = await get_durable_json(redis, f"user:{user_id}")
         if not user_data:
             continue
         consent = user_data.get("research_consent") or {}
         if not consent.get("accepted") or consent.get("withdrawn_at"):
             continue
         auto, auto_meta, referral_edges = await get_report_auto_fields(redis, user_id, user_data)
-        survey = await get_current_survey_answers(redis, user_id, consent)
+        survey = await get_survey_answers(redis, user_id, user_data=user_data)
         if anonymize:
             survey = _remove_open_answers(auto, auto_meta, survey)
         assignment = user_data.get("experiment_assignment") or {}
@@ -260,14 +256,14 @@ async def export_research_panel_csv(redis: Redis, *, anonymize: bool) -> str:
         + survey_ids + ["consent_accepted_at", "consent_had_declined", "data_scope", "referral_evidence_json"]
     )
     for user_id in user_ids:
-        user_data = await get_json(redis, f"user:{user_id}")
+        user_data = await get_durable_json(redis, f"user:{user_id}")
         if not user_data:
             continue
         consent = user_data.get("research_consent") or {}
         if not consent.get("accepted") or consent.get("withdrawn_at"):
             continue
         auto, auto_meta, referral_edges = await get_report_auto_fields(redis, user_id, user_data)
-        survey_parsed = await get_current_survey_answers(redis, user_id, consent)
+        survey_parsed = await get_survey_answers(redis, user_id, user_data=user_data)
         if anonymize:
             survey_parsed = _remove_open_answers(auto, auto_meta, survey_parsed)
         assignment = user_data.get("experiment_assignment") or {}

@@ -260,9 +260,9 @@ class TestMongoCacheRateLimitMemory(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(survey_rec["status"], "answered")
 
-        persisted_survey = await mongo_store.find_by_cache_key("survey:answer:test_u1:S1")
+        persisted_survey = await mongo_store.find_by_cache_key("survey:answers:test_u1")
         self.assertIsNotNone(persisted_survey)
-        self.assertEqual(persisted_survey["value"], 5)
+        self.assertEqual(persisted_survey["answers"]["S1"]["value"], 5)
 
         entry_id = await append_research_event(
             self.redis,
@@ -281,7 +281,7 @@ class TestMongoCacheRateLimitMemory(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(stats["collections"]["research_events"], 1)
 
         await mongo_store.delete_by_cache_key("user:test_u1")
-        await mongo_store.delete_by_cache_key("survey:answer:test_u1:S1")
+        await mongo_store.delete_by_cache_key("survey:answers:test_u1")
 
     async def test_survey_state_fields_merge_without_overwriting_and_queue_persists(self):
         uid = "test_survey_merge_u1"

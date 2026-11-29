@@ -6,7 +6,7 @@ Fixes the legacy split-brain / expiration risk:
     into MongoDB so applying Redis cache TTLs never causes legacy records to disappear.
   - Migrates all critical secondary indexes (`users:all`, `user:email:*`, `user:invite_code:*`,
     `user:*:sessions`, `questions:all`, `lgd_rooms:all`) and survey/research structures
-    (`research:survey:state:*`, `research:survey:answers:*`, `research:survey:queue:*`, `research:survey:shown:*`).
+    (`research:survey:{storage_id}` and its `:state`, `:queue`, and `:shown` keys).
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from redis.asyncio import Redis
 
 from app.core.mongo_client import MongoDocumentStore, close_mongo, init_mongo, mongo_store
 from app.core.redis_client import NULL_SENTINEL, close_redis, init_redis
+from app.research.keys import consent_cycle_user_id, survey_answers_key
 
 logger = logging.getLogger("edgewise.migration")
 
@@ -85,17 +86,20 @@ def _parse_json_or_raw(raw: str) -> Any:
 
 
 async def _import_missing_survey_fields(
-    store: MongoDocumentStore, key: str, user_id: str, doc_type: str, raw_hash: dict[str, str],
+    store: MongoDocumentStore, key: str, user_id: str, doc_type: str, fields: dict[str, Any],
+    *, nested_attr: str = "fields",
 ) -> bool:
+    if not fields:
+        return False
     collection = store.collection("surveys")
     await collection.insert_if_absent(key, {
         "_cache_key": key, "_collection": "surveys", "user_id": user_id, "doc_type": doc_type,
     })
     imported = False
-    for field, raw in raw_hash.items():
-        path = f"fields.{field}"
+    for field, value in fields.items():
+        path = f"{nested_attr}.{field}"
         result = await collection.update_one(
-            {"_id": key, path: {"$exists": False}}, {"$set": {path: _parse_json_or_raw(raw)}}, upsert=False,
+            {"_id": key, path: {"$exists": False}}, {"$set": {path: value}}, upsert=False,
         )
         imported = imported or bool(result["matched_count"])
     return imported
@@ -229,23 +233,24 @@ async def migrate_redis_to_mongo(
 
             if key.startswith("research:survey:") and key.endswith(":state") and hasattr(redis, "hgetall"):
                 storage_id = key[len("research:survey:") : -len(":state")]
-                user_id = storage_id.partition(":cycle:")[0]
+                user_id = consent_cycle_user_id(storage_id)
                 raw_hash = await redis.hgetall(key)
                 if raw_hash:
                     imported = await _import_missing_survey_fields(
-                        target_store, f"survey:state:{storage_id}", user_id, "survey_state", raw_hash,
+                        target_store, f"survey:state:{storage_id}", user_id, "survey_state",
+                        {field: _parse_json_or_raw(raw) for field, raw in raw_hash.items()},
                     )
                     stats["migrated_surveys"] += int(imported)
                 continue
 
             if key.startswith("research:survey:") and key.endswith(":queue") and hasattr(redis, "zrange"):
-                user_id = key[len("research:survey:") : -len(":queue")]
+                storage_id = key[len("research:survey:") : -len(":queue")]
                 pairs = await redis.zrange(key, 0, -1, withscores=True)
                 if pairs:
-                    queue_key = f"survey:queue:{user_id}"
+                    queue_key = f"survey:queue:{storage_id}"
                     collection = target_store.collection("surveys")
                     payload = {
-                        "_cache_key": queue_key, "_collection": "surveys", "user_id": user_id,
+                        "_cache_key": queue_key, "_collection": "surveys", "user_id": consent_cycle_user_id(storage_id),
                         "doc_type": "survey_queue", "items": {str(item_id): float(score) for item_id, score in pairs},
                     }
                     if await collection.insert_if_absent(queue_key, payload):
@@ -258,13 +263,13 @@ async def migrate_redis_to_mongo(
                 continue
 
             if key.startswith("research:survey:") and key.endswith(":shown") and hasattr(redis, "zrange"):
-                user_id = key[len("research:survey:") : -len(":shown")]
+                storage_id = key[len("research:survey:") : -len(":shown")]
                 pairs = await redis.zrange(key, 0, -1, withscores=True)
                 if pairs:
                     await target_store.upsert_by_cache_key(
-                        f"survey:shown:{user_id}",
+                        f"survey:shown:{storage_id}",
                         {
-                            "user_id": user_id,
+                            "user_id": consent_cycle_user_id(storage_id),
                             "doc_type": "survey_shown",
                             "items": {str(pid): float(score) for pid, score in pairs},
                         },
@@ -273,32 +278,17 @@ async def migrate_redis_to_mongo(
                 continue
 
             if key.startswith("research:survey:") and hasattr(redis, "hgetall"):
-                user_id = key.split("research:survey:", 1)[1]
-                raw_hash = await redis.hgetall(key)
-                if raw_hash:
-                    summary_key = f"survey:answers:{user_id}"
-                    collection = target_store.collection("surveys")
-                    await collection.insert_if_absent(summary_key, {
-                        "_cache_key": summary_key, "_collection": "surveys",
-                        "user_id": user_id, "doc_type": "survey_answers",
-                    })
-                    imported = False
-                    for item_id, val in raw_hash.items():
-                        parsed = _parse_json_or_raw(val)
-                        if not isinstance(parsed, dict):
-                            continue
-                        item_path = f"answers.{item_id}"
-                        result = await collection.update_one(
-                            {"_id": summary_key, item_path: None}, {"$set": {item_path: parsed}}, upsert=False,
-                        )
-                        if not result["matched_count"]:
-                            continue
-                        answer_key = f"survey:answer:{user_id}:{item_id}"
-                        await collection.insert_if_absent(answer_key, {
-                            **parsed, "_cache_key": answer_key, "_collection": "surveys", "user_id": user_id, "item_id": item_id,
-                        })
-                        imported = True
-                    stats["migrated_surveys"] += int(imported)
+                storage_id = key.split("research:survey:", 1)[1]
+                answers = {}
+                for item_id, raw in (await redis.hgetall(key)).items():
+                    answer = _parse_json_or_raw(raw)
+                    if isinstance(answer, dict):
+                        answers[item_id] = answer
+                imported = await _import_missing_survey_fields(
+                    target_store, survey_answers_key(storage_id), consent_cycle_user_id(storage_id),
+                    "survey_answers", answers, nested_attr="answers",
+                )
+                stats["migrated_surveys"] += int(imported)
                 continue
 
             if key.startswith("research:auto:") and hasattr(redis, "hgetall"):
@@ -306,11 +296,14 @@ async def migrate_redis_to_mongo(
                 is_meta = user_id.endswith(":meta")
                 if is_meta:
                     user_id = user_id[:-len(":meta")]
-                user_id = user_id.split(":cycle:", 1)[0]
+                user_id = consent_cycle_user_id(user_id)
                 raw_hash = await redis.hgetall(key)
                 if raw_hash:
                     doc_type = "research_auto_meta" if is_meta else "research_auto"
-                    imported = await _import_missing_survey_fields(target_store, key, user_id, doc_type, raw_hash)
+                    imported = await _import_missing_survey_fields(
+                        target_store, key, user_id, doc_type,
+                        {field: _parse_json_or_raw(raw) for field, raw in raw_hash.items()},
+                    )
                     stats["migrated_surveys"] += int(imported)
                 continue
 
