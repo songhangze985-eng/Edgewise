@@ -1,8 +1,9 @@
-import asyncio
 import json
 import unittest
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
+
+from document_update_fixture import overlap_document_writes
 
 from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.services import assessment_service
@@ -35,31 +36,8 @@ class TestAssessmentConcurrency(unittest.IsolatedAsyncioTestCase):
             self.redis, "learner", "practice", section="aptitude", item_id=item_id, choice_index=0,
         )
 
-    async def overlap_write(self, delayed, meanwhile):
-        reached, release = asyncio.Event(), asyncio.Event()
-        write = self.collection.update_one
-        hold_first = True
-
-        async def paused_write(*args, **kwargs):
-            nonlocal hold_first
-            if hold_first:
-                hold_first = False
-                reached.set()
-                await release.wait()
-            return await write(*args, **kwargs)
-
-        with patch.object(self.collection, "update_one", side_effect=paused_write):
-            task = asyncio.create_task(delayed())
-            try:
-                await asyncio.wait_for(reached.wait(), timeout=2)
-                await meanwhile()
-            finally:
-                release.set()
-                result = await asyncio.gather(task, return_exceptions=True)
-        return result[0]
-
     async def test_concurrent_answers_merge_and_legacy_records_gain_a_revision(self):
-        response = await self.overlap_write(lambda: self.answer("A1"), lambda: self.answer("A2"))
+        response = await overlap_document_writes(self.collection, lambda: self.answer("A1"), lambda: self.answer("A2"))
         self.assertIsInstance(response, dict)
         final = await mongo_store.find_by_cache_key("assessment:practice")
         self.assertEqual([item.get("choice_index") for item in final["aptitude_items"]], [0, 0])
@@ -68,7 +46,8 @@ class TestAssessmentConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("_document_version", response)
 
     async def test_late_answer_cannot_reopen_completed_assessment(self):
-        response = await self.overlap_write(
+        response = await overlap_document_writes(
+                self.collection,
             lambda: self.answer("A1"),
             lambda: complete_assessment_session(self.redis, "learner", "practice"),
         )
@@ -79,7 +58,8 @@ class TestAssessmentConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["report"]["aptitude"]["by_category"]["verbal"]["answered"], 0)
 
     async def test_report_uses_answer_committed_while_completion_was_in_flight(self):
-        report = await self.overlap_write(
+        report = await overlap_document_writes(
+                self.collection,
             lambda: complete_assessment_session(self.redis, "learner", "practice"),
             lambda: self.answer("A2"),
         )

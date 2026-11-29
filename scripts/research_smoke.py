@@ -84,6 +84,40 @@ async def check_coding_concurrency(port):
     assert cached["metadata"]["smoke_tag"] == "kept"
     assert cached["code_attempts"] == completed["code_attempts"]
     print("PASS: coding retained concurrent submissions and published the complete report")
+    return token
+
+
+async def check_practice_round_concurrency(port, token):
+    interview = "/api/v1/interview/sessions"
+    case = request(port, "/api/v1/case/sessions", {"case_id": "case_market_size"}, token)
+    case_url = f"/api/v1/case/sessions/{case['id']}"
+    await asyncio.gather(
+        asyncio.to_thread(request, port, f"{case_url}/clarify", {
+            "round_index": 0, "text": "目标市场是哪座城市？",
+        }, token),
+        asyncio.to_thread(request, port, f"{case_url}/step", {
+            "round_index": 0, "step_id": "data", "answer": "按人群规模、渗透率和购买频次计算。",
+        }, token),
+    )
+    question = request(port, f"{interview}/{case['id']}", token=token)["rounds"][0]["questions"][0]
+    assert question["clarifications_log"][0]["matched"]
+    assert question["case_steps"][0]["step"] == "data"
+
+    negotiation = request(port, interview, {
+        "rounds": [{"name": "Negotiation", "type": "negotiation", "reverse_qa": True}],
+    }, token)
+    room = f"{interview}/{negotiation['id']}"
+    await asyncio.gather(
+        asyncio.to_thread(request, port, f"{room}/negotiation/turn", {
+            "round_index": 0, "message": "我希望税前月薪 22000 至 25000 元。",
+        }, token),
+        asyncio.to_thread(request, port, f"{room}/reverse-qa", {
+            "round_index": 0, "questions": ["入职前三个月的目标是什么？"],
+        }, token),
+    )
+    saved = request(port, room, token=token)["rounds"][0]
+    assert len(saved["negotiation"]["turns"]) == len(saved["reverse_qa_items"]) == 1
+    print("PASS: concurrent Case steps, clarifications, negotiations and reverse questions reached their reports")
 
 
 def download_event_rows(port, token):
@@ -257,7 +291,8 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
         token = login["access_token"]
         if mongo_uri:
             asyncio.run(check_assessment_concurrency(api_port, token))
-            asyncio.run(check_coding_concurrency(api_port))
+            practice_token = asyncio.run(check_coding_concurrency(api_port))
+            asyncio.run(check_practice_round_concurrency(api_port, practice_token))
         result = request(api_port, base + "/research/events", {"events": [{"event": "feedback.view"}]}, token)
         assert result["accepted"] == 0 and result["outcomes"][0]["reason"] == "consent_required", result
         try:

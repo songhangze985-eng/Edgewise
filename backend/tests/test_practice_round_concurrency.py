@@ -1,0 +1,95 @@
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from document_update_fixture import overlap_document_writes
+
+from app.core.mongo_client import LocalMongoCollection, mongo_store
+from app.services import case_service, session_service
+
+
+class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.collection = LocalMongoCollection("sessions")
+        collection = patch.object(mongo_store, "collection", return_value=self.collection)
+        collection.start()
+        self.addCleanup(collection.stop)
+        publish = patch("app.services.session_access.refresh_json_cache", new_callable=AsyncMock)
+        publish.start()
+        self.addCleanup(publish.stop)
+        self.redis = AsyncMock()
+        self.user = SimpleNamespace(id="learner", is_admin=False)
+        self.key = "session:rounds"
+        self.record = {
+            "id": "rounds", "user_id": self.user.id,
+            "rounds": [
+                {"type": "case", "questions": [{"case_id": "case_market_size"}]},
+                {"type": "negotiation", "reverse_qa": True,
+                 "negotiation": {"initial_offer": 20000, "state": "presented"}},
+            ],
+        }
+        self.redis.get.return_value = json.dumps(self.record)
+        await mongo_store.upsert_by_cache_key(self.key, self.record)
+
+    async def test_case_clarification_and_step_both_survive(self):
+        def clarify():
+            return case_service.handle_case_clarify(
+                self.redis, "rounds", self.user, round_index=0, text="目标市场是哪座城市？",
+            )
+
+        def complete_step():
+            return case_service.handle_case_step_complete(
+                self.redis, "rounds", self.user, round_index=0, step_id="data",
+                answer="我按人群规模、渗透率和购买频次计算市场容量。",
+            )
+
+        async def check_published(_redis, _user_id, event, props):
+            self.assertEqual(event, "case.step_completed")
+            record = await mongo_store.find_by_cache_key(self.key)
+            self.assertEqual(record["rounds"][0]["questions"][0]["case_steps"][-1]["score"], props["score"])
+
+        with patch.object(case_service, "emit_server_event", side_effect=check_published) as emit:
+            clarification = await overlap_document_writes(self.collection, clarify, complete_step)
+        self.assertTrue(clarification["matched"])
+        record = await mongo_store.find_by_cache_key(self.key)
+        question = record["rounds"][0]["questions"][0]
+        self.assertEqual(len(question["clarifications_log"]), 1)
+        self.assertEqual([row["step"] for row in question["case_steps"]], ["data"])
+        emit.assert_awaited_once()
+
+    async def test_negotiation_turn_uses_the_committed_state_after_conflict(self):
+        def turn(message):
+            return session_service.post_negotiation_turn(
+                self.redis, "rounds", self.user, round_index=1, message=message,
+            )
+
+        delayed = "我想请教一下职级和薪酬构成。"
+        saved_first = "我希望税前月薪 22000 至 25000 元，参考市场水平。"
+        with patch.object(session_service, "emit_server_event", new_callable=AsyncMock) as emit:
+            result = await overlap_document_writes(
+                self.collection, lambda: turn(delayed), lambda: turn(saved_first),
+            )
+        turns = result["negotiation"]["turns"]
+        self.assertEqual([row["user_message"] for row in turns], [saved_first, delayed])
+        self.assertEqual(turns[0]["state_after"], turns[1]["state_before"])
+        self.assertEqual([call.args[3]["turn_index"] for call in emit.await_args_list], [0, 1])
+
+    async def test_reverse_qa_and_negotiation_both_survive(self):
+        def reverse():
+            return session_service.submit_reverse_qa(
+                self.redis, "rounds", self.user, round_index=1, questions=[],
+            )
+
+        def negotiate():
+            return session_service.post_negotiation_turn(
+                self.redis, "rounds", self.user, round_index=1, message="我想了解总包结构。",
+            )
+
+        with patch.object(session_service, "emit_server_event", new_callable=AsyncMock) as emit:
+            result = await overlap_document_writes(self.collection, reverse, negotiate)
+        self.assertTrue(result["sample_only"])
+        record = await mongo_store.find_by_cache_key(self.key)
+        self.assertEqual(record["rounds"][1]["reverse_qa_items"], result["items"])
+        self.assertEqual(len(record["rounds"][1]["negotiation"]["turns"]), 1)
+        self.assertEqual([call.args[2] for call in emit.await_args_list], ["negotiation.turn", "reverse_qa.count"])

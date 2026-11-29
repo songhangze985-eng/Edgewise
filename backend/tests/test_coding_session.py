@@ -1,8 +1,9 @@
-import asyncio
 import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+
+from document_update_fixture import overlap_document_writes
 
 from app.api.v1.coding import create_coding_session
 from app.core.mongo_client import LocalMongoCollection, mongo_store
@@ -71,29 +72,6 @@ class TestCodingConcurrency(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(publish.stop)
         await mongo_store.upsert_by_cache_key("session:practice", self.record)
 
-    async def overlap(self, delayed, meanwhile):
-        reached, release = asyncio.Event(), asyncio.Event()
-        write = self.collection.update_one
-        hold = True
-
-        async def pause_first(*args, **kwargs):
-            nonlocal hold
-            if hold:
-                hold = False
-                reached.set()
-                await release.wait()
-            return await write(*args, **kwargs)
-
-        with patch.object(self.collection, "update_one", side_effect=pause_first):
-            task = asyncio.create_task(delayed())
-            try:
-                await asyncio.wait_for(reached.wait(), timeout=2)
-                await meanwhile()
-            finally:
-                release.set()
-                result = await task
-        return result
-
     def attempt(self, source):
         return coding_session.record_coding_attempt("practice", CodingAttemptRecord(
             question_id="question", language="javascript", source=source,
@@ -102,7 +80,7 @@ class TestCodingConcurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_two_attempts_keep_one_copy_each(self):
         with patch.object(coding_session, "emit_server_event", new_callable=AsyncMock) as emit:
-            await self.overlap(lambda: self.attempt("first"), lambda: self.attempt("second"))
+            await overlap_document_writes(self.collection, lambda: self.attempt("first"), lambda: self.attempt("second"))
         row = await mongo_store.find_by_cache_key("session:practice")
         self.assertEqual([item["source"] for item in row["code_attempts"]], ["second", "first"])
         self.assertEqual(emit.await_count, 2)
@@ -115,7 +93,8 @@ class TestCodingConcurrency(unittest.IsolatedAsyncioTestCase):
             )
 
         with patch.object(coding_session, "emit_server_event", new_callable=AsyncMock):
-            completed = await self.overlap(
+            completed = await overlap_document_writes(
+                self.collection,
                 lambda: coding_session.complete_coding_session("practice", self.user, self.redis),
                 write_evidence,
             )
@@ -124,7 +103,8 @@ class TestCodingConcurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_metadata_patch_preserves_attempt_saved_during_the_patch(self):
         with patch.object(coding_session, "emit_server_event", new_callable=AsyncMock):
-            await self.overlap(
+            await overlap_document_writes(
+                self.collection,
                 lambda: session_service.patch_interview_session_metadata(
                     self.redis, "practice", self.user, {"tag": "saved"},
                 ),

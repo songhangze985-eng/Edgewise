@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TypeVar
 
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
@@ -9,6 +9,8 @@ from redis.asyncio import Redis
 from app.core.document_updates import DocumentUpdateConflict, update_document
 from app.core.redis_client import get_json, refresh_json_cache
 from app.models.schemas import UserInDB
+
+_ChangeResult = TypeVar("_ChangeResult")
 
 
 def _check_session_owner(session: dict[str, Any], user: UserInDB, *, forbidden_detail: str) -> None:
@@ -37,19 +39,19 @@ async def require_accessible_session(
 
 
 async def update_accessible_session(
-    redis: Redis, session_id: str, user: UserInDB, change: Callable[[dict[str, Any]], None],
+    redis: Redis, session_id: str, user: UserInDB, change: Callable[[dict[str, Any]], _ChangeResult],
     *, forbidden_detail: str = "You do not have access to this session",
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], _ChangeResult]:
     def apply(session):
         _check_session_owner(session, user, forbidden_detail=forbidden_detail)
-        change(session)
+        return change(session)
 
     key = f"session:{session_id}"
     try:
-        session = await update_document(redis, key, apply)
+        updated = await update_document(redis, key, apply)
     except DocumentUpdateConflict:
         raise HTTPException(status_code=409, detail="Session is being updated") from None
-    if session is None:
+    if updated is None:
         raise HTTPException(status_code=404, detail="Session not found")
     await refresh_json_cache(redis, key)
-    return session
+    return updated

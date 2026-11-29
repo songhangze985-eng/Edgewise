@@ -203,7 +203,7 @@ async def patch_explain_transcript(
             coding["explain_speech_metrics"] = payload.speech_metrics
         session["updated_at"] = datetime.now(timezone.utc).isoformat()
 
-    session = await update_accessible_session(redis, session_id, current_user, apply, forbidden_detail="Forbidden")
+    session, _ = await update_accessible_session(redis, session_id, current_user, apply, forbidden_detail="Forbidden")
 
     word_count = len((payload.transcript or "").split())
     await emit_server_event(
@@ -233,5 +233,5 @@ async def complete_coding_session(
         coding = (session.get("metadata") or {}).get("coding") or {}
         session["duration_minutes"] = coding.get("duration_minutes")
 
-    session = await update_accessible_session(redis, session_id, current_user, apply, forbidden_detail="Forbidden")
+    session, _ = await update_accessible_session(redis, session_id, current_user, apply, forbidden_detail="Forbidden")
     return SessionResponse.model_validate(session)

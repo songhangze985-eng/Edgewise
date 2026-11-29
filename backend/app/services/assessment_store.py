@@ -30,7 +30,8 @@ async def update_assessment(
             raise PermissionError("forbidden")
         change(record)
 
-    record = await update_document(redis, f"assessment:{assessment_id}", apply)
-    if record is None:
+    updated = await update_document(redis, f"assessment:{assessment_id}", apply)
+    if updated is None:
         raise KeyError("not_found")
+    record, _ = updated
     return record

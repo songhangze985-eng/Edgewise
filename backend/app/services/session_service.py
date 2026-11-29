@@ -627,27 +627,28 @@ async def post_negotiation_turn(
     round_index: int,
     message: str,
 ) -> dict:
-    session = await require_accessible_session(redis, session_id, current_user)
+    def apply(session):
+        rounds = session.get("rounds") or []
+        if round_index >= len(rounds):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid round index")
+        round_data = rounds[round_index]
+        if round_data.get("type") != "negotiation":
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Round is not a negotiation round")
 
-    rounds = session.get("rounds") or []
-    if round_index >= len(rounds):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid round index")
-    round_data = rounds[round_index]
-    if round_data.get("type") != "negotiation":
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Round is not a negotiation round")
+        negotiation = dict(round_data.get("negotiation") or {})
+        result = process_negotiation_turn(negotiation, message)
+        round_data["negotiation"] = negotiation
+        if result.get("done") and result.get("round_score") is not None:
+            round_data["score"] = result["round_score"]
+        _recompute_round_score(round_data)
+        if result.get("done") and round_data.get("score") is None and result.get("round_score") is not None:
+            round_data["score"] = result["round_score"]
+        session["updated_at"] = datetime.now(timezone.utc).isoformat()
+        return negotiation, result, round_data.get("score")
 
-    negotiation = dict(round_data.get("negotiation") or {})
-    result = process_negotiation_turn(negotiation, message)
-    round_data["negotiation"] = negotiation
-    if result.get("done") and result.get("round_score") is not None:
-        round_data["score"] = result["round_score"]
-    _recompute_round_score(round_data)
-    if result.get("done") and round_data.get("score") is None and result.get("round_score") is not None:
-        round_data["score"] = result["round_score"]
-    rounds[round_index] = round_data
-    session["rounds"] = rounds
-    session["updated_at"] = datetime.now(timezone.utc).isoformat()
-    await set_json(redis, f"session:{session_id}", session)
+    session, (negotiation, result, round_score) = await update_accessible_session(
+        redis, session_id, current_user, apply,
+    )
 
     await emit_server_event(
         redis,
@@ -682,7 +683,7 @@ async def post_negotiation_turn(
         "offer": result.get("offer"),
         "done": result.get("done"),
         "evaluation": result.get("evaluation"),
-        "round_score": round_data.get("score"),
+        "round_score": round_score,
         "disclaimer": result.get("disclaimer"),
     }
 
@@ -695,28 +696,27 @@ async def submit_reverse_qa(
     round_index: int,
     questions: list[str],
 ) -> dict:
-    session = await require_accessible_session(redis, session_id, current_user)
+    def apply(session):
+        rounds = session.get("rounds") or []
+        if round_index >= len(rounds):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid round index")
+        round_data = rounds[round_index]
+        if not round_data.get("reverse_qa"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Reverse Q&A not enabled for this round")
 
-    rounds = session.get("rounds") or []
-    if round_index >= len(rounds):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid round index")
-    round_data = rounds[round_index]
-    if not round_data.get("reverse_qa"):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Reverse Q&A not enabled for this round")
+        cleaned = [(q or "").strip() for q in questions if (q or "").strip()][:3]
+        if cleaned:
+            items = score_reverse_batch(cleaned)
+        else:
+            script = load_negotiation_script()
+            samples = list(script.get("sample_reverse_questions") or [])[:3]
+            items = [{"question": s, "category": "sample", "score": None} for s in samples]
 
-    cleaned = [(q or "").strip() for q in questions if (q or "").strip()][:3]
-    if cleaned:
-        items = score_reverse_batch(cleaned)
-    else:
-        script = load_negotiation_script()
-        samples = list(script.get("sample_reverse_questions") or [])[:3]
-        items = [{"question": s, "category": "sample", "score": None} for s in samples]
+        round_data["reverse_qa_items"] = items
+        session["updated_at"] = datetime.now(timezone.utc).isoformat()
+        return cleaned, items
 
-    round_data["reverse_qa_items"] = items
-    rounds[round_index] = round_data
-    session["rounds"] = rounds
-    session["updated_at"] = datetime.now(timezone.utc).isoformat()
-    await set_json(redis, f"session:{session_id}", session)
+    session, (cleaned, items) = await update_accessible_session(redis, session_id, current_user, apply)
 
     await emit_server_event(
         redis,
@@ -894,5 +894,5 @@ async def patch_interview_session_metadata(
         }
         session["updated_at"] = now
 
-    session = await update_accessible_session(redis, session_id, current_user, apply)
+    session, _ = await update_accessible_session(redis, session_id, current_user, apply)
     return SessionResponse.model_validate(session)

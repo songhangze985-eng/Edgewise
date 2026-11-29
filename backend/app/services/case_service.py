@@ -8,14 +8,13 @@ from typing import Any
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
-from app.core.redis_client import set_json
 from app.models.schemas import UserInDB
-from app.services.session_access import require_accessible_session
 from app.services.case_flow import (
     default_case_interviewer,
     step_ids_for_kind,
 )
-from app.services.research_service import emit_server_event
+from app.research.pipeline import emit_server_event
+from app.services.session_access import update_accessible_session
 
 
 def _case_round_types() -> frozenset[str]:
@@ -31,11 +30,19 @@ def session_has_case_content(session: dict[str, Any]) -> bool:
     return False
 
 
-def _get_case_question(round_data: dict[str, Any]) -> dict[str, Any]:
+def _case_round_and_question(
+    session: dict[str, Any], round_index: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    rounds = session.get("rounds") or []
+    if round_index >= len(rounds):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid round index")
+    round_data = rounds[round_index]
+    if round_data.get("type") not in _case_round_types():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Not a case round")
     questions = round_data.get("questions") or []
     if not questions:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Case round has no question")
-    return questions[0]
+    return round_data, questions[0]
 
 
 async def handle_case_clarify(
@@ -46,36 +53,28 @@ async def handle_case_clarify(
     round_index: int,
     text: str,
 ) -> dict[str, Any]:
-    session = await require_accessible_session(redis, session_id, current_user)
+    def apply(session):
+        round_data, question = _case_round_and_question(session, round_index)
+        case_id = question.get("case_id")
+        if not case_id:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing case_id")
 
-    rounds = session.get("rounds") or []
-    if round_index >= len(rounds):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid round index")
-    round_data = rounds[round_index]
-    if round_data.get("type") not in _case_round_types():
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Not a case round")
+        reply = default_case_interviewer.respond_clarification(case_id, text)
+        log = list(question.get("clarifications_log") or [])
+        log.append(
+            {
+                "question": (text or "").strip(),
+                "reply": reply.get("reply"),
+                "matched": reply.get("matched"),
+                "ts": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        question["clarifications_log"] = log[-30:]
+        round_data["questions"] = [question]
+        session["updated_at"] = datetime.now(timezone.utc).isoformat()
+        return reply
 
-    question = _get_case_question(round_data)
-    case_id = question.get("case_id")
-    if not case_id:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing case_id")
-
-    reply = default_case_interviewer.respond_clarification(case_id, text)
-    log = list(question.get("clarifications_log") or [])
-    log.append(
-        {
-            "question": (text or "").strip(),
-            "reply": reply.get("reply"),
-            "matched": reply.get("matched"),
-            "ts": datetime.now(timezone.utc).isoformat(),
-        }
-    )
-    question["clarifications_log"] = log[-30:]
-    round_data["questions"] = [question]
-    rounds[round_index] = round_data
-    session["rounds"] = rounds
-    session["updated_at"] = datetime.now(timezone.utc).isoformat()
-    await set_json(redis, f"session:{session_id}", session)
+    _, reply = await update_accessible_session(redis, session_id, current_user, apply)
     return {"round_index": round_index, **reply}
 
 
@@ -89,59 +88,64 @@ async def handle_case_step_complete(
     answer: str,
     whiteboard_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    session = await require_accessible_session(redis, session_id, current_user)
+    def apply(session):
+        round_data, question = _case_round_and_question(session, round_index)
+        case_id = question.get("case_id")
+        kind = question.get("kind") or round_data.get("type")
+        allowed = step_ids_for_kind("case" if kind == "case" else "system_design")
 
-    rounds = session.get("rounds") or []
-    if round_index >= len(rounds):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid round index")
-    round_data = rounds[round_index]
-    if round_data.get("type") not in _case_round_types():
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Not a case round")
+        if step_id not in allowed:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid step id")
 
-    question = _get_case_question(round_data)
-    case_id = question.get("case_id")
-    kind = question.get("kind") or round_data.get("type")
-    if kind == "case":
-        allowed = step_ids_for_kind("case")
-    else:
-        allowed = step_ids_for_kind("system_design")
+        evaluation = default_case_interviewer.evaluate_step(case_id, step_id, answer)
+        steps = list(question.get("case_steps") or [])
+        steps.append(
+            {
+                "step": step_id,
+                "answer": (answer or "").strip(),
+                "checklist": evaluation.get("checklist"),
+                "score": evaluation.get("score"),
+                "ts": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        question["case_steps"] = steps
+        if whiteboard_snapshot is not None:
+            question["whiteboard_snapshot"] = whiteboard_snapshot
 
-    if step_id not in allowed:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid step id")
+        step_index = allowed.index(step_id)
+        done = step_index == len(allowed) - 1
+        question["current_step_index"] = min(step_index + 1, len(allowed) - 1)
+        if done:
+            scores = [s.get("score") for s in steps if isinstance(s.get("score"), (int, float))]
+            if scores:
+                question["score"] = round(sum(scores) / len(scores), 1)
+                round_data["score"] = question["score"]
+                round_data["completed_count"] = 1
 
-    evaluation = default_case_interviewer.evaluate_step(case_id, step_id, answer)
-    steps = list(question.get("case_steps") or [])
-    steps.append(
-        {
-            "step": step_id,
-            "answer": (answer or "").strip(),
-            "checklist": evaluation.get("checklist"),
-            "score": evaluation.get("score"),
-            "ts": datetime.now(timezone.utc).isoformat(),
+        round_data["questions"] = [question]
+        session["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+        next_step = allowed[question["current_step_index"]] if question["current_step_index"] < len(allowed) else None
+        next_prompt = (
+            default_case_interviewer.prompt_for_step(case_id, next_step) if next_step and not done else None
+        )
+        return case_id, {
+            "round_index": round_index,
+            "step_id": step_id,
+            "evaluation": evaluation,
+            "done": done,
+            "next_step_id": next_step if not done else None,
+            "next_prompt": next_prompt,
+            "round_score": round_data.get("score"),
+            "data_tables": default_case_interviewer.data_tables_for_case(case_id)
+            if step_id in ("data", "estimation")
+            else [],
         }
+
+    session, (case_id, response) = await update_accessible_session(
+        redis, session_id, current_user, apply,
     )
-    question["case_steps"] = steps
-    if whiteboard_snapshot is not None:
-        question["whiteboard_snapshot"] = whiteboard_snapshot
-
-    step_index = allowed.index(step_id)
-    next_index = min(step_index + 1, len(allowed) - 1)
-    if step_index < len(allowed) - 1:
-        question["current_step_index"] = step_index + 1
-    else:
-        question["current_step_index"] = step_index
-        scores = [s.get("score") for s in steps if isinstance(s.get("score"), (int, float))]
-        if scores:
-            question["score"] = round(sum(scores) / len(scores), 1)
-            round_data["score"] = question["score"]
-            round_data["completed_count"] = 1
-
-    round_data["questions"] = [question]
-    rounds[round_index] = round_data
-    session["rounds"] = rounds
-    session["updated_at"] = datetime.now(timezone.utc).isoformat()
-    await set_json(redis, f"session:{session_id}", session)
-
+    evaluation = response["evaluation"]
     await emit_server_event(
         redis,
         session["user_id"],
@@ -156,21 +160,4 @@ async def handle_case_step_complete(
             "checklist_total": evaluation.get("total"),
         },
     )
-
-    next_step = allowed[question["current_step_index"]] if question["current_step_index"] < len(allowed) else None
-    done = step_index >= len(allowed) - 1
-    next_prompt = (
-        default_case_interviewer.prompt_for_step(case_id, next_step) if next_step and not done else None
-    )
-    return {
-        "round_index": round_index,
-        "step_id": step_id,
-        "evaluation": evaluation,
-        "done": done,
-        "next_step_id": next_step if not done else None,
-        "next_prompt": next_prompt,
-        "round_score": round_data.get("score"),
-        "data_tables": default_case_interviewer.data_tables_for_case(case_id)
-        if step_id in ("data", "estimation")
-        else [],
-    }
+    return response
