@@ -5,6 +5,7 @@ import hashlib
 RULE_VERSION = "2026-11-03-v1"
 SURVEY_ITEMS_VERSION = "2026-11-03-v1"
 SURVEY_STATE_CYCLE_FIELD = "survey_state_cycle"
+SURVEY_TRANSIENT_KINDS = ("state", "queue", "shown")
 
 POSTTEST_PROBE_TEXT = (
     "请回忆你练习过的那段经历，回答下面这个问题："
@@ -46,16 +47,33 @@ def survey_answers_key(storage_id: str) -> str:
     return f"survey:answers:{storage_id}"
 
 
+def survey_transient_doc_key(storage_id: str, kind: str) -> str:
+    return f"survey:{kind}:{storage_id}"
+
+
+def survey_transient_redis_key(storage_id: str, kind: str) -> str:
+    return f"research:survey:{storage_id}:{kind}"
+
+
+def survey_transient_redis_parts(key: str) -> tuple[str, str] | None:
+    prefix = "research:survey:"
+    if key.startswith(prefix):
+        storage_id, _, kind = key[len(prefix):].rpartition(":")
+        if storage_id and kind in SURVEY_TRANSIENT_KINDS:
+            return storage_id, kind
+    return None
+
+
 def survey_queue_key(user_id: str) -> str:
-    return f"research:survey:{user_id}:queue"
+    return survey_transient_redis_key(user_id, "queue")
 
 
 def survey_shown_key(user_id: str) -> str:
-    return f"research:survey:{user_id}:shown"
+    return survey_transient_redis_key(user_id, "shown")
 
 
 def survey_state_key(user_id: str) -> str:
-    return f"research:survey:{user_id}:state"
+    return survey_transient_redis_key(user_id, "state")
 
 
 def blind_pool_key() -> str:

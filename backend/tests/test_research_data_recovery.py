@@ -406,11 +406,105 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 old_offer = await late
         self.assertEqual(old_offer["blocked_reason"], "no_consent")
         self.assertFalse(old_offer["items"])
+        self.assertIsNone(await mongo_store.find_by_cache_key("survey:shown:u1"))
         for _ in range(2):
             pending = await get_pending_survey_items(self.redis, user.id)
             self.assertEqual(pending["answer_context"]["consent_accepted_at"], accepted.accepted_at)
             self.assertEqual([item["id"] for item in pending["items"]], ["A1", "A2", "A3"])
         self.assertEqual((await get_pending_survey_items(self.redis, user.id))["blocked_reason"], "rate_limit")
+
+    async def test_late_survey_state_write_is_removed_after_withdrawal(self):
+        user = await self.prepare_followup()
+        record = await mongo_store.find_by_cache_key("user:u1")
+        await set_json(self.redis, "user:u1", {
+            **record, "invite_code": "ALREADY", "experiment_assignment": {"arm": "00"},
+        })
+
+        async def retire_cycle():
+            await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=False))
+            await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=True))
+            await handle_survey_trigger_event(self.redis, user.id, "agent.message.user")
+
+        result = await overlap_document_writes(
+            mongo_store.collection("surveys"),
+            lambda: handle_survey_trigger_event(self.redis, user.id, "agent.message.user"),
+            retire_cycle,
+            document_id="survey:state:u1",
+        )
+        self.assertIsNone(result)
+        self.assertIsNone(await mongo_store.find_by_cache_key("survey:state:u1"))
+        self.assertEqual(await self.redis.hgetall(survey_state_key("u1")), {})
+        self.assertTrue((await get_survey_state(self.redis, user.id))["agent_used"])
+
+    async def test_late_survey_queue_write_does_not_restore_retired_items(self):
+        user = await self.prepare_followup()
+        record = await mongo_store.find_by_cache_key("user:u1")
+        await set_json(self.redis, "user:u1", {
+            **record, "invite_code": "ALREADY", "experiment_assignment": {"arm": "00"},
+        })
+        await record_survey_response(self.redis, user.id, "A7a", value=4)
+
+        async def retire_cycle():
+            await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=False))
+            await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=True))
+
+        result = await overlap_document_writes(
+            mongo_store.collection("surveys"), lambda: enqueue_trigger(self.redis, user.id, "feedback_view_first"),
+            retire_cycle, document_id="survey:queue:u1",
+        )
+        self.assertEqual(result, 0)
+        self.assertIsNone(await mongo_store.find_by_cache_key("survey:queue:u1"))
+        saved = await mongo_store.find_by_cache_key(survey_answers_key("u1"))
+        self.assertEqual(saved["answers"]["A7a"]["value"], 4)
+        self.assertEqual([item["id"] for item in (await get_pending_survey_items(self.redis, user.id))["items"]],
+                         ["A1", "A2", "A3"])
+
+    async def test_survey_cleanup_still_runs_if_withdrawal_event_fails(self):
+        user = await self.prepare_followup()
+        await enqueue_trigger(self.redis, user.id, "consent_granted")
+        with patch.object(research_service, "emit_server_event", side_effect=OSError("event store unavailable")):
+            with self.assertRaises(OSError):
+                await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=False))
+        self.assertFalse((await mongo_store.find_by_cache_key("user:u1"))["research_consent"]["accepted"])
+        self.assertIsNone(await mongo_store.find_by_cache_key("survey:queue:u1"))
+        self.assertIsNone(await mongo_store.find_by_cache_key("survey:state:u1"))
+
+    async def test_daily_derive_removes_only_proven_retired_survey_data(self):
+        cycle = "2026-01-10T00:00:00+00:00"
+        user = {"id": "u1", "research_consent": {"accepted": True, "accepted_at": cycle}, SURVEY_STATE_CYCLE_FIELD: cycle}
+        await set_json(self.redis, "user:u1", user)
+        active = survey_storage_id("u1", user)
+        await mongo_store.upsert_by_cache_key("survey:queue:u1", {"doc_type": "survey_queue", "user_id": "u1", "items": {"A1": 1}})
+        await self.redis.hset(survey_state_key("u1:cycle:earlier"), "agent_used", "true")
+        await self.redis.hset(survey_state_key(active), "agent_used", "true")
+        await self.redis.hset(survey_state_key("unknown"), "agent_used", "true")
+        await mongo_store.upsert_by_cache_key(survey_answers_key("u1"), {"answers": {"A1": {"value": "历史答卷"}}})
+
+        await run_daily_derive(self.redis)
+
+        self.assertIsNone(await mongo_store.find_by_cache_key("survey:queue:u1"))
+        self.assertFalse(await self.redis.exists(survey_state_key("u1:cycle:earlier")))
+        self.assertTrue(await self.redis.exists(survey_state_key("unknown")))
+        self.assertTrue((await get_survey_state(self.redis, "u1"))["agent_used"])
+        self.assertIsNotNone(await mongo_store.find_by_cache_key(survey_answers_key("u1")))
+
+    async def test_survey_migration_does_not_restore_retired_redis_state(self):
+        user_id = "legacy-withdrawn"
+        await self.redis.set(f"user:{user_id}", json.dumps({
+            "id": user_id, "research_consent": {"accepted": False, "withdrawn_at": "2026-01-03T00:00:00+00:00"},
+        }))
+        await self.redis.hset(survey_state_key(user_id), "agent_used", "true")
+        await self.redis.zadd(survey_queue_key(user_id), {"A1": 1.0})
+        await self.redis.zadd(survey_shown_key(user_id), {"offer": 1.0})
+        await self.redis.hset(survey_hash_key(user_id), "A1", json.dumps({"status": "answered", "value": "历史答卷"}))
+
+        report = await migrate_redis_to_mongo(self.redis, mongo_store)
+
+        self.assertEqual(report["errors"], 0)
+        for kind, key in (("state", survey_state_key), ("queue", survey_queue_key), ("shown", survey_shown_key)):
+            self.assertFalse(await self.redis.exists(key(user_id)))
+            self.assertIsNone(await mongo_store.find_by_cache_key(f"survey:{kind}:{user_id}"))
+        self.assertEqual((await mongo_store.find_by_cache_key(survey_answers_key(user_id)))["answers"]["A1"]["value"], "历史答卷")
 
     async def test_old_untagged_client_and_server_events_do_not_trigger_in_new_cycle(self):
         for producer in ("client", "server"):
@@ -460,6 +554,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         current = await mongo_store.find_by_cache_key("user:u1")
         storage_id = survey_engine.survey_storage_id(user.id, current)
         key = f"survey:state:{storage_id}"
+        await self.redis.hset(survey_state_key(storage_id), "agent_used", "true")
         await mongo_store.delete_by_cache_key(key)
         report = await migrate_redis_to_mongo(self.redis, mongo_store)
         self.assertEqual(report["errors"], 0)
@@ -819,7 +914,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(state["fields"]["survey_enqueued:report_dwell_or_reopen"], True)
 
     async def test_pending_survey_recovers_first_feedback_trigger_after_count_commits(self):
-        with patch("app.research.survey_engine.enqueue_trigger", side_effect=OSError("queue unavailable")):
+        with patch("app.research.survey_engine._enqueue_trigger", side_effect=OSError("queue unavailable")):
             with self.assertRaises(OSError):
                 await handle_survey_trigger_event(self.redis, "u1", "feedback.view")
         before = await mongo_store.find_by_cache_key("survey:state:u1")
@@ -840,7 +935,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_feedback_receipt_resumes_pending_survey_without_counting_another_view(self):
         item = {"event": "feedback.view", "props": {"_client_event_id": "feedback-queue-interrupted"}}
         user = SimpleNamespace(id="u1")
-        with patch("app.research.survey_engine.enqueue_trigger", side_effect=OSError("queue unavailable")):
+        with patch("app.research.survey_engine._enqueue_trigger", side_effect=OSError("queue unavailable")):
             _, _, interrupted = await ingest_events(self.redis, user, [item])
         self.assertEqual(interrupted[0]["status"], "retry")
         before = await mongo_store.find_by_cache_key("survey:state:u1")
@@ -900,7 +995,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stream.count("answer.revise"), 1)
 
     async def test_first_report_dwell_trigger_recovers_without_another_view(self):
-        with patch("app.research.survey_engine.enqueue_trigger", side_effect=OSError("queue unavailable")):
+        with patch("app.research.survey_engine._enqueue_trigger", side_effect=OSError("queue unavailable")):
             with self.assertRaises(OSError):
                 await handle_survey_trigger_event(self.redis, "u1", "report.view", {"dwell_sec": 20})
         state = await mongo_store.find_by_cache_key("survey:state:u1")
@@ -932,7 +1027,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await mongo_store.find_by_cache_key("survey:queue:u1"))
 
         await set_json(self.redis, "session:s2", {**session, "id": "s2"})
-        with patch("app.research.survey_engine.enqueue_trigger", side_effect=OSError("queue unavailable")):
+        with patch("app.research.survey_engine._enqueue_trigger", side_effect=OSError("queue unavailable")):
             with self.assertRaises(OSError):
                 await handle_survey_trigger_event(self.redis, "u1", "interview.complete", {"session_id": "s2"})
         state = await mongo_store.find_by_cache_key("survey:state:u1")

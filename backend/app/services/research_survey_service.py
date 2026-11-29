@@ -25,6 +25,7 @@ from app.research.keys import RULE_VERSION, SURVEY_ITEMS_VERSION
 from app.research.survey_answers import get_survey_answers
 from app.research.survey_engine import get_pending_survey_items, load_survey_items
 from app.research.survey_responses import record_survey_response
+from app.research.survey_retirement import clear_retired_survey_scopes
 from app.research.blind_review import list_blind_review_batch, submit_blind_scores
 from app.services.research_followup import replay_pending_followups
 
@@ -136,6 +137,7 @@ async def submit_survey_answers(
 
 
 async def run_daily_derive(redis: Redis, user_id: str | None = None) -> int:
+    await clear_retired_survey_scopes(redis, user_id or None)
     await replay_pending_followups(redis, user_id or None)
     if user_id:
         await derive_daily_aggregates(redis, user_id)

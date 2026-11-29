@@ -33,7 +33,7 @@ from app.research.auto_fields import set_auto_fields
 from app.research.events import current_cycle_posttest_dates
 from app.research.keys import SURVEY_STATE_CYCLE_FIELD, survey_storage_id
 from app.research.pipeline import emit_server_event
-from app.research.survey_engine import clear_survey_on_withdraw
+from app.research.survey_retirement import clear_survey_on_withdraw
 from app.services.referral_reward_service import apply_experiment_referral_incentive
 from app.services.research_followup import session_without_followup_deliveries
 from app.services.referral_service import ensure_user_invite_code
@@ -390,15 +390,17 @@ async def set_research_consent(
 
     from app.research.admin_stats.cache import invalidate_stats_cache
 
-    await invalidate_stats_cache(redis)
-
-    if payload.accepted:
-        await emit_server_event(redis, user.id, "research.consent.granted", {
-            "version": RESEARCH_CONSENT_VERSION, "_consent_accepted_at": consent_record["accepted_at"],
-        })
-    else:
-        await emit_server_event(redis, user.id, "research.consent.withdrawn", {})
-        await clear_survey_on_withdraw(redis, previous_storage_id)
+    try:
+        await invalidate_stats_cache(redis)
+        if payload.accepted:
+            await emit_server_event(redis, user.id, "research.consent.granted", {
+                "version": RESEARCH_CONSENT_VERSION, "_consent_accepted_at": consent_record["accepted_at"],
+            })
+        else:
+            await emit_server_event(redis, user.id, "research.consent.withdrawn", {})
+    finally:
+        if not payload.accepted:
+            await clear_survey_on_withdraw(redis, previous_storage_id)
 
     return ResearchConsentView.model_validate(consent_record)
 

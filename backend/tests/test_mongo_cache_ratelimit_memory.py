@@ -4,6 +4,7 @@ migration & index backfill, admin auth on storage endpoints, and survey nested s
 """
 import json
 import unittest
+from fnmatch import fnmatchcase
 from unittest.mock import patch
 
 from fastapi import HTTPException
@@ -90,6 +91,12 @@ class FakeRedis:
 
     async def exists(self, key: str) -> int:
         return int(key in self.data or key in self.hashes or key in self.sets or key in self.zsets)
+
+    async def scan_iter(self, match: str = "*"):
+        keys = self.data.keys() | self.hashes.keys() | self.sets.keys() | self.zsets.keys()
+        for key in keys:
+            if fnmatchcase(key, match):
+                yield key
 
     async def delete(self, *keys: str):
         removed = 0
@@ -296,10 +303,10 @@ class TestMongoCacheRateLimitMemory(unittest.IsolatedAsyncioTestCase):
 
         # Write multiple distinct survey state fields sequentially
         scope = await _load_survey_scope(self.redis, uid)
-        await _set_state_field(self.redis, scope, "feedback_view_count", 2)
-        await _set_state_field(self.redis, scope, "report_view_count", 3)
-        await _set_state_field(self.redis, scope, "agent_used", True)
-        await _set_state_field(self.redis, scope, "declined_items", ["A1", "B2"])
+        await _set_state_field(scope, "feedback_view_count", 2)
+        await _set_state_field(scope, "report_view_count", 3)
+        await _set_state_field(scope, "agent_used", True)
+        await _set_state_field(scope, "declined_items", ["A1", "B2"])
 
         # Clear Redis hash completely and verify MongoDB retained ALL 4 fields without overwriting!
         await self.redis.delete(survey_state_key(uid))

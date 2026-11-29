@@ -25,8 +25,10 @@ from app.research.keys import (
     survey_shown_key,
     survey_state_key,
     survey_storage_id,
+    survey_transient_doc_key,
 )
 from app.research.survey_answers import MAX_CONSECUTIVE_SKIPS, get_survey_answer, get_survey_skip_counts
+from app.research.survey_retirement import clear_retired_survey_scope, finish_survey_scope_write
 
 SURVEY_YAML = Path(__file__).with_name("survey_items.yaml")
 MAX_ITEMS_PER_POPUP = 3
@@ -105,13 +107,13 @@ def _stored_state_fields(doc: dict[str, Any]) -> dict[str, Any]:
 async def _read_stored_survey_state(redis: Redis, storage_id: str) -> dict[str, Any]:
     raw = await redis.hgetall(survey_state_key(storage_id))
     state = {key: _decode_state_field(value) for key, value in raw.items()}
-    doc = await mongo_store.find_by_cache_key(f"survey:state:{storage_id}") or {}
+    doc = await mongo_store.find_by_cache_key(survey_transient_doc_key(storage_id, "state")) or {}
     state.update(_stored_state_fields(doc))
     return state
 
 
 async def get_legacy_survey_skip_counts(redis: Redis, storage_id: str) -> dict[str, int]:
-    doc = await mongo_store.find_by_cache_key(f"survey:state:{storage_id}") or {}
+    doc = await mongo_store.find_by_cache_key(survey_transient_doc_key(storage_id, "state")) or {}
     stored = _stored_state_fields(doc)
     if "skip_counts" in stored:
         return stored["skip_counts"] or {}
@@ -133,19 +135,17 @@ async def _read_survey_state(redis: Redis, scope: _SurveyScope) -> dict[str, Any
     return state
 
 
-async def _set_state_field(redis: Redis, scope: _SurveyScope, key: str, value: Any) -> None:
-    await _set_state_fields(redis, scope, {key: value})
+async def _set_state_field(scope: _SurveyScope, key: str, value: Any) -> None:
+    await _set_state_fields(scope, {key: value})
 
 
-async def _set_state_fields(redis: Redis, scope: _SurveyScope, updates: dict[str, Any]) -> None:
+async def _set_state_fields(scope: _SurveyScope, updates: dict[str, Any]) -> None:
     await mongo_store.update_nested_fields(
-        f"survey:state:{scope.storage_id}",
+        survey_transient_doc_key(scope.storage_id, "state"),
         nested_attr="fields",
         updates=updates,
         base_fields={"user_id": scope.user_id, "doc_type": "survey_state"},
     )
-    for key, value in updates.items():
-        await redis.hset(survey_state_key(scope.storage_id), key, json.dumps(value, ensure_ascii=False))
 
 
 async def _advance_trigger_count(
@@ -158,7 +158,7 @@ async def _advance_trigger_count(
     event_id: str | None = None,
     receipt_id: str | None = None,
 ) -> int:
-    state_id = f"survey:state:{scope.storage_id}"
+    state_id = survey_transient_doc_key(scope.storage_id, "state")
     collection = mongo_store.collection("surveys")
     path = f"trigger_counts.{field}"
     receipt_path = f"_trigger_counter_receipts.{field}"
@@ -219,7 +219,7 @@ async def _queue_items(redis: Redis, scope: _SurveyScope, doc: dict[str, Any] | 
 async def _update_queue(
     redis: Redis, scope: _SurveyScope, *, additions: dict[str, float] | None = None, removals: tuple[str, ...] = (),
 ) -> list[str]:
-    key = f"survey:queue:{scope.storage_id}"
+    key = survey_transient_doc_key(scope.storage_id, "queue")
     collection = mongo_store.collection("surveys")
     while True:
         doc = await collection.find_one({"_id": key})
@@ -285,14 +285,24 @@ async def enqueue_trigger(
     trigger: str,
     *,
     due_at: datetime | None = None,
-    scope: _SurveyScope | None = None,
+) -> int:
+    scope = await _load_survey_scope(redis, user_id)
+    if not scope.active:
+        return 0
+    try:
+        queued = await _enqueue_trigger(redis, scope, trigger, due_at)
+    finally:
+        retired = await clear_retired_survey_scope(redis, scope.storage_id)
+    return 0 if retired else queued
+
+
+async def _enqueue_trigger(
+    redis: Redis, scope: _SurveyScope, trigger: str, due_at: datetime | None = None,
 ) -> int:
     items = _items_by_trigger(trigger)
     if not items:
         return 0
-    scope = scope or await _load_survey_scope(redis, user_id)
-    if not scope.active:
-        return 0
+    user_id = scope.user_id
     auto = await get_auto_fields(redis, user_id)
     state = await _read_survey_state(redis, scope)
     score_base = due_at.timestamp() if due_at else datetime.now(timezone.utc).timestamp()
@@ -309,7 +319,7 @@ async def enqueue_trigger(
         return 0
 
     changed_ids = await _update_queue(redis, scope, additions=scores)
-    await _set_state_field(redis, scope, f"survey_enqueued:{trigger}", True)
+    await _set_state_field(scope, f"survey_enqueued:{trigger}", True)
     if changed_ids:
         await append_research_event(redis, user_id, "survey.enqueued", props={
             "trigger": trigger, "item_ids": changed_ids, "survey_version": SURVEY_ITEMS_VERSION,
@@ -330,7 +340,7 @@ async def _schedule_second_session_trigger(redis: Redis, scope: _SurveyScope, se
     if completed_research_practice_at(session, user_id, accepted_at) is None:
         return
 
-    state_id = f"survey:state:{scope.storage_id}"
+    state_id = survey_transient_doc_key(scope.storage_id, "state")
     collection = mongo_store.collection("surveys")
     state = await collection.find_one({"_id": state_id})
     if (state or {}).get("second_session_ids"):
@@ -358,7 +368,7 @@ async def _schedule_second_session_trigger(redis: Redis, scope: _SurveyScope, se
 
 
 async def _enqueue_pending_triggers(redis: Redis, scope: _SurveyScope) -> None:
-    state_id = f"survey:state:{scope.storage_id}"
+    state_id = survey_transient_doc_key(scope.storage_id, "state")
     collection = mongo_store.collection("surveys")
     doc = await collection.find_one({"_id": state_id})
     for trigger, due in ((doc or {}).get("pending_triggers") or {}).items():
@@ -366,7 +376,7 @@ async def _enqueue_pending_triggers(redis: Redis, scope: _SurveyScope) -> None:
             continue
         if trigger == "second_session_complete" and not doc.get("second_session_ids"):
             continue
-        await enqueue_trigger(redis, scope.user_id, trigger, due_at=datetime.fromisoformat(due), scope=scope)
+        await _enqueue_trigger(redis, scope, trigger, datetime.fromisoformat(due))
         path = f"pending_triggers.{trigger}"
         await collection.update_one(
             {"_id": state_id, path: due}, {"$set": {path: None}}, upsert=False,
@@ -399,6 +409,15 @@ async def handle_survey_trigger_event(
     if not scope.active or not event_matches_consent_cycle(props, scope.consent):
         return
 
+    async with finish_survey_scope_write(redis, scope.storage_id):
+        await _handle_survey_trigger_event(redis, scope, event, props, event_id, receipt_id)
+
+
+async def _handle_survey_trigger_event(
+    redis: Redis, scope: _SurveyScope, event: str, props: dict[str, Any],
+    event_id: str | None, receipt_id: str | None,
+) -> None:
+    user_id = scope.user_id
     if event == "survey.shown":
         if not props.get("offer_event_id"):
             return
@@ -411,13 +430,13 @@ async def handle_survey_trigger_event(
                 if isinstance(item_id, str) and item_id in known_ids
             }
             if updates:
-                await _set_state_fields(redis, scope, updates)
+                await _set_state_fields(scope, updates)
         return
 
     state = await _read_survey_state(redis, scope)
 
     if event == "research.consent.granted":
-        await enqueue_trigger(redis, user_id, "consent_granted", scope=scope)
+        await _enqueue_trigger(redis, scope, "consent_granted")
         return
 
     if event == "feedback.view":
@@ -442,19 +461,19 @@ async def handle_survey_trigger_event(
         auto = await get_auto_fields(redis, user_id)
         entry = auto.get("B1") or auto.get("entry_channel")
         if count >= 1 and str(entry) in ("creator", "video"):
-            await enqueue_trigger(redis, user_id, "channel_creator_video", scope=scope)
+            await _enqueue_trigger(redis, scope, "channel_creator_video")
             first_report_at = state.get("first_report_at")
             now = datetime.now(timezone.utc)
             if not first_report_at:
-                await _set_state_field(redis, scope, "first_report_at", now.isoformat())
+                await _set_state_field(scope, "first_report_at", now.isoformat())
             else:
                 first_dt = datetime.fromisoformat(str(first_report_at).replace("Z", "+00:00"))
                 if now - first_dt >= timedelta(days=1):
-                    await enqueue_trigger(redis, user_id, "channel_creator_video_day2", scope=scope)
+                    await _enqueue_trigger(redis, scope, "channel_creator_video_day2")
         if str(entry) == "agent" or state.get("agent_used"):
-            await enqueue_trigger(redis, user_id, "channel_agent", scope=scope)
+            await _enqueue_trigger(redis, scope, "channel_agent")
         if auto.get("institution_id") or auto.get("I5-auto"):
-            await enqueue_trigger(redis, user_id, "institution", scope=scope)
+            await _enqueue_trigger(redis, scope, "institution")
         return
 
     if event == "interview.complete":
@@ -463,22 +482,22 @@ async def handle_survey_trigger_event(
         return
 
     if event == "share.click":
-        await enqueue_trigger(redis, user_id, "share_click", scope=scope)
+        await _enqueue_trigger(redis, scope, "share_click")
         return
 
     if event == "inactive.3d":
-        await enqueue_trigger(redis, user_id, "inactive_3d", scope=scope)
+        await _enqueue_trigger(redis, scope, "inactive_3d")
         return
 
     if event in ("posttest.open", "posttest.opened"):
         if state.get("posttest_survey_enqueued"):
             return
-        await enqueue_trigger(redis, user_id, "posttest_day7", scope=scope)
-        await _set_state_field(redis, scope, "posttest_survey_enqueued", True)
+        await _enqueue_trigger(redis, scope, "posttest_day7")
+        await _set_state_field(scope, "posttest_survey_enqueued", True)
         return
 
     if event == "agent.message.user":
-        await _set_state_field(redis, scope, "agent_used", True)
+        await _set_state_field(scope, "agent_used", True)
 
 
 async def _active_offer_times(redis: Redis, scope: _SurveyScope, stored: dict[str, Any] | None, now: datetime) -> list[float]:
@@ -492,7 +511,7 @@ async def _active_offer_times(redis: Redis, scope: _SurveyScope, stored: dict[st
 
 
 async def _reserve_survey_offer(redis: Redis, scope: _SurveyScope) -> bool:
-    key = f"survey:shown:{scope.storage_id}"
+    key = survey_transient_doc_key(scope.storage_id, "shown")
     collection = mongo_store.collection("surveys")
     while True:
         stored = await collection.find_one({"_id": key})
@@ -526,18 +545,31 @@ async def get_pending_survey_items(
     if not scope.active:
         return {"items": [], "survey_version": SURVEY_ITEMS_VERSION, "blocked_reason": "no_consent"}
 
-    consent = scope.consent
-    posttest_j1_done = bool(current_cycle_posttest_dates(user_data)["posttest_completed_at"])
     if context in BLOCKED_CONTEXTS:
         return {"items": [], "survey_version": SURVEY_ITEMS_VERSION, "blocked_reason": "in_session"}
+    try:
+        pending = await _get_pending_survey_items(redis, scope, user_data)
+    finally:
+        retired = await clear_retired_survey_scope(redis, scope.storage_id)
+    if retired:
+        return {"items": [], "survey_version": SURVEY_ITEMS_VERSION, "blocked_reason": "no_consent"}
+    return pending
+
+
+async def _get_pending_survey_items(
+    redis: Redis, scope: _SurveyScope, user_data: dict[str, Any],
+) -> dict[str, Any]:
+    user_id = scope.user_id
+    consent = scope.consent
+    posttest_j1_done = bool(current_cycle_posttest_dates(user_data)["posttest_completed_at"])
 
     await _enqueue_pending_triggers(redis, scope)
-    stored = await mongo_store.find_by_cache_key(f"survey:shown:{scope.storage_id}")
+    stored = await mongo_store.find_by_cache_key(survey_transient_doc_key(scope.storage_id, "shown"))
     recent = await _active_offer_times(redis, scope, stored, datetime.now(timezone.utc))
     if len(recent) >= MAX_POPUPS_PER_24H:
         return {"items": [], "survey_version": SURVEY_ITEMS_VERSION, "blocked_reason": "rate_limit"}
 
-    queue = await mongo_store.find_by_cache_key(f"survey:queue:{scope.storage_id}")
+    queue = await mongo_store.find_by_cache_key(survey_transient_doc_key(scope.storage_id, "queue"))
     items = await _queue_items(redis, scope, queue)
     now = datetime.now(timezone.utc).timestamp()
     queued_ids = [item_id for item_id, due in sorted(items.items(), key=lambda pair: (pair[1], pair[0])) if due <= now]
@@ -596,13 +628,6 @@ async def get_pending_survey_items(
 async def discard_answered_survey_item(
     redis: Redis, user_id: str, user_data: dict[str, Any], item_id: str,
 ) -> None:
-    await _update_queue(redis, _survey_scope(user_id, user_data), removals=(item_id,))
-
-
-async def clear_survey_on_withdraw(redis: Redis, storage_id: str) -> None:
-    await redis.delete(survey_queue_key(storage_id))
-    await redis.delete(survey_shown_key(storage_id))
-    await redis.delete(survey_state_key(storage_id))
-    await mongo_store.delete_by_cache_key(f"survey:queue:{storage_id}")
-    await mongo_store.delete_by_cache_key(f"survey:shown:{storage_id}")
-    await mongo_store.delete_by_cache_key(f"survey:state:{storage_id}")
+    scope = _survey_scope(user_id, user_data)
+    async with finish_survey_scope_write(redis, scope.storage_id):
+        await _update_queue(redis, scope, removals=(item_id,))

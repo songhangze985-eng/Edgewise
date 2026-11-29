@@ -11,7 +11,7 @@
 | 浏览器侧研究 | stores/researchStore、researchStatsStore、surveyStore、research/track | 问卷按账号和同意周期校验。离线事件按用户分队列并带事件 ID 重试。 |
 | HTTP、鉴权和提示 | src/api/client、backend/app/api/deps、core/security、toastStore | Axios 设置令牌与错误提示，群面流另走 fetch。FastAPI 依赖检查令牌、撤销状态和管理员角色。 |
 | 面试及内容 | services 内的会话、评分、简历、题库、群面、测评等模块及 app/data | API 接收 schemas 中的模型。评分器生成结果，服务写入会话；浏览器支持部分离线计算。 |
-| 研究 | research/events、pipeline、derive、survey_engine、survey_answers、survey_responses、admin_stats | 从事件写入、派生字段到问卷与报表。题目版本与存储键集中于 research/keys。问卷持久写入由 survey_answers 管理，提交及副作用恢复由 survey_responses 协调。 |
+| 研究 | research/events、pipeline、derive、survey_engine、survey_answers、survey_responses、survey_retirement、admin_stats | 从事件写入、派生字段到问卷与报表。题目版本与存储键集中于 research/keys。survey_answers 管理持久答案，survey_responses 协调提交恢复，survey_retirement 清理已退出周期的投放数据。 |
 | 存储与可观测性 | core/mongo_client、redis_client、index_store、rate_limiter | Mongo 文档、Redis 缓存/索引/计数及本地 JSON 恢复各有语义。缓存遥测归 redis_client。 |
 | 配置与构建 | app/config.py、vite.config.js、src/config、content/tasks | 环境变量由后端设置与构建入口读取。静态任务由 scripts/build-tasks.mjs 生成。 |
 | 验证与运维 | package.json、scripts/run_backend_tests.py、.github/workflows/autoloop-ci.yml | Node 单测、分层 E2E、隔离临时目录中的 Python unittest、Autoloop 检查。 |
@@ -35,7 +35,7 @@
 | --- | --- |
 | 练习会话提交后的事件恢复 | 练习会话字段更新已使用版本校验。研究回访的流追加、持久事件保存和部分问卷阶段可通过回执恢复，浏览器与每日派生都能触发重放。追加确认窗口已过、复杂派生和其他问卷阶段的恢复、其他会话事件的迁移仍需验证。 |
 | 用户记录提交后的事件恢复 | 账号字段更新已迁移到统一的版本校验入口。研究同意、后测打开、邀请绑定及机构事件仍需验证持久提交后的发布恢复。 |
-| 退出周期的问卷清理 | 队列、配额、答案和提交证明已隔离同意周期。带提交标识的问卷在答卷或事件写入中断后可通过重试恢复。迟到请求重新创建已退出周期的投放状态需独立治理，恢复还需覆盖超出原事件追加窗口的待确认记录。 |
+| 研究事件追加窗口外的恢复 | 问卷提交在追加窗口内可补齐事件与队列操作，退出周期的投放数据由写入后的校验和每日维护清理。超出追加窗口且追加结果未知的待确认记录仍需验证可恢复证据。 |
 | 机构成员和授权恢复 | 同一机构的并发加入已有原子判定。机构成员与导师集合、分享同意及账号投影的故障恢复需核对。跨机构成员与导师的有效角色规则待确认后再调整。 |
 | 结构化面试追问 | 现有页面请求缺少题目索引，结构化题型也不在服务端开放题型内。待确认结构化追问应复用通用追问还是使用独立规则。 |
 | 研究复合资格 | E1、E2、E7 当前按通用 agent 前缀解释。修改会影响投放和样本分母，待研究口径确认。 |
@@ -379,3 +379,13 @@ CLI 使用应用的存储配置和派生服务返回的用户数。Redis 首次�
 回归覆盖答卷写入前失败、同标识并发重试、Redis 入流后 MongoDB 写入失败、队列恢复及同题替换后的恢复。真实 MongoDB 和 Redis 验证重试复用同一流条目，跳过计数和事件各保存一次。
 
 226 项后端测试、76 项前端单测、172 项分层检查、生产构建和 Chrome 冒烟通过，OpenAPI 对照一致。
+
+### 退出同意周期的投放清理
+
+受控交错复现了撤回清理完成后，迟到的投放、入队或事件重新写出旧周期文档。投放写入结束时依据持久账号记录再次核对周期。确认退出后清理旧队列、配额和临时状态，已失效的下发请求返回无同意状态。撤回的事件发布失败时也执行清理。运行时的临时字段直接写入 MongoDB，旧 Redis 字段仍可作为历史迁移来源。
+
+Redis 迁移先写账号记录，再检查投放数据的同意周期，迁移后再次校验。进程在写入后、复核前中止时，每日派生入口从 MongoDB 和遗留 Redis 键发现残留数据并补清理。清理依据明确的撤回记录或已切换的周期键。
+
+回归覆盖旧状态、队列和配额的迟到写入、撤回事件失败、遗留数据迁移及维护补扫。真实 MongoDB 和 Redis 冒烟在旧写入暂停时启动撤回和再次同意，随后恢复旧写入，核验旧文档清理和新周期的队列、状态与配额。
+
+231 项后端测试、76 项前端单测、172 项分层检查、生产构建和 Chrome 冒烟通过，OpenAPI 对照一致。

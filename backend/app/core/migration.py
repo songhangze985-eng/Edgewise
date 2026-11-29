@@ -21,7 +21,10 @@ from redis.asyncio import Redis
 
 from app.core.mongo_client import MongoDocumentStore, close_mongo, init_mongo, mongo_store
 from app.core.redis_client import NULL_SENTINEL, close_redis, init_redis
-from app.research.keys import consent_cycle_user_id, survey_answers_key
+from app.research.keys import (
+    consent_cycle_user_id, survey_answers_key, survey_transient_doc_key, survey_transient_redis_parts,
+)
+from app.research.survey_retirement import clear_retired_survey_scope, finish_survey_scope_write
 
 logger = logging.getLogger("edgewise.migration")
 
@@ -105,6 +108,36 @@ async def _import_missing_survey_fields(
     return imported
 
 
+async def _migrate_survey_transient(
+    redis: Redis, store: MongoDocumentStore, redis_key: str, storage_id: str, kind: str,
+) -> bool:
+    key = survey_transient_doc_key(storage_id, kind)
+    user_id = consent_cycle_user_id(storage_id)
+    doc_type = f"survey_{kind}"
+    if kind == "state":
+        raw_hash = await redis.hgetall(redis_key)
+        return await _import_missing_survey_fields(
+            store, key, user_id, doc_type, {field: _parse_json_or_raw(raw) for field, raw in raw_hash.items()},
+        )
+
+    pairs = await redis.zrange(redis_key, 0, -1, withscores=True)
+    if not pairs:
+        return False
+    payload = {
+        "_cache_key": key, "_collection": "surveys", "user_id": user_id,
+        "doc_type": doc_type, "items": {str(item_id): float(score) for item_id, score in pairs},
+    }
+    collection = store.collection("surveys")
+    if await collection.insert_if_absent(key, payload):
+        return True
+    # Once MongoDB versions these snapshots, legacy Redis is only a fallback.
+    version_field = "queue_version" if kind == "queue" else "offer_version"
+    result = await collection.update_one(
+        {"_id": key, version_field: None}, {"$set": payload}, upsert=False,
+    )
+    return bool(result["matched_count"])
+
+
 async def _scan_all_keys(redis: Redis) -> list[str]:
     if hasattr(redis, "scan"):
         keys: list[str] = []
@@ -168,6 +201,8 @@ async def migrate_redis_to_mongo(
 
     keys = await _scan_all_keys(redis)
     stats["scanned_keys"] = len(keys)
+    # Import account records before evaluating whether their survey scopes are retired.
+    keys.sort(key=lambda key: survey_transient_redis_parts(key) is not None)
 
     for key in keys:
         try:
@@ -231,50 +266,13 @@ async def migrate_redis_to_mongo(
                     stats["migrated_indexes"] += 1
                 continue
 
-            if key.startswith("research:survey:") and key.endswith(":state") and hasattr(redis, "hgetall"):
-                storage_id = key[len("research:survey:") : -len(":state")]
-                user_id = consent_cycle_user_id(storage_id)
-                raw_hash = await redis.hgetall(key)
-                if raw_hash:
-                    imported = await _import_missing_survey_fields(
-                        target_store, f"survey:state:{storage_id}", user_id, "survey_state",
-                        {field: _parse_json_or_raw(raw) for field, raw in raw_hash.items()},
-                    )
-                    stats["migrated_surveys"] += int(imported)
-                continue
-
-            if key.startswith("research:survey:") and key.endswith(":queue") and hasattr(redis, "zrange"):
-                storage_id = key[len("research:survey:") : -len(":queue")]
-                pairs = await redis.zrange(key, 0, -1, withscores=True)
-                if pairs:
-                    queue_key = f"survey:queue:{storage_id}"
-                    collection = target_store.collection("surveys")
-                    payload = {
-                        "_cache_key": queue_key, "_collection": "surveys", "user_id": consent_cycle_user_id(storage_id),
-                        "doc_type": "survey_queue", "items": {str(item_id): float(score) for item_id, score in pairs},
-                    }
-                    if await collection.insert_if_absent(queue_key, payload):
-                        stats["migrated_surveys"] += 1
-                    else:
-                        updated = await collection.update_one(
-                            {"_id": queue_key, "queue_version": None}, {"$set": payload}, upsert=False,
-                        )
-                        stats["migrated_surveys"] += int(bool(updated["matched_count"]))
-                continue
-
-            if key.startswith("research:survey:") and key.endswith(":shown") and hasattr(redis, "zrange"):
-                storage_id = key[len("research:survey:") : -len(":shown")]
-                pairs = await redis.zrange(key, 0, -1, withscores=True)
-                if pairs:
-                    await target_store.upsert_by_cache_key(
-                        f"survey:shown:{storage_id}",
-                        {
-                            "user_id": consent_cycle_user_id(storage_id),
-                            "doc_type": "survey_shown",
-                            "items": {str(pid): float(score) for pid, score in pairs},
-                        },
-                    )
-                    stats["migrated_surveys"] += 1
+            transient = survey_transient_redis_parts(key)
+            if transient:
+                storage_id, kind = transient
+                if not await clear_retired_survey_scope(redis, storage_id, store=target_store):
+                    async with finish_survey_scope_write(redis, storage_id, store=target_store):
+                        imported = await _migrate_survey_transient(redis, target_store, key, storage_id, kind)
+                        stats["migrated_surveys"] += int(imported)
                 continue
 
             if key.startswith("research:survey:") and hasattr(redis, "hgetall"):

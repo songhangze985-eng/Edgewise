@@ -351,8 +351,10 @@ async def check_survey_cycle_withdrawal(redis):
     from app.core.mongo_client import mongo_store
     from app.core.redis_client import set_json
     from app.models.schemas import ResearchConsentUpdate
+    from app.research.keys import survey_state_key
     from app.research.survey_engine import enqueue_trigger, get_pending_survey_items, get_survey_state, handle_survey_trigger_event
     from app.services import research_service
+    from app.services.research_survey_service import run_daily_derive
 
     user = SimpleNamespace(id="survey-cycle-smoke")
     await set_json(redis, f"user:{user.id}", {
@@ -363,31 +365,57 @@ async def check_survey_cycle_withdrawal(redis):
     assert (await get_pending_survey_items(redis, user.id))["items"]
     cleanup = research_service.clear_survey_on_withdraw
     started, release = asyncio.Event(), asyncio.Event()
+    writing, resume = asyncio.Event(), asyncio.Event()
+    surveys = mongo_store.collection("surveys")
+    update = surveys.update_one
+    old_state = f"survey:state:{user.id}"
 
     async def delayed_cleanup(*args):
         started.set()
         await release.wait()
         await cleanup(*args)
 
-    with patch.object(research_service, "clear_survey_on_withdraw", side_effect=delayed_cleanup):
-        withdrawal = asyncio.create_task(
-            research_service.set_research_consent(redis, user, ResearchConsentUpdate(accepted=False)),
-        )
+    async def delayed_state_write(query, *args, **kwargs):
+        if query.get("_id") == old_state:
+            writing.set()
+            await resume.wait()
+        return await update(query, *args, **kwargs)
+
+    with patch.object(surveys, "update_one", side_effect=delayed_state_write):
+        late_state = asyncio.create_task(handle_survey_trigger_event(redis, user.id, "agent.message.user"))
         try:
-            await asyncio.wait_for(started.wait(), 5)
-            accepted = await research_service.set_research_consent(redis, user, ResearchConsentUpdate(accepted=True))
-            await handle_survey_trigger_event(redis, user.id, "agent.message.user")
-            for _ in range(2):
-                offered = await get_pending_survey_items(redis, user.id)
-                assert [item["id"] for item in offered["items"]] == ["A1", "A2", "A3"]
-                assert offered["answer_context"]["consent_accepted_at"] == accepted.accepted_at
+            await asyncio.wait_for(writing.wait(), 5)
+            with patch.object(research_service, "clear_survey_on_withdraw", side_effect=delayed_cleanup):
+                withdrawal = asyncio.create_task(
+                    research_service.set_research_consent(redis, user, ResearchConsentUpdate(accepted=False)),
+                )
+                try:
+                    await asyncio.wait_for(started.wait(), 5)
+                    accepted = await research_service.set_research_consent(redis, user, ResearchConsentUpdate(accepted=True))
+                    await handle_survey_trigger_event(redis, user.id, "agent.message.user")
+                    for _ in range(2):
+                        offered = await get_pending_survey_items(redis, user.id)
+                        assert [item["id"] for item in offered["items"]] == ["A1", "A2", "A3"]
+                        assert offered["answer_context"]["consent_accepted_at"] == accepted.accepted_at
+                finally:
+                    release.set()
+                    await withdrawal
         finally:
-            release.set()
-            await withdrawal
+            resume.set()
+            await late_state
+    assert await mongo_store.find_by_cache_key(old_state) is None
     assert await mongo_store.find_by_cache_key(f"survey:queue:{user.id}") is None
+
+    # Model a process stopping after it writes and before its scope check.
+    old_quota = f"survey:shown:{user.id}"
+    await mongo_store.upsert_by_cache_key(old_quota, {"doc_type": "survey_shown", "user_id": user.id, "offer_times": [1]})
+    await redis.hset(survey_state_key(user.id), "agent_used", "false")
+    await run_daily_derive(redis, user.id)
+    assert await mongo_store.find_by_cache_key(old_quota) is None
+    assert not await redis.exists(survey_state_key(user.id))
     assert (await get_survey_state(redis, user.id))["agent_used"] is True
     assert (await get_pending_survey_items(redis, user.id))["blocked_reason"] == "rate_limit"
-    print("PASS: late withdrawal cleanup preserved the new consent cycle's survey queue and quota")
+    print("PASS: late writes and maintenance cleared retired survey data while preserving the active cycle")
 
 
 async def check_survey_answer_cycle(redis):
