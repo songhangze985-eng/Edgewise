@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import PageBar from '../../components/ui/PageBar'
 import {
-  completeSession,
   getSession,
   patchSessionMetadata,
   scoreInterviewAnswer,
@@ -20,6 +19,7 @@ import {
 } from './speechMetrics'
 import { aggregatePresenceSummary } from './presenceMetrics'
 import useSettingsStore from '../../stores/settingsStore'
+import useAuthStore from '../../stores/authStore'
 import useSessionStore from '../../stores/sessionStore'
 import { showToast } from '../../stores/toastStore'
 import { trackResearchEvent } from '../../research/track'
@@ -73,7 +73,8 @@ function transcriptFromSession(sessionSnap) {
 export default function OneWayRoom() {
   const { id: sessionId } = useParams()
   const navigate = useNavigate()
-  const refresh = useSessionStore((s) => s.refresh)
+  const completePractice = useSessionStore((s) => s.completePractice)
+  const token = useAuthStore((s) => s.accessToken)
 
   const [session, setSession] = useState(null)
   const [loadError, setLoadError] = useState('')
@@ -475,7 +476,7 @@ export default function OneWayRoom() {
     }
     const durationMinutes = Math.max(1, Math.floor(elapsed / 60))
     try {
-      await completeSession(
+      const completed = await completePractice(
         sessionId,
         {
           score,
@@ -490,9 +491,9 @@ export default function OneWayRoom() {
             score_status: scored.score_status,
           },
         },
-        { skipErrorToast: true },
+        token,
       )
-      await refresh()
+      if (!completed) return
       trackResearchEvent('oneway.completed', {
         session_id: sessionId,
         question_count: formalQuestions.length,

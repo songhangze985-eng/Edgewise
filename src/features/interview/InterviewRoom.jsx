@@ -3,7 +3,6 @@ import { useNavigate, useParams } from 'react-router-dom'
 import useSessionStore from '../../stores/sessionStore'
 import {
   getSession,
-  completeSession,
   patchSessionMetadata,
   postQuestionAttempt,
   postQuestionFollowup,
@@ -27,7 +26,7 @@ import useAnswerSpeechCapture from '../../hooks/useAnswerSpeechCapture'
 import useTTS from '../../hooks/useTTS'
 import { aggregateDeliverySummary, computeDeliveryMetrics, computeCpm } from './speechMetrics'
 import useSettingsStore from '../../stores/settingsStore'
-import useAuthStore from '../../stores/authStore'
+import useAuthStore, { ownsSession } from '../../stores/authStore'
 import { useArmPolicy } from '../../config/experiment'
 import { getArmForcedTtsEnabled } from '../../config/tts'
 import DemoPanel from '../../components/RevisionPanel/DemoPanel'
@@ -135,7 +134,8 @@ function isHighPressureDifficulty(sessionMeta) {
 export default function InterviewRoom() {
   const navigate = useNavigate()
   const { id: sessionId } = useParams()
-  const refresh = useSessionStore((s) => s.refresh)
+  const completePractice = useSessionStore((s) => s.completePractice)
+  const token = useAuthStore((s) => s.accessToken)
   const [sessionMeta, setSessionMeta] = useState(null)
   const [questions, setQuestions] = useState([])
   const [questionsLoading, setQuestionsLoading] = useState(true)
@@ -629,7 +629,7 @@ export default function InterviewRoom() {
     if (!sessionId || sessionId === 'new') return
     const durationMinutes = Math.max(1, Math.floor(elapsed / 60))
     try {
-      await completeSession(
+      await completePractice(
         sessionId,
         {
           score,
@@ -639,9 +639,8 @@ export default function InterviewRoom() {
           transcript,
           metadata: extraMetadata,
         },
-        { skipErrorToast: true },
+        token,
       )
-      await refresh()
     } catch (err) {
       showToast(getErrorMessage(err, '保存面试结果失败'), 'error')
     }
@@ -695,9 +694,9 @@ export default function InterviewRoom() {
     setFinished(true)
     setShowRoundTransition(false)
     persistScore(score, dimensions, transcriptSnapshot, extraMetadata).then(() => {
-      setShowResearchFollowup(true)
+      if (ownsSession(token)) setShowResearchFollowup(true)
     })
-  }, [elapsed, sessionId, refresh])
+  }, [completePractice, elapsed, sessionId, token])
 
   const finishRoundOrInterview = useCallback(
     (baseMessages) => {
@@ -1453,6 +1452,7 @@ export default function InterviewRoom() {
               adaptability: 0,
             }
             persistScore(0, dimensions, messagesRef.current).then(() => {
+              if (!ownsSession(token)) return
               setShowResearchFollowup(false)
               showToast('示范观看已完成', 'success')
               const linked = sessionMeta?.metadata?.task_continuity === 'linked'
@@ -1469,7 +1469,7 @@ export default function InterviewRoom() {
       })
     }, 1000)
     return () => clearInterval(tick)
-  }, [demoMode, navigate, sessionMeta])
+  }, [demoMode, navigate, sessionMeta, token])
 
   const handleSend = () => {
     if (isSpeaking) stopTts()

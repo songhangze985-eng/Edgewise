@@ -91,3 +91,39 @@ test('account changes clear practice history and isolate pending reads and write
   assert.ok(requests.some(([url, owner]) => url === '/interview/sessions' && owner === 'Bearer alice'))
   assert.ok(!requests.some(([url]) => url.endsWith('/complete')))
 })
+
+test('practice completion belongs to its originating account and survives a history read failure', async t => {
+  const { server, api, signIn } = await setup(t)
+  const { default: sessions } = await server.ssrLoadModule('/src/stores/sessionStore.js')
+  const { completePractice } = sessions.getState()
+  signIn('alice')
+  const payload = { score: null, transcript: [], metadata: { mode: 'one_way' } }
+  let completions = 0
+  let release
+  let started
+  const pending = new Promise(resolve => { started = resolve })
+  api.defaults.adapter = async config => {
+    if (config.url.endsWith('/complete')) {
+      completions++
+      assert.equal(config.headers.Authorization, 'Bearer alice')
+      assert.deepEqual(JSON.parse(config.data), payload)
+      if (completions === 2) {
+        await new Promise(resolve => {
+          release = resolve
+          started()
+        })
+      }
+      return { config, status: 200, data: { id: 'saved' } }
+    }
+    throw new Error('History is unavailable')
+  }
+
+  assert.equal((await completePractice('practice', payload, 'alice')).id, 'saved')
+  const save = completePractice('practice', payload, 'alice')
+  await pending
+  signIn('bob')
+  release()
+  assert.equal(await save, null)
+  assert.equal(await completePractice('practice', payload, 'alice'), null)
+  assert.equal(completions, 2)
+})

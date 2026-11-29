@@ -1,12 +1,13 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import PageBar from '../../components/ui/PageBar'
-import { completeSession, getSession } from '../../api/interview'
+import { getSession } from '../../api/interview'
 import { postCaseClarify, postCaseStep } from '../../api/case'
 import { getErrorMessage } from '../../api/client'
 import { showToast } from '../../stores/toastStore'
 import { trackResearchEvent } from '../../research/track'
 import { computeWeightedRoundScore } from '../../utils/interviewRounds'
+import useAuthStore from '../../stores/authStore'
 import useSessionStore from '../../stores/sessionStore'
 import styles from './CaseRoom.module.css'
 
@@ -26,7 +27,8 @@ function activeQuestion(session, roundIndex) {
 export default function CaseRoom() {
   const { sessionId } = useParams()
   const navigate = useNavigate()
-  const refresh = useSessionStore((s) => s.refresh)
+  const completePractice = useSessionStore((s) => s.completePractice)
+  const token = useAuthStore((s) => s.accessToken)
 
   const [session, setSession] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -148,15 +150,15 @@ export default function CaseRoom() {
     try {
       const snap = session
       const score = computeWeightedRoundScore(snap?.rounds || [])
-      await completeSession(sessionId, {
+      const completed = await completePractice(sessionId, {
         score: score ?? undefined,
         duration_minutes: Math.max(1, Math.round((snap?.metadata?.elapsed_sec || 600) / 60)),
         metadata: {
           mode: snap?.metadata?.mode || 'case',
           dimensions: {},
         },
-      })
-      await refresh()
+      }, token)
+      if (!completed) return
       navigate(`/analytics/session/${sessionId}`)
     } catch (err) {
       showToast(getErrorMessage(err, '结束练习失败'), 'error')

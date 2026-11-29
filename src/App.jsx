@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from 'react'
+import { Fragment, lazy, Suspense, useEffect } from 'react'
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import Layout from './components/Layout/Layout'
 import Login from './features/auth/Login'
@@ -65,6 +65,7 @@ const LoadingFallback = (
 
 function ProtectedRoute({ children }) {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
+  const accessToken = useAuthStore((s) => s.accessToken)
   const location = useLocation()
   if (!isAuthenticated) {
     const returnTo = `${location.pathname}${location.search}${location.hash}`
@@ -74,7 +75,7 @@ function ProtectedRoute({ children }) {
         : '/login'
     return <Navigate to={loginTo} replace />
   }
-  return children
+  return <Fragment key={accessToken}>{children}</Fragment>
 }
 
 function AdminRoute({ children }) {

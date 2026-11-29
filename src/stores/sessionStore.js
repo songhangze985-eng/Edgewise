@@ -102,6 +102,21 @@ const useSessionStore = create((set, get) => ({
     }
   },
 
+  async completePractice(id, payload, token) {
+    if (!token || !ownsSession(token)) return null
+    const config = { skipErrorToast: true, headers: { Authorization: `Bearer ${token}` } }
+    let completed
+    try {
+      completed = await interviewApi.completeSession(id, payload, config)
+    } catch (error) {
+      if (!ownsSession(token)) return null
+      throw error
+    }
+    if (!ownsSession(token)) return null
+    get().refresh().catch(() => {})
+    return completed
+  },
+
   async recordAndComplete({
     type = 'interview',
     topic,
@@ -135,7 +150,7 @@ const useSessionStore = create((set, get) => ({
       if (!ownsSession(token)) return null
       id = created.id
     }
-    const completed = await interviewApi.completeSession(
+    const completed = await get().completePractice(
       id,
       {
         score,
@@ -145,11 +160,9 @@ const useSessionStore = create((set, get) => ({
         transcript: transcript || undefined,
         metadata: Object.keys(mergedMetadata).length ? mergedMetadata : undefined,
       },
-      config,
+      token,
     )
-    if (!ownsSession(token)) return null
-    await get().refresh()
-    return ownsSession(token) ? mapSession(completed) : null
+    return completed ? mapSession(completed) : null
   },
 
   getRecentSessions(limit = 5) {

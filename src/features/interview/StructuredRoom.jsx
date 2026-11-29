@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import PageBar from '../../components/ui/PageBar'
 import {
-  completeSession,
   getSession,
   postQuestionFollowup,
   scoreInterviewAnswer,
@@ -13,6 +12,7 @@ import WeChatSpeechTip from '../../components/ui/WeChatSpeechTip'
 import useAnswerSpeechCapture from '../../hooks/useAnswerSpeechCapture'
 import useTTS from '../../hooks/useTTS'
 import useSettingsStore from '../../stores/settingsStore'
+import useAuthStore from '../../stores/authStore'
 import useSessionStore from '../../stores/sessionStore'
 import { showToast } from '../../stores/toastStore'
 import { trackResearchEvent } from '../../research/track'
@@ -42,7 +42,8 @@ function firstUnansweredIndex(questions) {
 export default function StructuredRoom() {
   const { id: sessionId } = useParams()
   const navigate = useNavigate()
-  const refresh = useSessionStore((s) => s.refresh)
+  const completePractice = useSessionStore((s) => s.completePractice)
+  const token = useAuthStore((s) => s.accessToken)
 
   const [session, setSession] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -160,7 +161,7 @@ export default function StructuredRoom() {
       let score = computeWeightedRoundScore(rounds)
       if (scored.score_status === 'insufficient') score = null
       try {
-        await completeSession(
+        const completed = await completePractice(
           sessionId,
           {
             score,
@@ -177,15 +178,15 @@ export default function StructuredRoom() {
               },
             },
           },
-          { skipErrorToast: true },
+          token,
         )
-        await refresh()
+        if (!completed) return
         navigate(`/analytics/report/${sessionId}`)
       } catch (err) {
         showToast(getErrorMessage(err, '保存结果失败'), 'error')
       }
     },
-    [elapsed, navigate, refresh, sessionId, structured.kind],
+    [completePractice, elapsed, navigate, sessionId, structured.kind, token],
   )
 
   useEffect(() => {

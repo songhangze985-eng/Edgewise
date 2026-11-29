@@ -18,10 +18,10 @@ import {
   postResumeScreener,
   postLgdFootprint,
   postHrPressureProbe,
-  completeSession,
 } from '../../api/interview'
 import { getErrorMessage } from '../../api/client'
 import useResumeStore from '../../stores/resumeStore'
+import useAuthStore from '../../stores/authStore'
 import useSessionStore from '../../stores/sessionStore'
 import useSurveyStore from '../../stores/surveyStore'
 import useSettingsStore from '../../stores/settingsStore'
@@ -151,7 +151,8 @@ function formatTime(seconds) {
 
 export default function PermadeathChallenge() {
   const navigate = useNavigate()
-  const refreshSessions = useSessionStore((s) => s.refresh)
+  const completePractice = useSessionStore((s) => s.completePractice)
+  const token = useAuthStore((s) => s.accessToken)
   const storedResumeParsed = useResumeStore((s) => s.parsedData)
   const storedResumeName = useResumeStore((s) => s.fileName)
   const ttsEnabled = useSettingsStore((s) => s.ttsEnabled)
@@ -336,7 +337,7 @@ export default function PermadeathChallenge() {
         leadership: byKey.lgd ?? byKey.hr_final ?? avgScore,
       }
       try {
-        await completeSession(
+        const completed = await completePractice(
           sessionId,
           {
             score: avgScore,
@@ -356,9 +357,9 @@ export default function PermadeathChallenge() {
               score_status: 'ok',
             },
           },
-          { skipErrorToast: true },
+          token,
         )
-        refreshSessions().catch(() => {})
+        if (!completed) return
         trackResearchEvent('interview.complete', {
           session_id: sessionId,
           mode: 'permadeath',
@@ -378,7 +379,8 @@ export default function PermadeathChallenge() {
       includeWrittenTest,
       businessRounds,
       difficultyTier.id,
-      refreshSessions,
+      completePractice,
+      token,
     ],
   )
 

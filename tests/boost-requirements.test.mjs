@@ -90,7 +90,7 @@ describe('Boost 6 User Requirements & Reviewer Fixes Verification', () => {
     assert.match(challengeJsx, /scoreInterviewAnswer/)
     assert.match(challengeJsx, /postQuestionFollowup/)
     assert.match(challengeJsx, /postNegotiationTurn/)
-    assert.match(challengeJsx, /completeSession/)
+    assert.match(challengeJsx, /await completePractice\(/)
     assert.match(challengeJsx, /requestLgdAgentTurn/)
     assert.match(challengeJsx, /scoreLgd/)
     assert.match(challengeJsx, /listJobs/)
