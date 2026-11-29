@@ -3,15 +3,22 @@ from __future__ import annotations
 import json
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from document_update_fixture import overlap_document_writes
 
 from app.api.v1.interview import (
     HrPressureProbeRequest,
     LgdFootprintRequest,
+    PostDeepDiveProbesRequest,
+    create_session_post_deep_dive_probes,
     ResumeScreenerRequest,
     create_session_hr_pressure_probe,
     record_session_lgd_footprint,
     run_session_resume_screener,
 )
+from app.core.mongo_client import LocalMongoCollection, mongo_store
+from app.services.session_service import patch_interview_session_metadata
 from app.services.recruiting_dossier_service import (
     RESUME_SCREENER_FIXED_PROMPT,
     SCREENER_ARCHITECTURE_ID,
@@ -40,6 +47,17 @@ class TestRecruitingDossierAndHrCrossStageInheritance(unittest.IsolatedAsyncioTe
         fake_redis.store[f"session:{session_id}"] = json.dumps(
             {"id": session_id, "user_id": user.id, "metadata": {"mode": "permadeath"}}
         )
+
+        async def publish(redis, key):
+            value = await mongo_store.find_by_cache_key(key)
+            await redis.set(key, json.dumps(value))
+
+        collection = patch.object(mongo_store, "collection", return_value=LocalMongoCollection("sessions"))
+        collection.start()
+        self.addCleanup(collection.stop)
+        cache = patch("app.services.session_access.refresh_json_cache", side_effect=publish)
+        cache.start()
+        self.addCleanup(cache.stop)
 
         # 1. Stage 0 Resume Release -> Fixed-Prompt AI Resume Screener persists dossier & checklist
         self.assertIn("core_project_tags", RESUME_SCREENER_FIXED_PROMPT)
@@ -115,6 +133,77 @@ class TestRecruitingDossierAndHrCrossStageInheritance(unittest.IsolatedAsyncioTe
         self.assertTrue(thorough["addressed_lgd"])
         self.assertTrue(thorough["addressed_resume"])
         self.assertGreater(thorough["consistency_score"], evasive["consistency_score"])
+
+
+class TestDiagnosticConcurrency(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.collection = LocalMongoCollection("sessions")
+        self.user = SimpleNamespace(id="owner", is_admin=False)
+        self.redis = AsyncMock()
+        self.key = "session:diagnostic"
+        self.record = {
+            "id": "diagnostic", "type": "interview", "user_id": self.user.id,
+            "status": "in_progress", "metadata": {"candidate_dossier": {"project": "old"}},
+            "date": "2026-01-01", "time": "10:00", "created_at": "2026-01-01T10:00:00Z",
+            "updated_at": "2026-01-01T10:00:00Z",
+        }
+        values = {self.key: json.dumps(self.record)}
+        self.redis.get.side_effect = values.get
+        collection = patch.object(mongo_store, "collection", return_value=self.collection)
+        collection.start()
+        self.addCleanup(collection.stop)
+        publisher = patch("app.services.session_access.refresh_json_cache", new_callable=AsyncMock)
+        publisher.start()
+        self.addCleanup(publisher.stop)
+        await mongo_store.upsert_by_cache_key(self.key, self.record)
+
+    async def test_dossier_write_rebases_without_repeating_the_model(self):
+        def screen():
+            return run_session_resume_screener("diagnostic", ResumeScreenerRequest(), self.user, self.redis)
+
+        def patch_metadata():
+            return patch_interview_session_metadata(self.redis, "diagnostic", self.user, {"other_writer": True})
+
+        with patch("app.api.v1.interview.run_resume_screener_agent", return_value={"project": "new"}) as generate:
+            output = await overlap_document_writes(self.collection, screen, patch_metadata)
+        self.assertEqual(output, {"project": "new"})
+        generate.assert_called_once()
+        saved = await mongo_store.find_by_cache_key(self.key)
+        self.assertEqual(saved["metadata"], {"candidate_dossier": {"project": "new"}, "other_writer": True})
+
+    async def test_footprint_opening_reads_the_dossier_from_the_committed_revision(self):
+        def footprint():
+            return record_session_lgd_footprint("diagnostic", LgdFootprintRequest(), self.user, self.redis)
+
+        def update_dossier():
+            return patch_interview_session_metadata(
+                self.redis, "diagnostic", self.user, {"candidate_dossier": {"project": "latest"}},
+            )
+
+        with patch("app.api.v1.interview.build_hr_cross_stage_opening",
+                   side_effect=lambda **kwargs: kwargs["dossier"]["project"]):
+            output = await overlap_document_writes(self.collection, footprint, update_dossier)
+        self.assertEqual(output["hr_opening"], "latest")
+
+    async def test_deep_dive_preserves_new_metadata_and_supports_missing_session(self):
+        def probe():
+            return create_session_post_deep_dive_probes(
+                "diagnostic", PostDeepDiveProbesRequest(), self.user, self.redis,
+            )
+
+        def patch_metadata():
+            return patch_interview_session_metadata(self.redis, "diagnostic", self.user, {"other_writer": True})
+
+        probes = await overlap_document_writes(self.collection, probe, patch_metadata)
+        saved = (await mongo_store.find_by_cache_key(self.key))["metadata"]
+        self.assertTrue(saved["other_writer"])
+        self.assertTrue(saved["handoff_probes_triggered"])
+        self.assertEqual(probes, saved["context_handoff"])
+        fallback = await create_session_post_deep_dive_probes(
+            "missing", PostDeepDiveProbesRequest(), self.user, self.redis,
+        )
+        self.assertIsInstance(fallback, dict)
+        self.assertIsNone(await mongo_store.find_by_cache_key("session:missing"))
 
 
 if __name__ == "__main__":

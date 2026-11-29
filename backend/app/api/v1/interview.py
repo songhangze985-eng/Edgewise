@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 
 from app.api.deps import get_current_user, get_redis
-from app.core.redis_client import get_json, set_json
+from app.core.redis_client import get_json
 from app.models.schemas import (
     InterviewAnswerScoreRequest,
     InterviewSessionComplete,
@@ -22,7 +22,7 @@ from app.models.schemas import (
     SessionResponse,
     UserInDB,
 )
-from app.services.session_access import find_accessible_session, require_accessible_session
+from app.services.session_access import find_accessible_session, require_accessible_session, update_session_if_present
 from app.services.followup_service import handle_question_followup
 from app.services.recruiting_dossier_service import (
     analyze_lgd_footprint_for_hr,
@@ -280,10 +280,10 @@ async def run_session_resume_screener(
         model_override=payload.model,
     )
     if raw_session is not None:
-        meta = dict(raw_session.get("metadata") or {})
-        meta["candidate_dossier"] = dossier
-        raw_session["metadata"] = meta
-        await set_json(redis, f"session:{session_id}", raw_session)
+        def apply(session):
+            session["metadata"] = {**(session.get("metadata") or {}), "candidate_dossier": dossier}
+
+        await update_session_if_present(redis, session_id, current_user, apply, forbidden_detail="Forbidden")
     return dossier
 
 
@@ -294,27 +294,22 @@ async def record_session_lgd_footprint(
     current_user: UserInDB = Depends(get_current_user),
     redis: Redis = Depends(get_redis),
 ) -> dict[str, Any]:
-    raw_session = await find_accessible_session(redis, session_id, current_user, forbidden_detail="Forbidden")
-    dossier = None
-    if raw_session is not None:
-        dossier = (raw_session.get("metadata") or {}).get("candidate_dossier")
-
     footprint = analyze_lgd_footprint_for_hr(
         payload.lgd_transcript,
         lgd_score=payload.lgd_score,
     )
+    def apply(session):
+        session["metadata"] = {**(session.get("metadata") or {}), "lgd_footprint": footprint}
+
+    updated = await update_session_if_present(redis, session_id, current_user, apply, forbidden_detail="Forbidden")
+    metadata = (updated[0].get("metadata") or {}) if updated is not None else {}
     hr_opening = build_hr_cross_stage_opening(
         position=payload.position,
         init_offer_k=payload.init_offer_k,
-        dossier=dossier,
+        dossier=metadata.get("candidate_dossier"),
         lgd_footprint=footprint,
         pressure_mode=payload.pressure_mode,
     )
-    if raw_session is not None:
-        meta = dict(raw_session.get("metadata") or {})
-        meta["lgd_footprint"] = footprint
-        raw_session["metadata"] = meta
-        await set_json(redis, f"session:{session_id}", raw_session)
     return {
         "lgd_footprint": footprint,
         "hr_opening": hr_opening,
@@ -392,41 +387,40 @@ async def create_session_post_deep_dive_probes(
         generate_post_deep_dive_handoff_probes,
     )
 
-    raw_session = await find_accessible_session(redis, session_id, current_user, forbidden_detail="Forbidden")
-    session_meta: dict[str, Any] = {}
-    if raw_session is not None:
-        session_meta = dict(raw_session.get("metadata") or {})
-
-    existing_handoff = session_meta.get("context_handoff") or {}
-    saved_lgd_report = (
-        payload.lgd_report_json
-        or existing_handoff.get("lgd_report_json")
-        or session_meta.get("lgd_report")
-        or await get_json(redis, f"lgd_report:{current_user.id}")
-        or build_lgd_report_json([])
-    )
-    resume_id = session_meta.get("resume_id")
-    resume_record = await get_json(redis, f"resume:{resume_id}") if resume_id else None
-    resume_json = (
-        payload.resume_json
-        or existing_handoff.get("resume_json")
-        or build_resume_handoff_json(
-            resume_record,
-            position=payload.position or raw_session.get("position") if raw_session else payload.position,
-            dossier=session_meta.get("candidate_dossier"),
+    async def build(session):
+        session_meta = dict((session or {}).get("metadata") or {})
+        existing_handoff = session_meta.get("context_handoff") or {}
+        saved_lgd_report = (
+            payload.lgd_report_json
+            or existing_handoff.get("lgd_report_json")
+            or session_meta.get("lgd_report")
+            or await get_json(redis, f"lgd_report:{current_user.id}")
+            or build_lgd_report_json([])
         )
-    )
+        resume_id = session_meta.get("resume_id")
+        resume_record = await get_json(redis, f"resume:{resume_id}") if resume_id else None
+        resume_json = (
+            payload.resume_json
+            or existing_handoff.get("resume_json")
+            or build_resume_handoff_json(
+                resume_record,
+                position=(payload.position or session.get("position")) if session is not None else payload.position,
+                dossier=session_meta.get("candidate_dossier"),
+            )
+        )
 
-    probes_bundle = generate_post_deep_dive_handoff_probes(
-        candidate_answer=payload.candidate_answer,
-        resume_json=resume_json,
-        lgd_report_json=saved_lgd_report,
-    )
-    if raw_session is not None:
-        session_meta["context_handoff"] = probes_bundle
-        session_meta["handoff_probes_triggered"] = True
-        raw_session["metadata"] = session_meta
-        await set_json(redis, f"session:{session_id}", raw_session)
-    return probes_bundle
+        probes_bundle = generate_post_deep_dive_handoff_probes(
+            candidate_answer=payload.candidate_answer,
+            resume_json=resume_json,
+            lgd_report_json=saved_lgd_report,
+        )
+        if session is not None:
+            session_meta["context_handoff"] = probes_bundle
+            session_meta["handoff_probes_triggered"] = True
+            session["metadata"] = session_meta
+        return probes_bundle
+
+    updated = await update_session_if_present(redis, session_id, current_user, build, forbidden_detail="Forbidden")
+    return updated[1] if updated is not None else await build(None)
 
 

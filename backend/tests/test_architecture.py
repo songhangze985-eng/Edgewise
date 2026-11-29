@@ -37,3 +37,11 @@ class TestArchitecture(unittest.TestCase):
 
         resolved = {module: edges.intersection(graph) for module, edges in graph.items()}
         graphlib.TopologicalSorter(resolved).prepare()
+
+    def test_interview_routes_do_not_write_documents_directly(self):
+        source = Path(__file__).resolve().parents[1] / "app/api/v1/interview.py"
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom) and node.module == "app.core.redis_client":
+                self.assertNotIn("set_json", {alias.name for alias in node.names}, f"{source}:{node.lineno}")
+            if isinstance(node, ast.Attribute):
+                self.assertNotEqual(node.attr, "set_json", f"{source}:{node.lineno}")

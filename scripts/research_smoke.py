@@ -217,6 +217,28 @@ async def check_interview_followup(port, token):
     print("PASS: concurrent follow-up requests shared one prompt and rejected the wrong layer")
 
 
+async def check_diagnostic_metadata(port, token):
+    root = "/api/v1/interview/sessions"
+    started = request(port, root, {"metadata": {"taxonomy_mode": "60_40_blueprint"}}, token)
+    room = f"{root}/{started['id']}"
+    footprint, probes, _ = await asyncio.gather(
+        asyncio.to_thread(request, port, f"{room}/lgd-footprint", {
+            "lgd_score": 83, "lgd_transcript": [
+                {"role": "user", "text": "我建议桥接两方方案，保留共同目标。"},
+            ],
+        }, token),
+        asyncio.to_thread(request, port, f"{room}/post-deep-dive-probes", {}, token),
+        asyncio.to_thread(request, port, f"{room}/metadata", {
+            "metadata": {"smoke_tag": "kept"},
+        }, token, method="PATCH"),
+    )
+    meta = request(port, room, token=token)["metadata"]
+    assert meta["smoke_tag"] == "kept"
+    assert meta["lgd_footprint"] == footprint["lgd_footprint"]
+    assert meta["context_handoff"] == probes and meta["handoff_probes_triggered"]
+    print("PASS: concurrent diagnostic writes preserved all session metadata")
+
+
 def download_event_rows(port, token):
     req = Request(f"http://127.0.0.1:{port}/api/v1/research/export/events",
                   headers={"Authorization": f"Bearer {token}"})
@@ -394,6 +416,7 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
             asyncio.run(check_interview_answer_concurrency(api_port, practice_token))
             asyncio.run(check_interview_revision(api_port, practice_token))
             asyncio.run(check_interview_followup(api_port, practice_token))
+            asyncio.run(check_diagnostic_metadata(api_port, practice_token))
         result = request(api_port, base + "/research/events", {"events": [{"event": "feedback.view"}]}, token)
         assert result["accepted"] == 0 and result["outcomes"][0]["reason"] == "consent_required", result
         try:

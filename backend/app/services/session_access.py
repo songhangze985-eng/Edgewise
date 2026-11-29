@@ -37,10 +37,10 @@ async def require_accessible_session(
     return session
 
 
-async def update_accessible_session(
+async def update_session_if_present(
     redis: Redis, session_id: str, user: UserInDB, change: DocumentChange[_ChangeResult],
     *, forbidden_detail: str = "You do not have access to this session",
-) -> tuple[dict[str, Any], _ChangeResult]:
+) -> tuple[dict[str, Any], _ChangeResult] | None:
     def apply(session):
         _check_session_owner(session, user, forbidden_detail=forbidden_detail)
         return change(session)
@@ -51,8 +51,18 @@ async def update_accessible_session(
     except DocumentUpdateConflict:
         raise HTTPException(status_code=409, detail="Session is being updated") from None
     if updated is None:
-        raise HTTPException(status_code=404, detail="Session not found")
+        return None
     session, result, changed = updated
     if changed:
         await refresh_json_cache(redis, key)
     return session, result
+
+
+async def update_accessible_session(
+    redis: Redis, session_id: str, user: UserInDB, change: DocumentChange[_ChangeResult],
+    *, forbidden_detail: str = "You do not have access to this session",
+) -> tuple[dict[str, Any], _ChangeResult]:
+    updated = await update_session_if_present(redis, session_id, user, change, forbidden_detail=forbidden_detail)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return updated
