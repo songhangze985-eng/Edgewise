@@ -7,23 +7,14 @@ from typing import Any
 from redis.asyncio import Redis
 
 from app.core.index_store import get_all_user_ids
-from app.core.mongo_client import mongo_store
 from app.core.redis_client import get_durable_json
 from app.research.admin_stats.filters import StatsFilters, row_matches_filters
 from app.research.admin_stats.privacy import user_hash
 from app.research.events import current_cycle_posttest_dates, event_times_in_consent_cycle, read_event_stream, user_has_research_consent
 from app.research.derive import get_report_auto_fields
-from app.research.keys import (
-    RULE_VERSION,
-    SURVEY_ITEMS_VERSION,
-    auto_hash_key,
-    auto_meta_key,
-    survey_hash_key,
-    survey_queue_key,
-    survey_shown_key,
-)
+from app.research.keys import RULE_VERSION, SURVEY_ITEMS_VERSION
 from app.research.survey_answers import get_survey_answers
-from app.research.survey_engine import get_survey_state, load_survey_items, survey_condition_matches
+from app.research.survey_engine import get_survey_state, load_survey_items
 
 
 TRIGGER_ROWS = [
@@ -39,23 +30,11 @@ TRIGGER_ROWS = [
 ]
 
 
-def _parse_json_val(raw: Any) -> Any:
-    if raw is None:
-        return None
-    if isinstance(raw, (dict, list, int, float, bool)):
-        return raw
-    try:
-        return json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
-        return raw
-
-
 async def load_cohort(redis: Redis, filters: StatsFilters) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     user_ids = await get_all_user_ids(redis)
     items_by_trigger: dict[str, list[str]] = {}
     for item in load_survey_items():
         items_by_trigger.setdefault(item.get("trigger", ""), []).append(item["id"])
-    item_defs = {item["id"]: item for item in load_survey_items()}
 
     rows: list[dict[str, Any]] = []
     consented_total = 0
@@ -112,7 +91,6 @@ async def load_cohort(redis: Redis, filters: StatsFilters) -> tuple[list[dict[st
         "consented_total": consented_total,
         "filtered_n": len(rows),
         "trigger_item_map": items_by_trigger,
-        "item_defs": item_defs,
     }
     return rows, meta
 
@@ -199,49 +177,6 @@ def summarize_event_identifiers(timeline: list[dict[str, Any]]) -> dict[str, int
         "repeated_id_groups": len(repeated),
         "conflicting_id_groups": sum(len(set(items)) > 1 for items in repeated),
         "event_limit": 500,
-    }
-
-
-async def trigger_stats_for_user(
-    redis: Redis,
-    user_id: str,
-    trigger: str,
-    item_ids: list[str],
-    item_defs: dict[str, Any],
-    auto: dict[str, Any],
-    state: dict[str, Any],
-) -> dict[str, int]:
-    eligible = 1
-    for item_id in item_ids:
-        definition = item_defs.get(item_id)
-        if definition and not survey_condition_matches(definition.get("condition"), auto, state):
-            eligible = 0
-            break
-    queued = await redis.zscore(survey_queue_key(user_id), item_ids[0]) if item_ids else None
-    triggered = 1 if queued is not None else 0
-    shown = int(await redis.zcard(survey_shown_key(user_id))) > 0
-    answered = skipped = declined = 0
-    for item_id in item_ids:
-        rec = await redis.hget(survey_hash_key(user_id), item_id)
-        if not rec:
-            continue
-        parsed = _parse_json_val(rec)
-        if not isinstance(parsed, dict):
-            continue
-        status = parsed.get("status")
-        if status == "answered":
-            answered += 1
-        elif status == "declined":
-            declined += 1
-        elif status in ("skipped", "no_response"):
-            skipped += 1
-    return {
-        "eligible": eligible,
-        "triggered": triggered if eligible else 0,
-        "shown": 1 if shown and eligible else 0,
-        "answered": answered,
-        "skipped": skipped,
-        "declined": declined,
     }
 
 
