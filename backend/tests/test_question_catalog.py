@@ -1,9 +1,11 @@
 import asyncio
+import json
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from redis.asyncio import Redis
@@ -145,3 +147,44 @@ class TestQuestionCatalog(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 await early
         self.assertEqual((await get_json(self.redis, key))["score"], 90)
+
+    async def test_transient_cache_publication_failure_retries_only_the_cache(self):
+        from app.core.mongo_client import mongo_store
+        from app.services.session_access import update_accessible_session
+
+        key = "session:projection-unavailable"
+        await set_json(self.redis, key, {"id": "projection-unavailable", "user_id": "owner", "score": 20})
+        author = SimpleNamespace(id="owner", is_admin=False)
+        failures = get_cache_telemetry()["refresh_failures"]
+        publish = self.redis.pipeline()
+        after_error = self.redis.pipeline()
+
+        def change(row):
+            row["score"] += 70
+
+        with (
+            patch.object(self.redis, "pipeline", side_effect=[publish, after_error]),
+            patch.object(publish, "execute", side_effect=RedisConnectionError("publication interrupted")),
+        ):
+            committed, _ = await update_accessible_session(self.redis, "projection-unavailable", author, change)
+
+        self.assertEqual(get_cache_telemetry()["refresh_failures"], failures + 1)
+        self.assertEqual(committed["score"], 90)
+        self.assertEqual((await mongo_store.find_by_cache_key(key))["score"], 90)
+        self.assertEqual(json.loads(await self.redis.get(key))["score"], 90)
+
+    async def test_unavailable_cache_reports_failure_with_the_durable_change_intact(self):
+        from app.core.mongo_client import mongo_store
+        from app.services.session_access import update_accessible_session
+
+        key = "session:projection-offline"
+        await set_json(self.redis, key, {"id": "projection-offline", "user_id": "owner", "score": 20})
+        author = SimpleNamespace(id="owner", is_admin=False)
+
+        with patch.object(self.redis, "pipeline", side_effect=RedisConnectionError("cache offline")) as publish:
+            with self.assertRaisesRegex(RedisConnectionError, "cache offline"):
+                await update_accessible_session(
+                    self.redis, "projection-offline", author, lambda row: row.update(score=90),
+                )
+        self.assertEqual(publish.call_count, 2)
+        self.assertEqual((await mongo_store.find_by_cache_key(key))["score"], 90)

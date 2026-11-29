@@ -21,6 +21,8 @@ import random
 from typing import Any
 
 from redis.asyncio import Redis, from_url
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 from redis.exceptions import WatchError
 
 from app.config import settings
@@ -42,6 +44,7 @@ _CACHE_TELEMETRY: dict[str, int] = {
     "lazy_read_repairs": 0,
     "writes": 0,
     "invalidations": 0,
+    "refresh_failures": 0,
 }
 
 # Track keys verified to exist in MongoDB in this worker process to keep Redis-hit latency zero-overhead
@@ -109,9 +112,10 @@ async def set_json(redis: Redis, key: str, data: dict[str, Any], ex: int | None 
 
 async def refresh_json_cache(redis: Redis, key: str) -> None:
     """Publish the current durable value without replacing another publisher's result."""
-    async with redis.pipeline() as transaction:
-        for _ in range(8):
-            try:
+    retried_connection = False
+    for _ in range(8):
+        try:
+            async with redis.pipeline() as transaction:
                 await transaction.watch(key)
                 doc = await mongo_store.find_by_cache_key(key)
                 transaction.multi()
@@ -120,12 +124,19 @@ async def refresh_json_cache(redis: Redis, key: str) -> None:
                 else:
                     transaction.set(key, json.dumps(doc, ensure_ascii=False), ex=_resolve_ttl_with_jitter(key))
                 await transaction.execute()
-            except WatchError:
-                continue
-            _SYNCED_KEYS_SEEN.add(key)
-            return
-        # Leave a contested key to a subsequent cache-aside read.
-        await redis.delete(key)
+        except WatchError:
+            continue
+        except (RedisConnectionError, RedisTimeoutError) as exc:
+            _CACHE_TELEMETRY["refresh_failures"] += 1
+            if retried_connection:
+                raise
+            logger.warning("Retrying cache refresh after %s", type(exc).__name__)
+            retried_connection = True
+            continue
+        _SYNCED_KEYS_SEEN.add(key)
+        return
+    # Leave a contested key to a subsequent cache-aside read.
+    await redis.delete(key)
 
 
 async def _maybe_lazy_repair_legacy_key(redis: Redis, key: str, parsed: Any) -> None:
