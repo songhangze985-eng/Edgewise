@@ -89,20 +89,32 @@ async def get_survey_state(redis: Redis, user_id: str, *, user_data: dict[str, A
     return await _read_survey_state(redis, scope)
 
 
-async def _read_survey_state(redis: Redis, scope: _SurveyScope) -> dict[str, Any]:
-    raw = await redis.hgetall(survey_state_key(scope.storage_id))
-    state: dict[str, Any] = {}
-    for key, val in raw.items():
-        try:
-            state[key] = json.loads(val)
-        except (json.JSONDecodeError, TypeError):
-            state[key] = val
-    doc = await mongo_store.find_by_cache_key(f"survey:state:{scope.storage_id}") or {}
+def _decode_state_field(raw: Any) -> Any:
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return raw
+
+
+def _stored_state_fields(doc: dict[str, Any]) -> dict[str, Any]:
+    state = {str(doc["field"]): doc.get("value")} if doc.get("field") else {}
     fields = doc.get("fields")
     if isinstance(fields, dict):
         state.update(fields)
-    elif doc.get("field"):
-        state[str(doc["field"])] = doc.get("value")
+    return state
+
+
+async def _read_survey_state(redis: Redis, scope: _SurveyScope) -> dict[str, Any]:
+    raw = await redis.hgetall(survey_state_key(scope.storage_id))
+    state = {key: _decode_state_field(value) for key, value in raw.items()}
+    doc = await mongo_store.find_by_cache_key(f"survey:state:{scope.storage_id}") or {}
+    state.update(_stored_state_fields(doc))
+    declined = list(state.get("declined_items") or [])
+    for item_id, count in (state.get("skip_counts") or {}).items():
+        if int(count or 0) >= MAX_CONSECUTIVE_SKIPS and item_id not in declined:
+            declined.append(item_id)
+    if declined:
+        state["declined_items"] = declined
     return state
 
 
@@ -119,6 +131,40 @@ async def _set_state_fields(redis: Redis, scope: _SurveyScope, updates: dict[str
     )
     for key, value in updates.items():
         await redis.hset(survey_state_key(scope.storage_id), key, json.dumps(value, ensure_ascii=False))
+
+
+async def _record_survey_skip(redis: Redis, scope: _SurveyScope, item_id: str) -> int:
+    state_id = f"survey:state:{scope.storage_id}"
+    collection = mongo_store.collection("surveys")
+    counts_path = "fields.skip_counts"
+    item_path = f"{counts_path}.{item_id}"
+    while True:
+        doc = await collection.find_one({"_id": state_id})
+        if doc is None:
+            await collection.insert_if_absent(state_id, {
+                "_cache_key": state_id, "_collection": "surveys",
+                "user_id": scope.user_id, "doc_type": "survey_state",
+            })
+            continue
+        counts = (doc.get("fields") or {}).get("skip_counts")
+        if counts is None:
+            # The first durable write imports all legacy counts, including other items.
+            legacy = _stored_state_fields(doc)
+            if "skip_counts" in legacy:
+                counts = legacy["skip_counts"] or {}
+            else:
+                counts = _decode_state_field(await redis.hget(survey_state_key(scope.storage_id), "skip_counts")) or {}
+            count = int(counts.get(item_id) or 0) + 1
+            expected = {counts_path: None}
+            updates = {counts_path: {**counts, item_id: count}}
+        else:
+            previous = counts.get(item_id)
+            count = int(previous or 0) + 1
+            expected = {item_path: previous}
+            updates = {item_path: count}
+        result = await collection.update_one({"_id": state_id, **expected}, {"$set": updates}, upsert=False)
+        if result["matched_count"]:
+            return count
 
 
 async def _advance_trigger_count(
@@ -590,18 +636,9 @@ async def record_survey_response(
     await archive_replaced_answer(redis, user_id, item_id, storage_id=scope.storage_id, consent=consent)
     now = datetime.now(timezone.utc).isoformat()
     if skipped:
-        status = status_override or "no_response"
+        count = await _record_survey_skip(redis, scope, item_id)
+        status = "declined" if count >= MAX_CONSECUTIVE_SKIPS else (status_override or "no_response")
         record = {"status": status, "skipped_at": now, "survey_version": SURVEY_ITEMS_VERSION}
-        state = await _read_survey_state(redis, scope)
-        skip_counts = dict(state.get("skip_counts") or {})
-        skip_counts[item_id] = int(skip_counts.get(item_id) or 0) + 1
-        await _set_state_field(redis, scope, "skip_counts", skip_counts)
-        if skip_counts[item_id] >= MAX_CONSECUTIVE_SKIPS:
-            declined = list(state.get("declined_items") or [])
-            if item_id not in declined:
-                declined.append(item_id)
-            await _set_state_field(redis, scope, "declined_items", declined)
-            record["status"] = "declined"
         await append_research_event(
             redis, user_id, "survey.skip", props={
                 "item_id": item_id, "status": record["status"], "survey_version": SURVEY_ITEMS_VERSION,

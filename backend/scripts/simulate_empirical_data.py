@@ -398,8 +398,6 @@ def generate_cohort(n_per_arm: int = 100, seed: int = 20261103) -> list[dict[str
                 "completed_sessions": 2,
                 "agent_used": True if channel == "agent" else False,
                 "posttest_survey_enqueued": True,
-                "skip_counts": {},
-                "declined_items": [],
             }
 
             # Events list

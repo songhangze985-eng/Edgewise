@@ -1796,6 +1796,52 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         events = self.redis.streams["research:event:u1"]
         self.assertEqual(sum(row["event"] == "survey.skip" for _, row in events), 2)
 
+    async def test_concurrent_survey_skips_cross_decline_threshold_once(self):
+        user = SimpleNamespace(id="u1")
+        skip = [{"item_id": "A7a", "skipped": True}]
+        committed = []
+
+        def late_skip():
+            return submit_survey_answers(self.redis, user, skip, submission_id="late-skip")
+
+        async def early_skip():
+            committed.extend(await submit_survey_answers(self.redis, user, skip, submission_id="early-skip"))
+
+        late = await overlap_document_writes(
+            mongo_store.collection("surveys"), late_skip, early_skip, document_id="survey:state:u1",
+        )
+        self.assertEqual(committed[0]["status"], "no_response")
+        self.assertEqual(late[0]["status"], "declined")
+        self.assertEqual(await late_skip(), late)
+        await self.redis.delete(survey_state_key("u1"), survey_hash_key("u1"))
+        state = await get_survey_state(self.redis, "u1")
+        self.assertEqual(state["skip_counts"], {"A7a": 2})
+        self.assertEqual(state["declined_items"], ["A7a"])
+        stored = await mongo_store.find_by_cache_key("survey:state:u1")
+        self.assertNotIn("declined_items", stored["fields"])
+        self.assertEqual((await get_survey_answers(self.redis, "u1"))["A7a"]["status"], "declined")
+        self.assertTrue(await _is_answered_or_declined(self.redis, "u1", "A7a"))
+
+    async def test_concurrent_survey_skips_preserve_both_items_after_cache_loss(self):
+        user = SimpleNamespace(id="u1")
+        await self.redis.hset(survey_state_key("u1"), "skip_counts", json.dumps({"A7a": 1, "A7b": 1}))
+        await mongo_store.upsert_by_cache_key("survey:state:u1", {
+            "user_id": "u1", "field": "declined_items", "value": ["A7c"],
+        })
+
+        async def skip(item_id):
+            return await submit_survey_answers(self.redis, user, [{"item_id": item_id, "skipped": True}])
+
+        late = await overlap_document_writes(
+            mongo_store.collection("surveys"), lambda: skip("A7a"), lambda: skip("A7b"), document_id="survey:state:u1",
+        )
+        self.assertEqual(late[0]["status"], "declined")
+        await self.redis.delete(survey_state_key("u1"), survey_hash_key("u1"))
+        state = await get_survey_state(self.redis, "u1")
+        self.assertEqual(state["skip_counts"], {"A7a": 2, "A7b": 2})
+        self.assertCountEqual(state["declined_items"], ["A7a", "A7b", "A7c"])
+        self.assertTrue(await _is_answered_or_declined(self.redis, "u1", "A7c"))
+
     async def test_survey_batch_retry_preserves_confirmed_item_after_later_failure(self):
         user = SimpleNamespace(id="u1")
         answers = [{"item_id": "A1", "value": "首次求职"}, {"item_id": "A7a", "skipped": True}]

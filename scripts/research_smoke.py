@@ -394,8 +394,9 @@ async def check_survey_answer_cycle(redis):
     from app.core.mongo_client import mongo_store
     from app.core.redis_client import get_durable_json, set_json
     from app.models.schemas import ResearchConsentUpdate
-    from app.research.keys import survey_answers_key, survey_hash_key, survey_storage_id
+    from app.research.keys import survey_answers_key, survey_hash_key, survey_state_key, survey_storage_id
     from app.research.survey_answers import get_survey_answers
+    from app.research.survey_engine import get_survey_state
     from app.services.research_service import set_research_consent
     from app.services.research_survey_service import submit_survey_answers
 
@@ -467,6 +468,34 @@ async def check_survey_answer_cycle(redis):
     stream = await redis.xrange(f"research:event:{user.id}")
     assert sum(event["event"] == "survey.skip" for _, event in stream) == 1
     print("PASS: same-cycle replacement kept the previous receipt recoverable after its confirmation failed")
+
+    reached.clear()
+    release.clear()
+    state_id = f"survey:state:{storage_id}"
+
+    async def hold_first_skip_count(query, *args, **kwargs):
+        if query.get("_id") == state_id and not reached.is_set():
+            reached.set()
+            await release.wait()
+        return await original(query, *args, **kwargs)
+
+    simultaneous_skip = [{"item_id": "A7b", "skipped": True}]
+    with patch.object(surveys, "update_one", side_effect=hold_first_skip_count):
+        late_skip = asyncio.create_task(
+            submit_survey_answers(redis, user, simultaneous_skip, submission_id="late-simultaneous-skip"),
+        )
+        try:
+            await asyncio.wait_for(reached.wait(), timeout=5)
+            early = await submit_survey_answers(redis, user, simultaneous_skip, submission_id="early-simultaneous-skip")
+        finally:
+            release.set()
+            late = await late_skip
+    assert [early[0]["status"], late[0]["status"]] == ["no_response", "declined"]
+    await redis.delete(survey_state_key(storage_id), survey_hash_key(storage_id))
+    state = await get_survey_state(redis, user.id)
+    assert state["skip_counts"] == {"A7a": 1, "A7b": 2} and state["declined_items"] == ["A7b"]
+    assert (await get_survey_answers(redis, user.id))["A7b"]["status"] == "declined"
+    print("PASS: concurrent same-cycle skips crossed the decline threshold and survived cache loss")
 
 
 async def check_referral_and_membership(port, admin_token, invite_codes):
