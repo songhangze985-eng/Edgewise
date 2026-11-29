@@ -48,6 +48,13 @@ jobs:
           python scripts/lgd_room_switch_smoke.py google-chrome
           python scripts/assessment_smoke.py google-chrome
 
+      - name: Ensure Redis is available for cache contract tests
+        run: |
+          if ! command -v redis-server >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y redis-server
+          fi
+
       - name: 4. Execute Backend Python Unit Test Suite
         run: npm run test:backend
 

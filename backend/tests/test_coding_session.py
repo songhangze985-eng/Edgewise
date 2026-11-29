@@ -29,7 +29,7 @@ class TestCodingSession(unittest.IsolatedAsyncioTestCase):
         redis.set.side_effect = set_redis
         with (
             patch("app.core.redis_client.mongo_store.upsert_by_cache_key", side_effect=persist_document),
-            patch("app.services.coding_session.get_all_question_ids", new_callable=AsyncMock, return_value=[]),
+            patch("app.services.coding_session.load_question_catalog", new_callable=AsyncMock, return_value=[]),
             patch("app.services.session_service.index_add_user_session", side_effect=index_session),
             patch("app.services.session_service.emit_server_event", side_effect=emit_event),
         ):

@@ -7,19 +7,8 @@ from typing import Any
 
 from redis.asyncio import Redis
 
-from app.core.index_store import get_all_question_ids
-from app.core.redis_client import get_json
+from app.core.redis_client import load_question_catalog
 from app.data.structured_seed import CATEGORY_DISPLAY, STRUCTURED_CATEGORIES
-
-
-async def _load_structured_questions(redis: Redis) -> list[dict]:
-    ids = await get_all_question_ids(redis)
-    out: list[dict] = []
-    for qid in ids:
-        q = await get_json(redis, f"question:{qid}")
-        if q and q.get("type") == "structured":
-            out.append(q)
-    return out
 
 
 def _question_payload(q: dict) -> dict:
@@ -41,7 +30,7 @@ async def build_structured_session_rounds(
     redis: Redis,
     structured: dict[str, Any],
 ) -> tuple[list[dict], str | None]:
-    pool = await _load_structured_questions(redis)
+    pool = [row for row in await load_question_catalog(redis) if row.get("type") == "structured"]
     if not pool:
         return [], "结构化练习题尚未初始化，请重启后端或联系管理员。"
 

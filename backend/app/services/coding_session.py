@@ -8,8 +8,7 @@ from typing import Any
 
 from redis.asyncio import Redis
 
-from app.core.index_store import get_all_question_ids
-from app.core.redis_client import get_json, set_json
+from app.core.redis_client import load_question_catalog, set_json
 from app.data.coding_seed import CODING_FOLLOWUP_TEMPLATES, SEED_CODING_QUESTIONS
 from app.models.schemas import (
     CodingAttemptRecord,
@@ -22,18 +21,6 @@ from app.models.schemas import (
 from app.research.pipeline import emit_server_event
 from app.services.session_access import require_accessible_session
 from app.services.session_service import create_interview_session
-
-
-async def _load_coding_questions(redis: Redis) -> list[dict]:
-    question_ids = await get_all_question_ids(redis)
-    pool: list[dict] = []
-    for qid in question_ids:
-        q = await get_json(redis, f"question:{qid}")
-        if q and q.get("type") == "coding":
-            pool.append(q)
-    if not pool:
-        pool = list(SEED_CODING_QUESTIONS)
-    return pool
 
 
 def _question_to_round_item(q: dict) -> dict:
@@ -65,7 +52,9 @@ async def build_coding_session(
     question_id: str | None = None,
     duration_minutes: int | None = None,
 ) -> tuple[list[dict], dict[str, Any]]:
-    pool = await _load_coding_questions(redis)
+    pool = [row for row in await load_question_catalog(redis) if row.get("type") == "coding"]
+    if not pool:
+        pool = list(SEED_CODING_QUESTIONS)
     by_id = {q["id"]: q for q in pool}
 
     mode_key = (mode or "interview").lower()

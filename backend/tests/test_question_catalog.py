@@ -66,3 +66,35 @@ class TestQuestionCatalog(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await load_question_catalog(self.redis))[0]["title"], "old")
         self.assertIsNone(await self.redis.get(QUESTIONS_LIST_CACHE_KEY))
         self.assertEqual((await load_question_catalog(self.redis))[0]["title"], "new")
+
+    async def test_session_builders_use_catalog_and_keep_their_question_filters(self):
+        from app.services.coding_session import build_coding_session
+        from app.services.interview_rounds import _load_question_pools
+        from app.services.structured_session import build_structured_session_rounds
+
+        fixtures = [
+            {"id": "builder-code", "title": "Coding item", "type": "coding"},
+            {"id": "builder-general", "type": "general"},
+            {"id": "builder-structured", "title": "Structured item", "type": "structured"},
+            {"id": "builder-own", "type": "resume_specific", "user_id": "caller"},
+            {"id": "builder-other", "type": "resume_specific", "user_id": "another"},
+        ]
+        for row in fixtures:
+            await set_json(self.redis, f"question:{row['id']}", row)
+            await index_add_question_id(self.redis, row["id"])
+        await load_question_catalog(self.redis)
+        hits = get_cache_telemetry()["hits"]
+
+        general, resumes, _ = await _load_question_pools(self.redis, "caller", has_resume=True)
+        self.assertEqual([row["id"] for row in general], ["builder-general"])
+        self.assertEqual([row["id"] for row in resumes], ["builder-own"])
+        coding, _ = await build_coding_session(self.redis, mode="interview", question_id="builder-code")
+        self.assertEqual(coding[0]["questions"][0]["id"], "builder-code")
+        structured, note = await build_structured_session_rounds(self.redis, {"kind": "civil"})
+        self.assertIsNone(note)
+        self.assertEqual([row["id"] for row in structured[0]["questions"]], ["builder-structured"])
+        self.assertEqual(get_cache_telemetry()["hits"] - hits, 3)
+
+        await set_json(self.redis, "question:builder-code", {**fixtures[0], "title": "Edited coding item"})
+        coding, _ = await build_coding_session(self.redis, mode="interview", question_id="builder-code")
+        self.assertEqual(coding[0]["questions"][0]["title"], "Edited coding item")

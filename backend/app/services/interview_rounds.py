@@ -8,8 +8,7 @@ from typing import Any
 
 from redis.asyncio import Redis
 
-from app.core.index_store import get_all_question_ids
-from app.core.redis_client import get_json
+from app.core.redis_client import load_question_catalog
 from app.services.hr_questions import hr_question_session_item, pick_hr_questions
 from app.services.interview_config import DEFAULT_MIX, DEFAULT_ROUND_NAMES, ROUNDS_FORCED_BY_ARM
 from app.services.job_service import annotate_overlap_deep_dig, build_gap_fill_session_question
@@ -193,15 +192,11 @@ async def _load_question_pools(
     *,
     has_resume: bool,
 ) -> tuple[list[dict], list[dict], list[dict]]:
-    all_ids = await get_all_question_ids(redis)
     general: list[dict] = []
     professional: list[dict] = []
     resume_specific: list[dict] = []
 
-    for qid in all_ids:
-        q = await get_json(redis, f"question:{qid}")
-        if not q:
-            continue
+    for q in await load_question_catalog(redis):
         qtype = q.get("type") or "professional"
         if qtype == "general":
             general.append(q)
