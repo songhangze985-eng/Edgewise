@@ -37,7 +37,7 @@ async def get_stalled_event_receipt_counts() -> dict[str, int]:
 
 
 async def deliver_research_event(
-    redis: Redis, user_id: str, item: dict[str, Any], *, receipt_id: str | None,
+    redis: Redis, user_id: str, item: dict[str, Any], *, receipt_id: str | None, dispatch: bool = True,
 ) -> dict[str, Any]:
     event_name, ts, props = item["event"], item["ts"], item["props"]
     dispatch_props = props
@@ -117,7 +117,7 @@ async def deliver_research_event(
                 user_id, event_name, props, entry_id,
                 saved_append["event_timestamp"], saved_append.get("event_consent_cycle"),
             )
-        if entry_id:
+        if entry_id and dispatch:
             if verify_derivation:
                 if not counter_saved and not await counter_derivation_is_saved(redis, user_id, event_name, entry_id):
                     return unconfirmed
@@ -167,6 +167,7 @@ async def deliver_research_event(
             )
             if receipt_id and not dispatched_id:
                 return unconfirmed
+        if entry_id:
             outcome = {"status": "accepted", "event_id": entry_id}
         else:
             outcome = {"status": "rejected", "reason": "consent_required"}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from typing import Any
 
 from redis.asyncio import Redis
@@ -96,44 +97,141 @@ async def archive_replaced_answer(
         await mongo_store.collection("surveys").insert_if_absent(f"survey:archive:{digest}", snapshot)
 
 
-async def save_survey_answer(
-    redis: Redis, user_id: str, storage_id: str, item_id: str, record: dict[str, Any], *, receipt_id: str | None,
-) -> None:
+async def get_survey_skip_counts(storage_id: str) -> dict[str, int]:
+    doc = await mongo_store.collection("surveys").find_one({"_id": survey_answers_key(storage_id)}) or {}
+    return doc.get("_skip_counts") or {}
+
+
+MAX_CONSECUTIVE_SKIPS = 2
+
+
+@dataclass(frozen=True)
+class SavedSurveyAnswer:
+    record: dict[str, Any]
+    effects_pending: bool
+    needs_confirmation: bool = True
+
+
+def _answer_proven_by_receipt(
+    durable: dict[str, Any], item_id: str, receipt_id: str | None,
+) -> SavedSurveyAnswer | None:
+    proof = (durable.get("_submission_receipts") or {}).get(item_id) or {}
+    answer = (durable.get("answers") or {}).get(item_id) or {}
+    recorded_at = answer.get("answered_at") or answer.get("skipped_at")
+    if receipt_id and recorded_at and proof.get("id") == receipt_id and proof.get("recorded_at") == recorded_at:
+        return SavedSurveyAnswer(answer, proof.get("effects_pending") is True)
+    return None
+
+
+def _answer_from_receipt(receipt: dict, item_id: str, value: Any) -> SavedSurveyAnswer | None:
+    saved = (receipt.get("responses") or {}).get(item_id)
+    if not isinstance(saved, dict):
+        return None
+    record = {key: item for key, item in saved.items() if key != "_effects_pending"}
+    if "answered_at" in record:
+        record["value"] = value
+    pending = saved.get("_effects_pending") is True
+    return SavedSurveyAnswer(record, pending, needs_confirmation=pending)
+
+
+async def claim_survey_answer(receipt_id: str, item_id: str) -> None:
+    path = f"responses.{item_id}"
+    await mongo_store.collection("surveys").update_one(
+        {"_id": receipt_id, path: None},
+        {"$set": {path: "processing", f"_replayable_items.{item_id}": True}},
+        upsert=False,
+    )
+
+
+async def commit_survey_answer(
+    user_id: str, storage_id: str, item_id: str, record: dict[str, Any], *,
+    consent: dict[str, Any], receipt_id: str | None, legacy_skip_counts: dict[str, int],
+) -> SavedSurveyAnswer | None:
     key = survey_answers_key(storage_id)
     surveys = mongo_store.collection("surveys")
     proof_path = f"_submission_receipts.{item_id}"
+    count_path = f"_skip_counts.{item_id}"
     recorded_at = record.get("answered_at") or record.get("skipped_at")
     metadata = {"_cache_key": key, "_collection": "surveys", "user_id": user_id, "doc_type": "survey_answers"}
-    updates = {
-        **metadata, f"answers.{item_id}": record,
-        proof_path: {"id": receipt_id, "recorded_at": recorded_at} if receipt_id else None,
-    }
     while True:
         current = await surveys.find_one({"_id": key})
+        if receipt_id is not None:
+            receipt = await surveys.find_one({"_id": receipt_id}) or {}
+            saved = _answer_from_receipt(receipt, item_id, record.get("value"))
+            if saved is not None:
+                return saved
+            saved = _answer_proven_by_receipt(current or {}, item_id, receipt_id)
+            if saved and _matches_cycle(saved.record, consent):
+                return saved
+            if storage_id != user_id:
+                legacy = await surveys.find_one({"_id": survey_answers_key(user_id)}) or {}
+                saved = _answer_proven_by_receipt(legacy, item_id, receipt_id)
+                if saved and _matches_cycle(saved.record, consent):
+                    return saved
+            if not (receipt.get("_replayable_items") or {}).get(item_id):
+                # Old processing receipts can be replayed only if the answer was saved.
+                return None
         if current is None:
             await surveys.insert_if_absent(key, metadata)
             continue
+
         proof = (current.get("_submission_receipts") or {}).get(item_id) or {}
         previous = _answer_proven_by_receipt(current, item_id, proof.get("id"))
         if previous is not None:
-            await confirm_survey_answer(proof["id"], item_id, previous)
-        # A concurrent write can install a new proof after the confirmation above.
-        result = await surveys.update_one(
-            {"_id": key, f"{proof_path}.id": proof.get("id"), f"{proof_path}.recorded_at": proof.get("recorded_at")},
-            {"$set": updates},
-            upsert=False,
-        )
+            if previous.effects_pending:
+                await _write_survey_receipt(proof["id"], item_id, previous.record, effects_pending=True)
+            else:
+                await confirm_survey_answer(proof["id"], item_id, previous.record)
+
+        # Guard the proof being replaced and the count used to determine refusal.
+        query = {"_id": key, f"{proof_path}.id": proof.get("id"), f"{proof_path}.recorded_at": proof.get("recorded_at")}
+        updates = {
+            **metadata, proof_path: (
+                {"id": receipt_id, "recorded_at": recorded_at, "effects_pending": True} if receipt_id else None
+            ),
+        }
+        answer = record
+        if "skipped_at" in record:
+            counts = current.get("_skip_counts")
+            if counts is None:
+                count = int(legacy_skip_counts.get(item_id) or 0) + 1
+                query["_skip_counts"] = None
+                updates["_skip_counts"] = {**legacy_skip_counts, item_id: count}
+            else:
+                previous_count = counts.get(item_id)
+                count = int(previous_count or 0) + 1
+                query[count_path] = previous_count
+                updates[count_path] = count
+            if count >= MAX_CONSECUTIVE_SKIPS:
+                answer = {**record, "status": "declined"}
+        updates[f"answers.{item_id}"] = answer
+        result = await surveys.update_one(query, {"$set": updates}, upsert=False)
         if result["matched_count"]:
-            break
-    await redis.hset(survey_hash_key(storage_id), item_id, json.dumps(record, ensure_ascii=False))
+            return SavedSurveyAnswer(answer, True)
 
 
-async def confirm_survey_answer(receipt_id: str, item_id: str, record: dict[str, Any]) -> bool:
+async def publish_survey_answer_cache(redis: Redis, storage_id: str, item_id: str) -> None:
+    doc = await mongo_store.find_by_cache_key(survey_answers_key(storage_id)) or {}
+    record = (doc.get("answers") or {}).get(item_id)
+    if record is not None:
+        await redis.hset(survey_hash_key(storage_id), item_id, json.dumps(record, ensure_ascii=False))
+
+
+async def _write_survey_receipt(
+    receipt_id: str, item_id: str, record: dict[str, Any], *, effects_pending: bool,
+) -> bool:
     path = f"responses.{item_id}"
     summary = {key: value for key, value in record.items() if key != "value"}
+    if effects_pending:
+        summary["_effects_pending"] = True
     surveys = mongo_store.collection("surveys")
     result = await surveys.update_one(
         {"_id": receipt_id, path: "processing"}, {"$set": {path: summary}}, upsert=False,
+    )
+    if effects_pending or result["matched_count"]:
+        return bool(result["matched_count"])
+    result = await surveys.update_one(
+        {"_id": receipt_id, f"{path}._effects_pending": True}, {"$set": {path: summary}}, upsert=False,
     )
     if result["matched_count"]:
         return True
@@ -141,27 +239,5 @@ async def confirm_survey_answer(receipt_id: str, item_id: str, record: dict[str,
     return (receipt.get("responses") or {}).get(item_id) == summary
 
 
-def _answer_proven_by_receipt(
-    durable: dict[str, Any], item_id: str, receipt_id: str | None,
-) -> dict[str, Any] | None:
-    proof = (durable.get("_submission_receipts") or {}).get(item_id) or {}
-    answer = (durable.get("answers") or {}).get(item_id) or {}
-    recorded_at = answer.get("answered_at") or answer.get("skipped_at")
-    if receipt_id and recorded_at and proof.get("id") == receipt_id and proof.get("recorded_at") == recorded_at:
-        return answer
-    return None
-
-
-async def find_survey_answer_for_receipt(
-    user_id: str, user_data: dict[str, Any], item_id: str, receipt_id: str,
-) -> dict[str, Any] | None:
-    storage_id = survey_storage_id(user_id, user_data)
-    consent = user_data.get("research_consent") or {}
-    surveys = mongo_store.collection("surveys")
-    storage_ids = (storage_id,) if storage_id == user_id else (storage_id, user_id)
-    for candidate_id in storage_ids:
-        durable = await surveys.find_one({"_id": survey_answers_key(candidate_id)}) or {}
-        answer = _answer_proven_by_receipt(durable, item_id, receipt_id)
-        if _matches_cycle(answer, consent):
-            return answer
-    return None
+async def confirm_survey_answer(receipt_id: str, item_id: str, record: dict[str, Any]) -> bool:
+    return await _write_survey_receipt(receipt_id, item_id, record, effects_pending=False)

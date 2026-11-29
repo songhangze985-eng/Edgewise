@@ -391,9 +391,12 @@ async def check_survey_cycle_withdrawal(redis):
 
 
 async def check_survey_answer_cycle(redis):
+    from fastapi import HTTPException
+
     from app.core.mongo_client import mongo_store
     from app.core.redis_client import get_durable_json, set_json
     from app.models.schemas import ResearchConsentUpdate
+    from app.research import events
     from app.research.keys import survey_answers_key, survey_hash_key, survey_state_key, survey_storage_id
     from app.research.survey_answers import get_survey_answers
     from app.research.survey_engine import get_survey_state
@@ -471,10 +474,10 @@ async def check_survey_answer_cycle(redis):
 
     reached.clear()
     release.clear()
-    state_id = f"survey:state:{storage_id}"
+    scoped_answers_id = survey_answers_key(storage_id)
 
     async def hold_first_skip_count(query, *args, **kwargs):
-        if query.get("_id") == state_id and not reached.is_set():
+        if query.get("_id") == scoped_answers_id and not reached.is_set():
             reached.set()
             await release.wait()
         return await original(query, *args, **kwargs)
@@ -496,6 +499,28 @@ async def check_survey_answer_cycle(redis):
     assert state["skip_counts"] == {"A7a": 1, "A7b": 2} and state["declined_items"] == ["A7b"]
     assert (await get_survey_answers(redis, user.id))["A7b"]["status"] == "declined"
     print("PASS: concurrent same-cycle skips crossed the decline threshold and survived cache loss")
+
+    interrupted = [{"item_id": "A7c", "skipped": True}]
+    with patch.object(events, "persist_stream_event", side_effect=OSError("injected survey event storage outage")):
+        try:
+            await submit_survey_answers(redis, user, interrupted, submission_id="recover-event-storage")
+        except HTTPException as error:
+            assert error.status_code == 503
+        else:
+            raise AssertionError("Expected survey event storage failure")
+    recovered = await submit_survey_answers(redis, user, interrupted, submission_id="recover-event-storage")
+    assert recovered[0]["status"] == "no_response"
+    assert (await get_survey_state(redis, user.id))["skip_counts"]["A7c"] == 1
+    stream = await redis.xrange(f"research:event:{user.id}")
+    entry_ids = [
+        entry_id for entry_id, fields in stream
+        if fields["event"] == "survey.skip" and json.loads(fields["props"])["item_id"] == "A7c"
+    ]
+    saved = await mongo_store.list_collection_docs(
+        "research_events", {"user_id": user.id, "event": "survey.skip", "props.item_id": "A7c"},
+    )
+    assert len(entry_ids) == 1 and [doc["stream_entry_id"] for doc in saved] == entry_ids
+    print("PASS: a survey retry recovered event storage without repeating the stream entry or skip count")
 
 
 async def check_referral_and_membership(port, admin_token, invite_codes):
@@ -1297,7 +1322,8 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
             from app.research.events import append_research_event, read_event_stream
             from app.research.keys import auto_hash_key, auto_meta_key, event_stream_key, survey_hash_key
             from app.research.survey_answers import get_survey_answers
-            from app.research.survey_engine import enqueue_trigger, get_pending_survey_items, record_survey_response
+            from app.research.survey_engine import enqueue_trigger, get_pending_survey_items
+            from app.research.survey_responses import record_survey_response
             from app.core.migration import migrate_redis_to_mongo
             from app.core.index_store import get_all_user_ids, index_user_registration
             from app.research.blind_review import BLIND_RUBRIC, enqueue_posttest_for_blind_review, get_posttest_review_export, list_blind_review_batch, submit_blind_scores

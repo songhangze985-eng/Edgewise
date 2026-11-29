@@ -43,12 +43,12 @@ from app.core.redis_client import (
 )
 from app.research.events import append_research_event
 from app.research.keys import survey_queue_key, survey_state_key
+from app.research.survey_responses import record_survey_response
 from app.research.survey_engine import (
     get_survey_state,
     _load_survey_scope,
     _set_state_field,
     enqueue_trigger,
-    record_survey_response,
 )
 from app.services.copilot_triage import run_copilot_triage
 from app.services.conversation_memory_service import (

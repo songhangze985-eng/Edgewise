@@ -35,7 +35,8 @@ from app.research.client_events import ingest_client_events
 from app.research import events, survey_engine
 from app.research.events import read_event_stream
 from app.research.survey_answers import get_survey_answers
-from app.research.survey_engine import _is_answered_or_declined, enqueue_trigger, get_pending_survey_items, get_survey_state, handle_survey_trigger_event, record_survey_response
+from app.research.survey_engine import _is_answered_or_declined, enqueue_trigger, get_pending_survey_items, get_survey_state, handle_survey_trigger_event
+from app.research.survey_responses import record_survey_response
 from app.services.research_survey_service import export_research_panel, export_research_panel_csv, pending_survey, run_daily_derive, submit_survey_answers, ingest_events
 from app.services import research_followup, research_service
 from app.services.research_followup import FOLLOWUP_DELIVERIES, apply_research_followup
@@ -1498,6 +1499,13 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(OSError):
                 await submit_survey_answers(self.redis, user, answers, submission_id="legacy-confirmation")
 
+        receipt = await receipts.find_one({"doc_type": "survey_submission_receipt", "user_id": user.id})
+        await receipts.update_one({"_id": receipt["_id"]}, {"$set": {"_replayable_items": {}}}, upsert=False)
+        await receipts.update_one(
+            {"_id": survey_answers_key(user.id)},
+            {"$set": {"_submission_receipts.A7a.effects_pending": False}},
+            upsert=False,
+        )
         await set_json(self.redis, "user:u1", {**user_data, SURVEY_STATE_CYCLE_FIELD: cycle})
         await self.redis.delete(survey_hash_key("u1"))
         answer_map = await get_survey_answers(self.redis, "u1")
@@ -1796,6 +1804,67 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         events = self.redis.streams["research:event:u1"]
         self.assertEqual(sum(row["event"] == "survey.skip" for _, row in events), 2)
 
+    async def test_survey_skip_retry_recovers_after_stream_append_without_counting_again(self):
+        user = SimpleNamespace(id="u1")
+        skip = [{"item_id": "A7a", "skipped": True}]
+        await self.redis.zadd(survey_queue_key(user.id), {"A7a": 1.0})
+        with patch.object(events, "persist_stream_event", side_effect=OSError("event store unavailable")):
+            with self.assertRaises(HTTPException) as interrupted:
+                await submit_survey_answers(self.redis, user, skip, submission_id="skipped-before-event-storage")
+        self.assertEqual(interrupted.exception.status_code, 503)
+
+        result = await submit_survey_answers(self.redis, user, skip, submission_id="skipped-before-event-storage")
+        self.assertEqual(result[0]["status"], "no_response")
+        self.assertEqual((await get_survey_state(self.redis, user.id))["skip_counts"], {"A7a": 1})
+        stream = self.redis.streams["research:event:u1"]
+        self.assertEqual([row["event"] for _, row in stream], ["survey.skip"])
+        stored = await mongo_store.list_collection_docs("research_events", {"event": "survey.skip"})
+        self.assertEqual(len(stored), 1)
+        self.assertEqual((await get_survey_answers(self.redis, user.id))["A7a"]["status"], "no_response")
+        queue = await mongo_store.find_by_cache_key(f"survey:queue:{user.id}")
+        self.assertNotIn("A7a", queue["items"])
+
+    async def test_survey_skip_retry_recovers_after_answer_write_is_interrupted(self):
+        user = SimpleNamespace(id="u1")
+        skip = [{"item_id": "A7a", "skipped": True}]
+        surveys = mongo_store.collection("surveys")
+        update = surveys.update_one
+
+        async def interrupt_answer(query, mutation, **kwargs):
+            if "answers.A7a" in mutation.get("$set", {}):
+                raise OSError("answer storage unavailable")
+            return await update(query, mutation, **kwargs)
+
+        with patch.object(surveys, "update_one", side_effect=interrupt_answer):
+            with self.assertRaises(OSError):
+                await submit_survey_answers(self.redis, user, skip, submission_id="interrupted-write")
+        self.assertNotIn("skip_counts", await get_survey_state(self.redis, user.id))
+        self.assertEqual(await get_survey_answers(self.redis, user.id), {})
+        self.assertEqual(await self.redis.xrange("research:event:u1"), [])
+
+        def retry():
+            return submit_survey_answers(self.redis, user, skip, submission_id="interrupted-write")
+
+        result = await overlap_document_writes(surveys, retry, retry, document_id=survey_answers_key(user.id))
+        self.assertEqual(result[0]["status"], "no_response")
+        self.assertEqual((await get_survey_state(self.redis, user.id))["skip_counts"], {"A7a": 1})
+        self.assertEqual(len(await self.redis.xrange("research:event:u1")), 1)
+
+    async def test_survey_skip_retry_replays_effects_after_the_answer_is_replaced(self):
+        user = SimpleNamespace(id="u1")
+        skip = [{"item_id": "A7a", "skipped": True}]
+        with patch.object(events, "persist_stream_event", side_effect=OSError("event store unavailable")):
+            with self.assertRaises(HTTPException):
+                await submit_survey_answers(self.redis, user, skip, submission_id="old-skip")
+        updated = await submit_survey_answers(self.redis, user, skip, submission_id="new-skip")
+        retry = await submit_survey_answers(self.redis, user, skip, submission_id="old-skip")
+        self.assertEqual(retry[0]["status"], "no_response")
+        self.assertEqual(updated[0]["status"], "declined")
+        self.assertEqual((await get_survey_answers(self.redis, user.id))["A7a"]["status"], "declined")
+        self.assertEqual((await get_survey_state(self.redis, user.id))["skip_counts"], {"A7a": 2})
+        self.assertEqual(len(await self.redis.xrange("research:event:u1")), 2)
+        self.assertEqual(len(await mongo_store.list_collection_docs("research_events", {"event": "survey.skip"})), 2)
+
     async def test_concurrent_survey_skips_cross_decline_threshold_once(self):
         user = SimpleNamespace(id="u1")
         skip = [{"item_id": "A7a", "skipped": True}]
@@ -1808,7 +1877,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
             committed.extend(await submit_survey_answers(self.redis, user, skip, submission_id="early-skip"))
 
         late = await overlap_document_writes(
-            mongo_store.collection("surveys"), late_skip, early_skip, document_id="survey:state:u1",
+            mongo_store.collection("surveys"), late_skip, early_skip, document_id=survey_answers_key("u1"),
         )
         self.assertEqual(committed[0]["status"], "no_response")
         self.assertEqual(late[0]["status"], "declined")
@@ -1817,14 +1886,14 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         state = await get_survey_state(self.redis, "u1")
         self.assertEqual(state["skip_counts"], {"A7a": 2})
         self.assertEqual(state["declined_items"], ["A7a"])
-        stored = await mongo_store.find_by_cache_key("survey:state:u1")
-        self.assertNotIn("declined_items", stored["fields"])
+        stored = await mongo_store.find_by_cache_key(survey_answers_key("u1"))
+        self.assertNotIn("_skip_counts", stored)
         self.assertEqual((await get_survey_answers(self.redis, "u1"))["A7a"]["status"], "declined")
         self.assertTrue(await _is_answered_or_declined(self.redis, "u1", "A7a"))
 
     async def test_concurrent_survey_skips_preserve_both_items_after_cache_loss(self):
         user = SimpleNamespace(id="u1")
-        await self.redis.hset(survey_state_key("u1"), "skip_counts", json.dumps({"A7a": 1, "A7b": 1}))
+        await self.redis.hset(survey_state_key("u1"), "skip_counts", json.dumps({"A7a": 1, "A7b": 1, "A2": 1}))
         await mongo_store.upsert_by_cache_key("survey:state:u1", {
             "user_id": "u1", "field": "declined_items", "value": ["A7c"],
         })
@@ -1833,12 +1902,12 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
             return await submit_survey_answers(self.redis, user, [{"item_id": item_id, "skipped": True}])
 
         late = await overlap_document_writes(
-            mongo_store.collection("surveys"), lambda: skip("A7a"), lambda: skip("A7b"), document_id="survey:state:u1",
+            mongo_store.collection("surveys"), lambda: skip("A7a"), lambda: skip("A7b"), document_id=survey_answers_key("u1"),
         )
         self.assertEqual(late[0]["status"], "declined")
         await self.redis.delete(survey_state_key("u1"), survey_hash_key("u1"))
         state = await get_survey_state(self.redis, "u1")
-        self.assertEqual(state["skip_counts"], {"A7a": 2, "A7b": 2})
+        self.assertEqual(state["skip_counts"], {"A7a": 2, "A7b": 2, "A2": 1})
         self.assertCountEqual(state["declined_items"], ["A7a", "A7b", "A7c"])
         self.assertTrue(await _is_answered_or_declined(self.redis, "u1", "A7c"))
 

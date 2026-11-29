@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from fastapi import HTTPException
 from redis.asyncio import Redis
 
 from app.core.index_store import get_user_session_ids
@@ -27,12 +26,11 @@ from app.research.keys import (
     survey_state_key,
     survey_storage_id,
 )
-from app.research.survey_answers import archive_replaced_answer, get_survey_answer, save_survey_answer
+from app.research.survey_answers import MAX_CONSECUTIVE_SKIPS, get_survey_answer, get_survey_skip_counts
 
 SURVEY_YAML = Path(__file__).with_name("survey_items.yaml")
 MAX_ITEMS_PER_POPUP = 3
 MAX_POPUPS_PER_24H = 2
-MAX_CONSECUTIVE_SKIPS = 2
 
 BLOCKED_CONTEXTS = frozenset({"interview_room", "lgd_room"})
 SURVEY_COUNTER_RECEIPT_EVENTS = frozenset({"feedback.view"})
@@ -104,11 +102,28 @@ def _stored_state_fields(doc: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
-async def _read_survey_state(redis: Redis, scope: _SurveyScope) -> dict[str, Any]:
-    raw = await redis.hgetall(survey_state_key(scope.storage_id))
+async def _read_stored_survey_state(redis: Redis, storage_id: str) -> dict[str, Any]:
+    raw = await redis.hgetall(survey_state_key(storage_id))
     state = {key: _decode_state_field(value) for key, value in raw.items()}
-    doc = await mongo_store.find_by_cache_key(f"survey:state:{scope.storage_id}") or {}
+    doc = await mongo_store.find_by_cache_key(f"survey:state:{storage_id}") or {}
     state.update(_stored_state_fields(doc))
+    return state
+
+
+async def get_legacy_survey_skip_counts(redis: Redis, storage_id: str) -> dict[str, int]:
+    doc = await mongo_store.find_by_cache_key(f"survey:state:{storage_id}") or {}
+    stored = _stored_state_fields(doc)
+    if "skip_counts" in stored:
+        return stored["skip_counts"] or {}
+    raw = await redis.hget(survey_state_key(storage_id), "skip_counts")
+    return _decode_state_field(raw) or {}
+
+
+async def _read_survey_state(redis: Redis, scope: _SurveyScope) -> dict[str, Any]:
+    state = await _read_stored_survey_state(redis, scope.storage_id)
+    saved_counts = await get_survey_skip_counts(scope.storage_id)
+    if saved_counts:
+        state["skip_counts"] = {**(state.get("skip_counts") or {}), **saved_counts}
     declined = list(state.get("declined_items") or [])
     for item_id, count in (state.get("skip_counts") or {}).items():
         if int(count or 0) >= MAX_CONSECUTIVE_SKIPS and item_id not in declined:
@@ -131,40 +146,6 @@ async def _set_state_fields(redis: Redis, scope: _SurveyScope, updates: dict[str
     )
     for key, value in updates.items():
         await redis.hset(survey_state_key(scope.storage_id), key, json.dumps(value, ensure_ascii=False))
-
-
-async def _record_survey_skip(redis: Redis, scope: _SurveyScope, item_id: str) -> int:
-    state_id = f"survey:state:{scope.storage_id}"
-    collection = mongo_store.collection("surveys")
-    counts_path = "fields.skip_counts"
-    item_path = f"{counts_path}.{item_id}"
-    while True:
-        doc = await collection.find_one({"_id": state_id})
-        if doc is None:
-            await collection.insert_if_absent(state_id, {
-                "_cache_key": state_id, "_collection": "surveys",
-                "user_id": scope.user_id, "doc_type": "survey_state",
-            })
-            continue
-        counts = (doc.get("fields") or {}).get("skip_counts")
-        if counts is None:
-            # The first durable write imports all legacy counts, including other items.
-            legacy = _stored_state_fields(doc)
-            if "skip_counts" in legacy:
-                counts = legacy["skip_counts"] or {}
-            else:
-                counts = _decode_state_field(await redis.hget(survey_state_key(scope.storage_id), "skip_counts")) or {}
-            count = int(counts.get(item_id) or 0) + 1
-            expected = {counts_path: None}
-            updates = {counts_path: {**counts, item_id: count}}
-        else:
-            previous = counts.get(item_id)
-            count = int(previous or 0) + 1
-            expected = {item_path: previous}
-            updates = {item_path: count}
-        result = await collection.update_one({"_id": state_id, **expected}, {"$set": updates}, upsert=False)
-        if result["matched_count"]:
-            return count
 
 
 async def _advance_trigger_count(
@@ -612,55 +593,10 @@ async def get_pending_survey_items(
     }
 
 
-async def record_survey_response(
-    redis: Redis,
-    user_id: str,
-    item_id: str,
-    *,
-    value: str | int | None = None,
-    skipped: bool = False,
-    status_override: str | None = None,
-    expected_user_data: dict[str, Any] | None = None,
-    submission_receipt_id: str | None = None,
-    offer_event_id: str | None = None,
-) -> dict[str, Any]:
-    scope = await _load_survey_scope(redis, user_id)
-    consent = scope.consent
-    if expected_user_data is not None:
-        expected = _survey_scope(user_id, expected_user_data)
-        if (
-            not scope.active or scope.storage_id != expected.storage_id
-            or consent.get("accepted_at") != expected.consent.get("accepted_at")
-        ):
-            raise HTTPException(status_code=409, detail="问卷同意周期已变更，请重新打开问卷")
-    await archive_replaced_answer(redis, user_id, item_id, storage_id=scope.storage_id, consent=consent)
-    now = datetime.now(timezone.utc).isoformat()
-    if skipped:
-        count = await _record_survey_skip(redis, scope, item_id)
-        status = "declined" if count >= MAX_CONSECUTIVE_SKIPS else (status_override or "no_response")
-        record = {"status": status, "skipped_at": now, "survey_version": SURVEY_ITEMS_VERSION}
-        await append_research_event(
-            redis, user_id, "survey.skip", props={
-                "item_id": item_id, "status": record["status"], "survey_version": SURVEY_ITEMS_VERSION,
-                "_consent_accepted_at": consent.get("accepted_at"),
-            },
-        )
-    else:
-        status = status_override or "answered"
-        record = {"status": status, "value": value, "answered_at": now, "survey_version": SURVEY_ITEMS_VERSION}
-        await append_research_event(
-            redis, user_id, "survey.answer", props={
-                "item_id": item_id, "value": value, "survey_version": SURVEY_ITEMS_VERSION,
-                "_consent_accepted_at": consent.get("accepted_at"),
-            },
-        )
-
-    record["consent_accepted_at"] = consent.get("accepted_at")
-    if offer_event_id is not None:
-        record["offer_event_id"] = offer_event_id
-    await _update_queue(redis, scope, removals=(item_id,))
-    await save_survey_answer(redis, user_id, scope.storage_id, item_id, record, receipt_id=submission_receipt_id)
-    return record
+async def discard_answered_survey_item(
+    redis: Redis, user_id: str, user_data: dict[str, Any], item_id: str,
+) -> None:
+    await _update_queue(redis, _survey_scope(user_id, user_data), removals=(item_id,))
 
 
 async def clear_survey_on_withdraw(redis: Redis, storage_id: str) -> None:
