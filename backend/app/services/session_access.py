@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Any, TypeVar
 
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
-from app.core.document_updates import DocumentUpdateConflict, update_document
+from app.core.document_updates import DocumentChange, DocumentUpdateConflict, update_document
 from app.core.redis_client import get_json, refresh_json_cache
 from app.models.schemas import UserInDB
 
@@ -39,7 +38,7 @@ async def require_accessible_session(
 
 
 async def update_accessible_session(
-    redis: Redis, session_id: str, user: UserInDB, change: Callable[[dict[str, Any]], _ChangeResult],
+    redis: Redis, session_id: str, user: UserInDB, change: DocumentChange[_ChangeResult],
     *, forbidden_detail: str = "You do not have access to this session",
 ) -> tuple[dict[str, Any], _ChangeResult]:
     def apply(session):
@@ -53,5 +52,7 @@ async def update_accessible_session(
         raise HTTPException(status_code=409, detail="Session is being updated") from None
     if updated is None:
         raise HTTPException(status_code=404, detail="Session not found")
-    await refresh_json_cache(redis, key)
-    return updated
+    session, result, changed = updated
+    if changed:
+        await refresh_json_cache(redis, key)
+    return session, result

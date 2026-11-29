@@ -1058,6 +1058,7 @@ export default function InterviewRoom() {
             round_index: activeFollowup.roundIndex,
             question_index: activeFollowup.questionIndex,
             answer_text: trimmed,
+            layer: activeFollowup.layer,
             stt_failed: lastSttFailedRef.current,
             ...deliveryBody,
           },

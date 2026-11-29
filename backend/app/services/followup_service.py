@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
-from app.core.redis_client import get_json, set_json
+from app.core.document_updates import Unchanged
+from app.core.redis_client import get_json
 from app.models.schemas import UserInDB
 from app.research.pipeline import emit_server_event
-from app.services.session_access import require_accessible_session
+from app.services.session_access import update_accessible_session
 from app.services.answer_validity import assess_answer
 from app.services.followup_engine import (
     OPEN_TYPES,
@@ -25,7 +27,7 @@ from app.services.followup_engine import (
     revision_probe_gap,
     revision_probe_text,
 )
-from app.services.revision_service import _find_question, _session_assigned
+from app.services.session_questions import find_session_question, is_assigned_practice
 
 
 def _now_iso() -> str:
@@ -61,6 +63,33 @@ def _pending_followup(followups: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None
 
 
+@dataclass
+class _FollowupRound:
+    question: dict[str, Any]
+    followups: list[dict[str, Any]]
+    main_answer: str
+    assigned: bool
+    max_layers: int
+    merge_revision_probe: bool
+
+    @property
+    def enabled(self) -> bool:
+        return (
+            self.max_layers > 0
+            and (self.question.get("type") or "professional") in OPEN_TYPES
+            and bool(self.main_answer)
+            and self.question.get("answer_valid") is not False
+        )
+
+    def response(self, pending=None):
+        followup = None if pending is None else {
+            "layer": int(pending.get("layer") or 1),
+            "gap_type": pending.get("gap_type"),
+            "text": pending.get("text"),
+        }
+        return {"followup": followup, "followups": self.followups, "assigned": self.assigned}
+
+
 async def handle_question_followup(
     redis: Redis,
     session_id: str,
@@ -70,218 +99,151 @@ async def handle_question_followup(
     round_index: int,
     question_index: int,
     answer_text: str | None = None,
+    layer: int | None = None,
     stt_failed: bool = False,
     speech: dict[str, Any] | None = None,
     delivery: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    session = await require_accessible_session(redis, session_id, current_user)
-
-    located = _find_question(
-        session,
-        qid,
-        round_index=round_index,
-        question_index=question_index,
-    )
-    if located is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Question not found in session")
-
-    ri, qi, question = located
-    assigned = _session_assigned(session)
-    qtype = question.get("type") or "professional"
-    ts = _now_iso()
-    followups: list[dict[str, Any]] = list(question.get("followups") or [])
-
-    user_data = await get_json(redis, f"user:{session['user_id']}") or {}
-    meta = session.get("metadata") or {}
-    exp_limits = followup_experiment_limits(user_data, meta)
-    max_layers = effective_max_layers(
-        followup_intensity=meta.get("followup_intensity"),
-        difficulty=session.get("difficulty"),
-        experiment_max=exp_limits.get("max_layers"),
-        enabled=bool(exp_limits.get("enabled")),
-    )
-
-    props_base = {
+    props = {
         "session_id": session_id,
         "question_id": qid,
-        "round_index": ri,
-        "question_index": qi,
-        "assigned": assigned,
+        "round_index": round_index,
+        "question_index": question_index,
     }
+    answer_target = None
 
-    if max_layers <= 0 or qtype not in OPEN_TYPES:
-        return {"followup": None, "followups": followups, "assigned": assigned}
+    async def read_round(session):
+        located = find_session_question(
+            session, qid, round_index=round_index, question_index=question_index,
+        )
+        if located is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Question not found in session")
+        _, _, question = located
+        user_data = await get_json(redis, f"user:{session['user_id']}") or {}
+        meta = session.get("metadata") or {}
+        limits = followup_experiment_limits(user_data, meta)
+        max_layers = effective_max_layers(
+            followup_intensity=meta.get("followup_intensity"),
+            difficulty=session.get("difficulty"),
+            experiment_max=limits.get("max_layers"),
+            enabled=bool(limits.get("enabled")),
+        )
+        return _FollowupRound(
+            question, list(question.get("followups") or []), (question.get("answer") or "").strip(),
+            is_assigned_practice(session), max_layers, bool(limits.get("merge_revision_probe")),
+        )
 
-    main_answer = (question.get("answer") or "").strip()
-    if not main_answer:
-        return {"followup": None, "followups": followups, "assigned": assigned}
-
-    if question.get("answer_valid") is False:
-        return {"followup": None, "followups": followups, "assigned": assigned}
-
-    pending = _pending_followup(followups)
-    if answer_text is not None:
-        text = (answer_text or "").strip()
-        validity = assess_answer(text, stt_failed=stt_failed)
-        if pending is None and followups:
-            pending = followups[-1] if not (followups[-1].get("answer") or "").strip() else None
-
+    async def save_answer(session):
+        nonlocal answer_target
+        state = await read_round(session)
+        if not state.enabled:
+            return Unchanged((state.response(), None, False))
+        pending = _pending_followup(state.followups)
+        if pending is None and state.followups and not (state.followups[-1].get("answer") or "").strip():
+            pending = state.followups[-1]
         if pending is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="No pending follow-up to answer",
-            )
+            if answer_target is not None or layer is not None:
+                raise HTTPException(status_code=409, detail="Follow-up is no longer pending")
+            raise HTTPException(status_code=400, detail="No pending follow-up to answer")
 
-        pending["answer"] = text if text else None
-        pending["answered_at"] = ts
-        pending["answer_valid"] = validity["answer_valid"]
-        pending["stt_failed"] = stt_failed
+        pending_layer = int(pending.get("layer") or 1)
+        target = (pending_layer, pending.get("text"), pending.get("ts"), pending.get("answered_at"))
+        if (layer is not None and layer != pending_layer) or (answer_target is not None and answer_target != target):
+            raise HTTPException(status_code=409, detail="Follow-up is no longer pending")
+        answer_target = target
+        text = (answer_text or "").strip()
+        valid = assess_answer(text, stt_failed=stt_failed)["answer_valid"]
+        ts = _now_iso()
+        pending.update(answer=text or None, answered_at=ts, answer_valid=valid, stt_failed=stt_failed)
         if speech is not None:
             pending["speech"] = speech
         if delivery is not None:
             pending["delivery"] = delivery
-
-        if not validity["answer_valid"]:
-            question["followups"] = followups
-            session["rounds"][ri]["questions"][qi] = question
-            session["updated_at"] = ts
-            await set_json(redis, f"session:{session_id}", session)
-            if not assigned:
-                await emit_server_event(
-                    redis,
-                    session["user_id"],
-                    "followup.answered",
-                    {**props_base, "layer": pending.get("layer"), "valid": False},
-                )
-            return {"followup": None, "followups": followups, "assigned": assigned}
-
-        if not assigned:
-            await emit_server_event(
-                redis,
-                session["user_id"],
-                "followup.answered",
-                {
-                    **props_base,
-                    "layer": pending.get("layer"),
-                    "gap_type": pending.get("gap_type"),
-                    "valid": True,
-                },
-            )
-
-        gap_key = pending.get("gap_type") or ""
-        context = _build_context_text(main_answer, followups)
-        if gap_key and not gap_is_filled(
-            context,
-            gap_key,
-            question_title=question.get("title") or "",
-            keywords=question.get("keywords") or [],
-        ):
-            question["followups"] = followups
-            session["rounds"][ri]["questions"][qi] = question
-            session["updated_at"] = ts
-            await set_json(redis, f"session:{session_id}", session)
-            return {"followup": None, "followups": followups, "assigned": assigned}
-
-        question["followups"] = followups
-        session["rounds"][ri]["questions"][qi] = question
+        state.question["followups"] = state.followups
         session["updated_at"] = ts
-        await set_json(redis, f"session:{session_id}", session)
-        pending = None
 
-    elif pending is not None:
-        layer = int(pending.get("layer") or 1)
-        followup_payload = {
-            "layer": layer,
-            "gap_type": pending.get("gap_type"),
-            "text": pending.get("text"),
-        }
-        return {"followup": followup_payload, "followups": followups, "assigned": assigned}
+        gap = pending.get("gap_type")
+        event = {**props, "assigned": state.assigned, "layer": pending.get("layer"), "valid": valid}
+        if valid:
+            event["gap_type"] = gap
+        advance = valid and (
+            not gap or gap_is_filled(
+                _build_context_text(state.main_answer, state.followups), gap,
+                question_title=state.question.get("title") or "", keywords=state.question.get("keywords") or [],
+            )
+        )
+        return state.response(), event, advance
 
-    answered_layers = len([f for f in followups if (f.get("answer") or "").strip()])
-    if answered_layers >= max_layers:
-        return {"followup": None, "followups": followups, "assigned": assigned}
+    async def generate_prompt(session):
+        state = await read_round(session)
+        if not state.enabled:
+            return Unchanged((state.response(), None))
+        pending = _pending_followup(state.followups)
+        if pending is not None:
+            return Unchanged((state.response(pending), None))
 
-    layer = next_followup_layer(followups)
-    if layer > max_layers:
-        return {"followup": None, "followups": followups, "assigned": assigned}
+        next_layer = next_followup_layer(state.followups)
+        answered_layers = sum(bool((row.get("answer") or "").strip()) for row in state.followups)
+        if answered_layers >= state.max_layers or next_layer > state.max_layers:
+            return Unchanged((state.response(), None))
 
-    context = _build_context_text(main_answer, followups)
-    exclude: set[str] = {str(f.get("gap_type")) for f in followups if f.get("gap_type")}
-    if exp_limits.get("merge_revision_probe"):
-        probed = revision_probe_gap(question)
-        if probed:
+        question = state.question
+        context = _build_context_text(state.main_answer, state.followups)
+        title = question.get("title") or ""
+        keywords = question.get("keywords") or []
+        exclude = {str(row["gap_type"]) for row in state.followups if row.get("gap_type")}
+        if state.merge_revision_probe and (probed := revision_probe_gap(question)):
             exclude.add(probed)
+        gap = pick_followup_gap(context, question_title=title, keywords=keywords, exclude=exclude)
+        if not gap:
+            return Unchanged((state.response(), None))
 
-    gap_type = pick_followup_gap(
-        context,
-        question_title=question.get("title") or "",
-        keywords=question.get("keywords") or [],
-        exclude=exclude,
+        text = default_followup_provider.build(
+            layer=next_layer, gap_type=gap, question_title=title, answer_context=context,
+            keywords=keywords, resume_snippet=await _resume_snippet(redis, session),
+        )
+        if not text:
+            return Unchanged((state.response(), None))
+        if state.merge_revision_probe and next_layer == 1:
+            probe_text = revision_probe_text(question)
+            if probe_text and probe_text.strip() == text.strip():
+                return Unchanged((state.response(), None))
+
+        ts = _now_iso()
+        entry = {"layer": next_layer, "gap_type": gap, "text": text, "answer": None, "ts": ts}
+        state.followups.append(entry)
+        question["followups"] = state.followups
+        session["updated_at"] = ts
+        return state.response(entry), state.main_answer
+
+    if answer_text is not None:
+        session, (response, event, advance) = await update_accessible_session(
+            redis, session_id, current_user, save_answer,
+        )
+        if event is not None and not response["assigned"]:
+            await emit_server_event(redis, session["user_id"], "followup.answered", event)
+        if not advance:
+            return response
+
+    session, (response, main_answer) = await update_accessible_session(
+        redis, session_id, current_user, generate_prompt,
     )
-    if not gap_type:
-        return {"followup": None, "followups": followups, "assigned": assigned}
-
-    resume_snippet = await _resume_snippet(redis, session)
-    text = default_followup_provider.build(
-        layer=layer,
-        gap_type=gap_type,
-        question_title=question.get("title") or "",
-        answer_context=context,
-        keywords=question.get("keywords") or [],
-        resume_snippet=resume_snippet,
-    )
-    if not text:
-        return {"followup": None, "followups": followups, "assigned": assigned}
-
-    if exp_limits.get("merge_revision_probe") and layer == 1:
-        probe_text = revision_probe_text(question)
-        if probe_text and probe_text.strip() == text.strip():
-            return {"followup": None, "followups": followups, "assigned": assigned}
-
-    entry = {
-        "layer": layer,
-        "gap_type": gap_type,
-        "text": text,
-        "answer": None,
-        "ts": ts,
-    }
-    followups.append(entry)
-    question["followups"] = followups
-    session["rounds"][ri]["questions"][qi] = question
-    session["updated_at"] = ts
-    await set_json(redis, f"session:{session_id}", session)
+    if main_answer is None:
+        return response
 
     from app.services.conversation_memory_service import append_conversation_turn
 
-    await append_conversation_turn(
-        redis,
-        session["user_id"],
-        scope="interview_1v1",
-        role="user",
-        content=main_answer,
-        intent=gap_type,
-        extra_meta={"session_id": session_id, "question_id": qid, "layer": layer},
-    )
-    await append_conversation_turn(
-        redis,
-        session["user_id"],
-        scope="interview_1v1",
-        role="assistant",
-        content=text,
-        intent=gap_type,
-        extra_meta={"session_id": session_id, "question_id": qid, "layer": layer},
-    )
-
-    if not assigned:
-        await emit_server_event(
-            redis,
-            session["user_id"],
-            "followup.shown",
-            {**props_base, "layer": layer, "gap_type": gap_type},
+    followup = response["followup"]
+    layer = followup["layer"]
+    gap = followup["gap_type"]
+    memory_meta = {"session_id": session_id, "question_id": qid, "layer": layer}
+    for role, content in (("user", main_answer), ("assistant", followup["text"])):
+        await append_conversation_turn(
+            redis, session["user_id"], scope="interview_1v1", role=role, content=content,
+            intent=gap, extra_meta=memory_meta,
         )
-
-    return {
-        "followup": {"layer": layer, "gap_type": gap_type, "text": text},
-        "followups": followups,
-        "assigned": assigned,
-    }
+    if not response["assigned"]:
+        await emit_server_event(redis, session["user_id"], "followup.shown", {
+            **props, "assigned": response["assigned"], "layer": layer, "gap_type": gap,
+        })
+    return response

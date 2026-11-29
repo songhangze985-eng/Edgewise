@@ -453,6 +453,7 @@ class FollowupRequest(APIModel):
     round_index: int = Field(ge=0, le=4)
     question_index: int = Field(ge=0, le=7)
     answer_text: str | None = Field(default=None, max_length=8000)
+    layer: int | None = Field(default=None, ge=1, le=3)
     stt_failed: bool = False
     speech: dict[str, Any] | None = None
     delivery: dict[str, Any] | None = None

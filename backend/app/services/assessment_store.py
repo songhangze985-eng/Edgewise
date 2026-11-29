@@ -33,5 +33,5 @@ async def update_assessment(
     updated = await update_document(redis, f"assessment:{assessment_id}", apply)
     if updated is None:
         raise KeyError("not_found")
-    record, _ = updated
+    record, _, _ = updated
     return record

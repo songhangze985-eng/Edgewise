@@ -185,6 +185,38 @@ async def check_interview_revision(port, token):
     print("PASS: concurrent interview attempts and the revision survived in session history")
 
 
+async def check_interview_followup(port, token):
+    root = "/api/v1/interview/sessions"
+    started = request(port, root, {
+        "metadata": {"taxonomy_mode": "60_40_blueprint", "followup_intensity": 3},
+    }, token)
+    session = f"{root}/{started['id']}"
+    index, item = next(
+        (index, row) for index, row in enumerate(started["rounds"][0]["questions"])
+        if row["type"] == "general"
+    )
+    position = {"round_index": 0, "question_index": index}
+    request(port, f"{session}/score-answer", {
+        **position, "answer_text": "这是一次普通的活动，我一直配合其他同学，按照老师要求完成分配给我的部分。",
+    }, token)
+    path = f"{session}/questions/{item['id']}/followup"
+    first, second = await asyncio.gather(*(
+        asyncio.to_thread(request, port, path, position, token) for _ in range(2)
+    ))
+    assert first["followup"] and first["followup"] == second["followup"], (first, second)
+    assert first["followup"]["layer"] == 1
+    assert len(first["followups"]) == len(second["followups"]) == 1
+    try:
+        request(port, path, {**position, "layer": 2, "answer_text": "迟到作答"}, token)
+        raise AssertionError("A stale follow-up layer was accepted")
+    except HTTPError as exc:
+        assert exc.code == 409, exc.code
+    request(port, path, {**position, "layer": 1, "answer_text": "简短作答"}, token)
+    saved = request(port, session, token=token)["rounds"][0]["questions"][index]["followups"]
+    assert saved[0]["answer"] == "简短作答" and saved[0]["answer_valid"] is False
+    print("PASS: concurrent follow-up requests shared one prompt and rejected the wrong layer")
+
+
 def download_event_rows(port, token):
     req = Request(f"http://127.0.0.1:{port}/api/v1/research/export/events",
                   headers={"Authorization": f"Bearer {token}"})
@@ -361,6 +393,7 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
             check_lgd_completion(api_port, practice_token)
             asyncio.run(check_interview_answer_concurrency(api_port, practice_token))
             asyncio.run(check_interview_revision(api_port, practice_token))
+            asyncio.run(check_interview_followup(api_port, practice_token))
         result = request(api_port, base + "/research/events", {"events": [{"event": "feedback.view"}]}, token)
         assert result["accepted"] == 0 and result["outcomes"][0]["reason"] == "consent_required", result
         try:

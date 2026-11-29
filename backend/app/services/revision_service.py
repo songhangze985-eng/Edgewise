@@ -12,6 +12,7 @@ from redis.asyncio import Redis
 from app.models.schemas import UserInDB
 from app.research.pipeline import emit_server_event
 from app.services.session_access import update_accessible_session
+from app.services.session_questions import find_session_question, is_assigned_practice
 from app.services.answer_validity import assess_answer
 from app.services.logic_scorer import score_logic_answer
 from app.services.professional_scorer import score_professional_answer
@@ -20,35 +21,6 @@ from app.services.revision_feedback import OPEN_TYPES, default_feedback_provider
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _find_question(
-    session: dict[str, Any],
-    qid: str,
-    *,
-    round_index: int | None,
-    question_index: int | None,
-) -> tuple[int, int, dict[str, Any]] | None:
-    rounds = session.get("rounds") or []
-    if round_index is not None and question_index is not None:
-        if round_index < len(rounds):
-            questions = rounds[round_index].get("questions") or []
-            if question_index < len(questions):
-                q = questions[question_index]
-                if q.get("id") == qid:
-                    return round_index, question_index, q
-        return None
-
-    for ri, rnd in enumerate(rounds):
-        for qi, q in enumerate(rnd.get("questions") or []):
-            if q.get("id") == qid:
-                return ri, qi, q
-    return None
-
-
-def _session_assigned(session: dict[str, Any]) -> bool:
-    meta = session.get("metadata") or {}
-    return meta.get("source") == "experiment_assigned_practice"
 
 
 async def _bump_revision_stats(
@@ -134,7 +106,7 @@ async def record_question_attempt(
     attempt_id = uuid4().hex
 
     def apply(session):
-        located = _find_question(
+        located = find_session_question(
             session,
             qid,
             round_index=round_index,
@@ -145,7 +117,7 @@ async def record_question_attempt(
 
         ri, qi, question = located
         qtype = question.get("type") or "professional"
-        assigned = _session_assigned(session)
+        assigned = is_assigned_practice(session)
 
         attempts: list[dict[str, Any]] = list(question.get("attempts") or [])
         ts = _now_iso()
@@ -240,14 +212,14 @@ async def apply_revision_decision(
     skip: bool = False,
 ) -> dict[str, Any]:
     def apply(session):
-        located = _find_question(
+        located = find_session_question(
             session, qid, round_index=round_index, question_index=question_index,
         )
         if located is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Question not found in session")
 
         ri, qi, question = located
-        assigned = _session_assigned(session)
+        assigned = is_assigned_practice(session)
         ts = _now_iso()
         revision: dict[str, Any] = dict(question.get("revision") or {})
         session["updated_at"] = ts

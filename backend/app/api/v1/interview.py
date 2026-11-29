@@ -157,6 +157,7 @@ async def post_question_followup(
         round_index=payload.round_index,
         question_index=payload.question_index,
         answer_text=payload.answer_text,
+        layer=payload.layer,
         stt_failed=payload.stt_failed,
         speech=payload.speech,
         delivery=payload.delivery,

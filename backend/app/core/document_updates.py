@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
-from typing import Any, TypeVar
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from inspect import isawaitable
+from typing import Any, Generic, TypeVar
 
 from redis.asyncio import Redis
 
@@ -17,29 +19,47 @@ class DocumentUpdateConflict(Exception):
     """A document changed repeatedly while applying an update."""
 
 
+@dataclass(frozen=True)
+class Unchanged(Generic[_ChangeResult]):
+    """Return an authoritative result without committing a new document revision."""
+
+    result: _ChangeResult
+
+
+DocumentChange = Callable[
+    [dict[str, Any]], _ChangeResult | Unchanged[_ChangeResult] | Awaitable[_ChangeResult | Unchanged[_ChangeResult]]
+]
+
+
 async def update_document(
-    redis: Redis, key: str, change: Callable[[dict[str, Any]], _ChangeResult]
-) -> tuple[dict[str, Any], _ChangeResult] | None:
+    redis: Redis, key: str, change: DocumentChange[_ChangeResult]
+) -> tuple[dict[str, Any], _ChangeResult, bool] | None:
     """Apply a replayable change to the durable record without overwriting a newer revision."""
     collection_name, document_id = key_to_collection_and_id(key)
     collection = mongo_store.collection(collection_name)
 
     for _ in range(_MAX_UPDATE_ATTEMPTS):
         stored = await collection.find_one({"_id": document_id})
-        if stored is None:
+        source = stored
+        if source is None:
             raw = await redis.get(key)
             if raw is None or raw == NULL_SENTINEL:
                 return None
-            record = json.loads(raw)
-            output = change(record)
+            source = json.loads(raw)
+        record = {field: value for field, value in source.items() if not field.startswith("_")}
+        output = change(record)
+        if isawaitable(output):
+            output = await output
+        if isinstance(output, Unchanged):
+            return record, output.result, False
+
+        if stored is None:
             if await collection.insert_if_absent(document_id, {
                 **record, "_cache_key": key, "_collection": collection_name, "_document_version": 1,
             }):
-                return record, output
+                return record, output, True
             continue
 
-        record = {field: value for field, value in stored.items() if not field.startswith("_")}
-        output = change(record)
         version = stored.get("_document_version", 0)
         result = await collection.update_one(
             {"_id": document_id,
@@ -49,5 +69,5 @@ async def update_document(
             upsert=False,
         )
         if result["matched_count"]:
-            return record, output
+            return record, output, True
     raise DocumentUpdateConflict
