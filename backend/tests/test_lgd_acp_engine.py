@@ -40,7 +40,9 @@ class FakeRedis:
     async def get(self, key: str):
         return self.store.get(key)
 
-    async def set(self, key: str, value: str, ex=None):
+    async def set(self, key: str, value: str, ex=None, *, nx=False):
+        if nx and key in self.store:
+            return None
         self.store[key] = value
         return True
 

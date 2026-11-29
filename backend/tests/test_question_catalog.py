@@ -98,3 +98,23 @@ class TestQuestionCatalog(unittest.IsolatedAsyncioTestCase):
         await set_json(self.redis, "question:builder-code", {**fixtures[0], "title": "Edited coding item"})
         coding, _ = await build_coding_session(self.redis, mode="interview", question_id="builder-code")
         self.assertEqual(coding[0]["questions"][0]["title"], "Edited coding item")
+
+    async def test_slow_cache_miss_cannot_replace_a_concurrent_write(self):
+        from app.core.mongo_client import mongo_store
+
+        for key, original in (
+            ("session:late-backfill", {"id": "late-backfill", "score": 20}),
+            ("session:late-sentinel", None),
+        ):
+            with self.subTest(key=key):
+                newer = {"id": key.split(":")[1], "score": 90}
+
+                async def read_older_snapshot(lookup_key):
+                    self.assertEqual(lookup_key, key)
+                    await set_json(self.redis, key, newer)
+                    return original
+
+                await self.redis.delete(key)
+                with patch.object(mongo_store, "find_by_cache_key", side_effect=read_older_snapshot):
+                    self.assertEqual(await get_json(self.redis, key), original)
+                self.assertEqual(await get_json(self.redis, key), newer)

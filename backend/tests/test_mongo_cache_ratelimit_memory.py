@@ -74,7 +74,9 @@ class FakeRedis:
     async def get(self, key: str):
         return self.data.get(key)
 
-    async def set(self, key: str, value: str, ex: int | None = None):
+    async def set(self, key: str, value: str, ex: int | None = None, *, nx=False):
+        if nx and key in self.data:
+            return None
         self.data[key] = value
         self.ttls[key] = -1 if ex is None else ex
         return True

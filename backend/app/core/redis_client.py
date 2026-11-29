@@ -58,13 +58,6 @@ def _resolve_ttl_with_jitter(key: str, explicit_ex: int | None = None) -> int:
     return max(60, base + random.randint(0, 120))
 
 
-async def _safe_redis_set(redis: Redis, key: str, value: str, ex: int | None = None) -> None:
-    try:
-        await redis.set(key, value, ex=ex)
-    except TypeError:
-        await redis.set(key, value)
-
-
 async def _safe_redis_delete(redis: Redis, key: str) -> None:
     if hasattr(redis, "delete"):
         try:
@@ -108,7 +101,7 @@ async def set_json(redis: Redis, key: str, data: dict[str, Any], ex: int | None 
     _SYNCED_KEYS_SEEN.add(key)
     ttl = _resolve_ttl_with_jitter(key, ex)
     serialized = json.dumps(data, ensure_ascii=False)
-    await _safe_redis_set(redis, key, serialized, ex=ttl)
+    await redis.set(key, serialized, ex=ttl)
     if key.startswith("question:"):
         _CACHE_TELEMETRY["invalidations"] += 1
         await _safe_redis_delete(redis, QUESTIONS_LIST_CACHE_KEY)
@@ -151,14 +144,16 @@ async def get_json(redis: Redis, key: str) -> dict[str, Any] | None:
     _CACHE_TELEMETRY["misses"] += 1
     doc = await mongo_store.find_by_cache_key(key)
     if doc is not None:
-        _CACHE_TELEMETRY["mongo_backfills"] += 1
         _SYNCED_KEYS_SEEN.add(key)
         ttl = _resolve_ttl_with_jitter(key)
-        await _safe_redis_set(redis, key, json.dumps(doc, ensure_ascii=False), ex=ttl)
+        # The durable read may have started before a concurrent write published its cache value.
+        inserted = await redis.set(key, json.dumps(doc, ensure_ascii=False), ex=ttl, nx=True)
+        if inserted:
+            _CACHE_TELEMETRY["mongo_backfills"] += 1
         return doc
 
     # Cache null sentinel briefly to protect MongoDB from repeated lookups of missing IDs
-    await _safe_redis_set(redis, key, NULL_SENTINEL, ex=NULL_SENTINEL_TTL)
+    await redis.set(key, NULL_SENTINEL, ex=NULL_SENTINEL_TTL, nx=True)
     return None
 
 
