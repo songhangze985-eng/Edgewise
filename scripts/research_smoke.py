@@ -29,12 +29,12 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def request(port, path, body=None, token=None):
+def request(port, path, body=None, token=None, *, method=None):
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     payload = json.dumps(body).encode() if body is not None else None
-    with urlopen(Request(f"http://127.0.0.1:{port}{path}", payload, headers), timeout=5) as response:
+    with urlopen(Request(f"http://127.0.0.1:{port}{path}", payload, headers, method=method), timeout=5) as response:
         return json.load(response)
 
 
@@ -54,6 +54,36 @@ async def check_assessment_concurrency(port, token):
     assert [item["id"] for item in completed["aptitude_items"] if item["answered"]] == item_ids
     assert sum(row["answered"] for row in completed["report"]["aptitude"]["by_category"].values()) == 2
     print("PASS: assessment retained concurrent answers and scored both in the report")
+
+
+async def check_coding_concurrency(port):
+    auth_path = "/api/v1/auth"
+    credentials = {"email": "coding-smoke@example.test", "password": "Testing123!"}
+    request(port, f"{auth_path}/register", {**credentials, "name": "Coding Smoke"})
+    token = request(port, f"{auth_path}/login", credentials)["access_token"]
+    prefix = "/api/v1/coding/sessions"
+    started = request(port, prefix, {"mode": "interview"}, token)
+    session_id = started["id"]
+    question_id = started["rounds"][0]["questions"][0]["id"]
+    attempts = [
+        asyncio.to_thread(request, port, f"{prefix}/{session_id}/attempts", {
+            "question_id": question_id, "language": "javascript", "source": source,
+            "kind": "submit", "tests_passed": 2, "tests_total": 2,
+        }, token)
+        for source in ("first", "second")
+    ]
+    metadata = asyncio.to_thread(
+        request, port, f"/api/v1/interview/sessions/{session_id}/metadata",
+        {"metadata": {"smoke_tag": "kept"}}, token, method="PATCH",
+    )
+    await asyncio.gather(*attempts, metadata)
+    completed = request(port, f"{prefix}/{session_id}/complete", {}, token)
+    cached = request(port, f"/api/v1/interview/sessions/{session_id}", token=token)
+    assert {item["source"] for item in completed["code_attempts"]} == {"first", "second"}
+    assert cached["score"] == completed["score"] == 100
+    assert cached["metadata"]["smoke_tag"] == "kept"
+    assert cached["code_attempts"] == completed["code_attempts"]
+    print("PASS: coding retained concurrent submissions and published the complete report")
 
 
 def download_event_rows(port, token):
@@ -227,6 +257,7 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
         token = login["access_token"]
         if mongo_uri:
             asyncio.run(check_assessment_concurrency(api_port, token))
+            asyncio.run(check_coding_concurrency(api_port))
         result = request(api_port, base + "/research/events", {"events": [{"event": "feedback.view"}]}, token)
         assert result["accepted"] == 0 and result["outcomes"][0]["reason"] == "consent_required", result
         try:

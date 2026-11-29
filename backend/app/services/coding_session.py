@@ -8,7 +8,7 @@ from typing import Any
 
 from redis.asyncio import Redis
 
-from app.core.redis_client import load_question_catalog, set_json
+from app.core.redis_client import load_question_catalog
 from app.data.coding_seed import CODING_FOLLOWUP_TEMPLATES, SEED_CODING_QUESTIONS
 from app.models.schemas import (
     CodingAttemptRecord,
@@ -20,7 +20,7 @@ from app.models.schemas import (
 )
 from app.research.pipeline import emit_server_event
 from app.services.practice_completion import mark_practice_completed
-from app.services.session_access import require_accessible_session
+from app.services.session_access import update_accessible_session
 from app.services.session_service import create_interview_session
 
 
@@ -151,27 +151,27 @@ async def record_coding_attempt(
     current_user: UserInDB,
     redis: Redis,
 ) -> dict:
-    session = await require_accessible_session(redis, session_id, current_user, forbidden_detail="Forbidden")
-
     now = datetime.now(timezone.utc).isoformat()
     attempt = {
         **payload.model_dump(),
         "recorded_at": now,
     }
-    session.setdefault("code_attempts", []).append(attempt)
+    def apply(session):
+        session.setdefault("code_attempts", []).append(attempt)
 
-    rounds = session.get("rounds") or []
-    for rnd in rounds:
-        for q in rnd.get("questions") or []:
-            if q.get("id") == payload.question_id:
-                q["tests_passed"] = payload.tests_passed
-                q["tests_total"] = payload.tests_total
-                q["last_language"] = payload.language
-                if payload.tests_total and payload.tests_total > 0:
-                    q["score"] = round(100.0 * payload.tests_passed / payload.tests_total, 1)
+        rounds = session.get("rounds") or []
+        for rnd in rounds:
+            for q in rnd.get("questions") or []:
+                if q.get("id") == payload.question_id:
+                    q["tests_passed"] = payload.tests_passed
+                    q["tests_total"] = payload.tests_total
+                    q["last_language"] = payload.language
+                    if payload.tests_total and payload.tests_total > 0:
+                        q["score"] = round(100.0 * payload.tests_passed / payload.tests_total, 1)
 
-    session["updated_at"] = now
-    await set_json(redis, f"session:{session_id}", session)
+        session["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+    await update_accessible_session(redis, session_id, current_user, apply, forbidden_detail="Forbidden")
 
     event_name = "coding.run" if payload.kind == "run" else "coding.submit"
     await emit_server_event(
@@ -196,14 +196,14 @@ async def patch_explain_transcript(
     current_user: UserInDB,
     redis: Redis,
 ) -> SessionResponse:
-    session = await require_accessible_session(redis, session_id, current_user, forbidden_detail="Forbidden")
+    def apply(session):
+        session["explain_transcript"] = payload.transcript
+        if payload.speech_metrics:
+            coding = session.setdefault("metadata", {}).setdefault("coding", {})
+            coding["explain_speech_metrics"] = payload.speech_metrics
+        session["updated_at"] = datetime.now(timezone.utc).isoformat()
 
-    session["explain_transcript"] = payload.transcript
-    if payload.speech_metrics:
-        coding = session.setdefault("metadata", {}).setdefault("coding", {})
-        coding["explain_speech_metrics"] = payload.speech_metrics
-    session["updated_at"] = datetime.now(timezone.utc).isoformat()
-    await set_json(redis, f"session:{session_id}", session)
+    session = await update_accessible_session(redis, session_id, current_user, apply, forbidden_detail="Forbidden")
 
     word_count = len((payload.transcript or "").split())
     await emit_server_event(
@@ -224,14 +224,14 @@ async def complete_coding_session(
     current_user: UserInDB,
     redis: Redis,
 ) -> SessionResponse:
-    session = await require_accessible_session(redis, session_id, current_user, forbidden_detail="Forbidden")
+    def apply(session):
+        now = datetime.now(timezone.utc).isoformat()
+        mark_practice_completed(session, now=now)
+        final = score_coding_from_attempts(session)
+        session["score"] = final
+        session["score_status"] = "ok" if final is not None else "insufficient"
+        coding = (session.get("metadata") or {}).get("coding") or {}
+        session["duration_minutes"] = coding.get("duration_minutes")
 
-    now = datetime.now(timezone.utc).isoformat()
-    mark_practice_completed(session, now=now)
-    final = score_coding_from_attempts(session)
-    session["score"] = final
-    session["score_status"] = "ok" if final is not None else "insufficient"
-    coding = (session.get("metadata") or {}).get("coding") or {}
-    session["duration_minutes"] = coding.get("duration_minutes")
-    await set_json(redis, f"session:{session_id}", session)
+    session = await update_accessible_session(redis, session_id, current_user, apply, forbidden_detail="Forbidden")
     return SessionResponse.model_validate(session)

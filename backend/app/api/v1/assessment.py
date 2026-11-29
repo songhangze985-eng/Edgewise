@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from redis.asyncio import Redis
 
 from app.api.deps import get_current_user, get_redis
+from app.core.document_updates import DocumentUpdateConflict
 from app.models.schemas import (
     AssessmentAnswerSubmit,
     AssessmentSessionResponse,
@@ -11,7 +12,6 @@ from app.models.schemas import (
 )
 from app.research.pipeline import emit_server_event
 from app.services import assessment_service
-from app.services.assessment_store import AssessmentUpdateConflict
 
 router = APIRouter(prefix="/assessment", tags=["assessment"])
 
@@ -51,7 +51,7 @@ async def post_assessment_answer(
         raise HTTPException(status_code=404, detail="Item not found") from None
     except PermissionError:
         raise HTTPException(status_code=403, detail="Forbidden") from None
-    except AssessmentUpdateConflict:
+    except DocumentUpdateConflict:
         raise HTTPException(status_code=409, detail="Assessment is being updated") from None
     except ValueError as exc:
         msg = str(exc)
@@ -75,7 +75,7 @@ async def complete_assessment_session(
         raise HTTPException(status_code=404, detail="Assessment not found") from None
     except PermissionError:
         raise HTTPException(status_code=403, detail="Forbidden") from None
-    except AssessmentUpdateConflict:
+    except DocumentUpdateConflict:
         raise HTTPException(status_code=409, detail="Assessment is being updated") from None
 
     report = row.get("report") or {}

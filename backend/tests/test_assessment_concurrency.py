@@ -64,8 +64,8 @@ class TestAssessmentConcurrency(unittest.IsolatedAsyncioTestCase):
         final = await mongo_store.find_by_cache_key("assessment:practice")
         self.assertEqual([item.get("choice_index") for item in final["aptitude_items"]], [0, 0])
         stored = await self.collection.find_one({"_id": "assessment:practice"})
-        self.assertEqual(stored["_assessment_version"], 2)
-        self.assertNotIn("_assessment_version", response)
+        self.assertEqual(stored["_document_version"], 2)
+        self.assertNotIn("_document_version", response)
 
     async def test_late_answer_cannot_reopen_completed_assessment(self):
         response = await self.overlap_write(

@@ -7,6 +7,7 @@ from fastapi import HTTPException
 
 from app.api.v1.coding import complete_coding_session
 from app.api.v1.interview import HrPressureProbeRequest, create_session_hr_pressure_probe, get_session
+from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.core.redis_client import NULL_SENTINEL
 from app.services.case_service import handle_case_clarify
 
@@ -17,6 +18,9 @@ class TestPracticeSessionAccess(unittest.IsolatedAsyncioTestCase):
         self.other = SimpleNamespace(id="other", is_admin=False)
         self.admin = SimpleNamespace(id="admin", is_admin=True)
         self.redis = AsyncMock()
+        storage = patch.object(mongo_store, "collection", return_value=LocalMongoCollection("sessions"))
+        storage.start()
+        self.addCleanup(storage.stop)
         self.redis.get.return_value = json.dumps({
             "id": "practice",
             "user_id": self.owner.id,
@@ -50,7 +54,7 @@ class TestPracticeSessionAccess(unittest.IsolatedAsyncioTestCase):
             with self.subTest(user=user.id):
                 row = await get_session("practice", user, self.redis)
                 self.assertEqual(row.user_id, self.owner.id)
-                with patch("app.services.coding_session.set_json", new_callable=AsyncMock) as save:
+                with patch("app.services.session_access.refresh_json_cache", new_callable=AsyncMock) as save:
                     row = await complete_coding_session("practice", user, self.redis)
                 self.assertEqual(row.status, "completed")
                 self.assertEqual(row.user_id, self.owner.id)

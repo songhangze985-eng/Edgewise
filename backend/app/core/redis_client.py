@@ -107,6 +107,27 @@ async def set_json(redis: Redis, key: str, data: dict[str, Any], ex: int | None 
         await _safe_redis_delete(redis, QUESTIONS_LIST_CACHE_KEY)
 
 
+async def refresh_json_cache(redis: Redis, key: str) -> None:
+    """Publish the current durable value without replacing another publisher's result."""
+    async with redis.pipeline() as transaction:
+        for _ in range(8):
+            try:
+                await transaction.watch(key)
+                doc = await mongo_store.find_by_cache_key(key)
+                transaction.multi()
+                if doc is None:
+                    transaction.delete(key)
+                else:
+                    transaction.set(key, json.dumps(doc, ensure_ascii=False), ex=_resolve_ttl_with_jitter(key))
+                await transaction.execute()
+            except WatchError:
+                continue
+            _SYNCED_KEYS_SEEN.add(key)
+            return
+        # Leave a contested key to a subsequent cache-aside read.
+        await redis.delete(key)
+
+
 async def _maybe_lazy_repair_legacy_key(redis: Redis, key: str, parsed: Any) -> None:
     """Ensure legacy Redis keys with no TTL (`ttl == -1`) are durably synced to MongoDB before expiring."""
     if not isinstance(parsed, dict) or key in _SYNCED_KEYS_SEEN:

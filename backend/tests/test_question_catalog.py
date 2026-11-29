@@ -118,3 +118,30 @@ class TestQuestionCatalog(unittest.IsolatedAsyncioTestCase):
                 with patch.object(mongo_store, "find_by_cache_key", side_effect=read_older_snapshot):
                     self.assertEqual(await get_json(self.redis, key), original)
                 self.assertEqual(await get_json(self.redis, key), newer)
+
+    async def test_delayed_projection_cannot_replace_a_newer_projection(self):
+        from app.core.mongo_client import mongo_store
+        from app.core.redis_client import refresh_json_cache
+
+        key = "session:projection-race"
+        await set_json(self.redis, key, {"id": "projection-race", "score": 20})
+        reached, release = asyncio.Event(), asyncio.Event()
+        read = mongo_store.find_by_cache_key
+
+        async def pause_old_read(lookup_key):
+            document = await read(lookup_key)
+            if document["score"] == 20:
+                reached.set()
+                await release.wait()
+            return document
+
+        with patch.object(mongo_store, "find_by_cache_key", side_effect=pause_old_read):
+            early = asyncio.create_task(refresh_json_cache(self.redis, key))
+            try:
+                await asyncio.wait_for(reached.wait(), timeout=2)
+                await mongo_store.upsert_by_cache_key(key, {"id": "projection-race", "score": 90})
+                await refresh_json_cache(self.redis, key)
+            finally:
+                release.set()
+                await early
+        self.assertEqual((await get_json(self.redis, key))["score"], 90)

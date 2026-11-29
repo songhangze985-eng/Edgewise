@@ -12,7 +12,7 @@ from app.core.redis_client import get_json, set_json
 from app.models.schemas import InterviewSessionComplete, InterviewSessionCreate, SessionResponse, UserInDB
 from app.research.pipeline import emit_server_event
 from app.services.practice_completion import mark_practice_completed
-from app.services.session_access import require_accessible_session
+from app.services.session_access import require_accessible_session, update_accessible_session
 from app.services.answer_validity import assess_answer
 from app.services.copilot_triage import get_copilot_practice_attribution
 from app.services.interview_config import ROUND_WEIGHTS
@@ -880,20 +880,19 @@ async def patch_interview_session_metadata(
     current_user: UserInDB,
     metadata_patch: dict[str, Any],
 ) -> SessionResponse:
-    session = await require_accessible_session(redis, session_id, current_user)
+    def apply(session):
+        if session.get("status") == "completed":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot update metadata for a completed session",
+            )
 
-    if session.get("status") == "completed":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot update metadata for a completed session",
-        )
+        now = datetime.now(timezone.utc).isoformat()
+        session["metadata"] = {
+            **session.get("metadata", {}),
+            **{key: value for key, value in metadata_patch.items() if key != "day14_followup"},
+        }
+        session["updated_at"] = now
 
-    now = datetime.now(timezone.utc).isoformat()
-    session["metadata"] = {
-        **session.get("metadata", {}),
-        **{key: value for key, value in metadata_patch.items() if key != "day14_followup"},
-    }
-    session["updated_at"] = now
-
-    await set_json(redis, f"session:{session_id}", session)
+    session = await update_accessible_session(redis, session_id, current_user, apply)
     return SessionResponse.model_validate(session)

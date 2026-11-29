@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.models.schemas import InterviewSessionComplete
 from app.services import coding_session, session_service
 
@@ -36,13 +37,16 @@ class TestPracticeCompletion(unittest.IsolatedAsyncioTestCase):
         self.record["type"] = "coding"
         self.record["rounds"] = [{"questions": [{"tests_passed": 1, "tests_total": 2}]}]
         with (
-            patch("app.services.session_access.get_json", side_effect=self.read),
-            patch.object(coding_session, "set_json", side_effect=self.write),
+            patch.object(mongo_store, "collection", return_value=LocalMongoCollection("sessions")),
+            patch("app.services.session_access.refresh_json_cache", new_callable=AsyncMock),
             patch.object(coding_session, "datetime") as clock,
         ):
             clock.now.side_effect = [datetime.fromisoformat(FIRST), datetime.fromisoformat(RETRY)]
+            await mongo_store.upsert_by_cache_key("session:practice", self.record)
             first = await coding_session.complete_coding_session("practice", self.user, self.redis)
-            self.record["rounds"][0]["questions"][0]["tests_passed"] = 2
+            current = await mongo_store.find_by_cache_key("session:practice")
+            current["rounds"][0]["questions"][0]["tests_passed"] = 2
+            await mongo_store.upsert_by_cache_key("session:practice", current)
             retry = await coding_session.complete_coding_session("practice", self.user, self.redis)
 
         self.assertEqual((first.completed_at, retry.completed_at, retry.updated_at), (FIRST, FIRST, RETRY))
