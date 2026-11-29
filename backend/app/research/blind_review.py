@@ -31,12 +31,12 @@ def blind_pool_document_key(payload: str) -> str:
 
 async def enqueue_posttest_for_blind_review(
     redis: Redis, user_id: str, answer: str, *,
-    posttest_session_id: str | None = None, consent_accepted_at: str | None = None,
+    posttest_session_id: str | None = None, consent: dict[str, Any] | None = None,
 ) -> None:
-    if consent_accepted_at is None:
+    if consent is None:
         user_data = await get_json(redis, f"user:{user_id}") or {}
-        consent_accepted_at = (user_data.get("research_consent") or {}).get("accepted_at")
-    item = {"user_id": user_id, "answer": answer, "consent_accepted_at": consent_accepted_at}
+        consent = user_data.get("research_consent") or {}
+    item = {"user_id": user_id, "answer": answer, "consent_accepted_at": consent.get("accepted_at")}
     if posttest_session_id:
         item["posttest_session_id"] = posttest_session_id
     payload = json.dumps(item, ensure_ascii=False)

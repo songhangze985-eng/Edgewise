@@ -75,7 +75,13 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.collections_patch.start()
         self.addCleanup(self.collections_patch.stop)
         self.redis = StreamRedis()
+        self.enterContext(patch("app.core.document_updates.refresh_json_cache", side_effect=self.publish_cache))
+        self.enterContext(patch.object(research_service, "refresh_json_cache", side_effect=self.publish_cache))
         await set_json(self.redis, "user:u1", {"id": "u1", "research_consent": {"accepted": True}})
+
+    async def publish_cache(self, redis, key):
+        record = await mongo_store.find_by_cache_key(key)
+        await redis.set(key, json.dumps(record))
 
     async def test_practice_completion_and_consent_withdrawal_preserve_each_other(self):
         completed_at = "2026-01-01T10:00:00+00:00"
@@ -94,16 +100,11 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.redis, user, ResearchConsentUpdate(accepted=False),
             )
 
-        async def publish(_, cache_key):
-            record = await mongo_store.find_by_cache_key(cache_key)
-            await self.redis.set(cache_key, json.dumps(record))
-
         users = mongo_store.collection("users")
         for delayed, meanwhile in ((complete, withdraw), (withdraw, complete)):
             with self.subTest(delayed=delayed.__name__):
                 await set_json(self.redis, key, {"id": "u1", "research_consent": {"accepted": True}})
-                with patch("app.core.document_updates.refresh_json_cache", side_effect=publish):
-                    self.assertIsNone(await overlap_document_writes(users, delayed, meanwhile))
+                self.assertIsNone(await overlap_document_writes(users, delayed, meanwhile))
                 record = await mongo_store.find_by_cache_key(key)
                 self.assertEqual(record["experiment_practice_completed_at"], completed_at)
                 self.assertEqual(record["continuity_anchor"]["topic"], session["topic"])
@@ -1174,12 +1175,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
                    "experiment_assignment": {"arm": "00"}}
         await set_json(self.redis, "user:u1", inviter)
 
-        async def publish(redis, key):
-            record = await mongo_store.find_by_cache_key(key)
-            await redis.set(key, json.dumps(record))
-
-        with patch("app.core.document_updates.refresh_json_cache", side_effect=publish):
-            await research_service.assign_experiment_arm(self.redis, "u1")
+        await research_service.assign_experiment_arm(self.redis, "u1")
         invitee = {"id": "u2", "referred_by": "u1", "research_consent": {"accepted": True}}
         await set_json(self.redis, "user:u2", invitee)
         await set_json(self.redis, "research:invite_event:u1:u2", {"created_at": "2026-01-01T00:00:00Z"})
@@ -1426,6 +1422,120 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([review["posttest_session_id"] for review in reviews], original_ids)
         events = self.redis.streams["research:event:u1"]
         self.assertEqual(sum(row["event"] == "posttest.open" for _, row in events), 1)
+
+    async def test_posttest_completion_cannot_restore_withdrawn_consent(self):
+        user = SimpleNamespace(id="u1", is_admin=False)
+        await set_json(self.redis, "user:u1", {
+            "id": user.id, "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00Z"},
+            "posttest_due_at": "2026-01-08T00:00:00Z",
+        })
+
+        def submit():
+            return submit_posttest_answer(self.redis, user, "同时完成的后测")
+
+        def withdraw():
+            return research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=False))
+
+        outcome = await overlap_document_writes(mongo_store.collection("users"), submit, withdraw)
+        self.assertIsInstance(outcome, HTTPException)
+        self.assertEqual(outcome.status_code, 409)
+        saved = await mongo_store.find_by_cache_key("user:u1")
+        self.assertFalse(saved["research_consent"]["accepted"])
+        self.assertNotIn("posttest_completed_at", saved)
+
+    async def test_posttest_stops_before_reserving_a_receipt_if_admission_is_stale(self):
+        user = SimpleNamespace(id="u1", is_admin=False)
+        await set_json(self.redis, "user:u1", {
+            "id": user.id, "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00Z"},
+            "posttest_due_at": "2026-01-08T00:00:00Z",
+            "invite_code": "ALLOTTED", "experiment_assignment": {"arm": "00"},
+        })
+        receipts = mongo_store.collection("system_indexes")
+        receipt_id = "research:posttest-submission:u1"
+        find_one = receipts.find_one
+
+        async def replace_consent(query):
+            if query.get("_id") == receipt_id:
+                for accepted in (False, True):
+                    await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=accepted))
+            return await find_one(query)
+
+        with patch.object(receipts, "find_one", side_effect=replace_consent):
+            with self.assertRaises(HTTPException) as stale:
+                await submit_posttest_answer(self.redis, user, "过期的提交")
+        self.assertEqual(stale.exception.status_code, 409)
+        self.assertIsNone(await find_one({"_id": receipt_id}))
+        self.assertEqual(await mongo_store.list_collection_docs("sessions", {"user_id": user.id}), [])
+        self.assertNotIn("posttest.open", [event["event"] for _, event in self.redis.streams["research:event:u1"]])
+
+    async def test_posttest_derivation_and_review_keep_the_admitted_cycle(self):
+        user = SimpleNamespace(id="u1", is_admin=False)
+        await set_json(self.redis, "user:u1", {
+            "id": user.id, "research_consent": {"accepted": True},
+            "posttest_due_at": "2026-01-08T00:00:00Z",
+            "invite_code": "ALLOTTED", "experiment_assignment": {"arm": "00"},
+        })
+
+        async def change_cycle_then_queue(*args, **kwargs):
+            for accepted in (False, True):
+                await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=accepted))
+            await enqueue_posttest_for_blind_review(*args, **kwargs)
+
+        with patch.object(research_service, "enqueue_posttest_for_blind_review", side_effect=change_cycle_then_queue):
+            with self.assertRaises(HTTPException) as stale:
+                await submit_posttest_answer(self.redis, user, "旧周期答卷")
+        self.assertEqual(stale.exception.status_code, 409)
+        new_auto = await get_auto_fields(self.redis, user.id)
+        self.assertTrue({"J1", "posttest_answer", "posttest_status"}.isdisjoint(new_auto))
+        previous_auto = await mongo_store.find_by_cache_key(auto_hash_key(user.id))
+        self.assertEqual(previous_auto["fields"]["posttest_answer"], "旧周期答卷")
+        self.assertEqual(await list_blind_review_batch(self.redis), [])
+        reviews = await mongo_store.list_collection_docs("surveys", {"doc_type": "blind_review_pool"})
+        self.assertIsNone(json.loads(reviews[0]["payload"])["consent_accepted_at"])
+
+    async def test_posttest_retry_finalizes_the_receipt_after_user_commit(self):
+        user = SimpleNamespace(id="u1", is_admin=False)
+        await set_json(self.redis, "user:u1", {
+            "id": user.id, "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00Z"},
+            "posttest_due_at": "2026-01-08T00:00:00Z",
+        })
+        receipt_id = "research:posttest-submission:u1"
+        receipts = mongo_store.collection("system_indexes")
+        update_one = receipts.update_one
+
+        async def fail_receipt(query, update, **kwargs):
+            if query.get("_id") == receipt_id and update.get("$set", {}).get("status") == "completed":
+                raise OSError("receipt unavailable")
+            return await update_one(query, update, **kwargs)
+
+        with patch.object(receipts, "update_one", side_effect=fail_receipt):
+            with self.assertRaisesRegex(OSError, "receipt unavailable"):
+                await submit_posttest_answer(self.redis, user, "原始答卷")
+        saved = await mongo_store.find_by_cache_key("user:u1")
+        with patch.object(research_service, "enqueue_posttest_for_blind_review", new_callable=AsyncMock) as review:
+            resumed = await submit_posttest_answer(self.redis, user, "原始答卷")
+        self.assertEqual(resumed["id"], saved["posttest_session_id"])
+        self.assertEqual((await receipts.find_one({"_id": receipt_id}))["status"], "completed")
+        review.assert_not_awaited()
+
+    async def test_posttest_retry_republishes_an_already_committed_user(self):
+        user = SimpleNamespace(id="u1", is_admin=False)
+        key = "user:u1"
+        await set_json(self.redis, key, {
+            "id": user.id, "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00Z"},
+            "posttest_due_at": "2026-01-08T00:00:00Z",
+        })
+        with patch("app.core.document_updates.refresh_json_cache", side_effect=OSError("cache unavailable")):
+            with self.assertRaisesRegex(OSError, "cache unavailable"):
+                await submit_posttest_answer(self.redis, user, "答卷")
+        users = mongo_store.collection("users")
+        saved = await users.find_one({"_id": key})
+        self.assertNotIn("posttest_session_id", json.loads(await self.redis.get(key)))
+        self.assertTrue((await get_posttest_status(self.redis, user)).completed)
+        resumed = await submit_posttest_answer(self.redis, user, "答卷")
+        self.assertEqual(resumed["id"], saved["posttest_session_id"])
+        self.assertEqual(await users.find_one({"_id": key}), saved)
+        self.assertEqual(json.loads(await self.redis.get(key))["posttest_session_id"], resumed["id"])
 
     async def test_posttest_is_unavailable_without_active_consent(self):
         for consent in ({}, {"accepted": False}, {"accepted": True, "withdrawn_at": "2026-01-01"}):

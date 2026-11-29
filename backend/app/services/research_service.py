@@ -15,7 +15,7 @@ from redis.asyncio import Redis
 from app.core.document_updates import DocumentUpdateConflict, Unchanged, update_cached_document
 from app.core.index_store import get_all_user_ids, get_user_session_ids, index_add_user_session
 from app.core.mongo_client import mongo_store
-from app.core.redis_client import get_json, set_json
+from app.core.redis_client import get_json, refresh_json_cache, set_json
 from app.data.posttest_probes import POSTTEST_PROBES
 from app.models.schemas import (
     ExperimentAssignmentView,
@@ -29,7 +29,7 @@ from app.models.schemas import (
 )
 from app.research.admin_stats.privacy import export_user_pseudonym
 from app.research.blind_review import enqueue_posttest_for_blind_review, get_posttest_review_export
-from app.research.auto_fields import set_auto_field
+from app.research.auto_fields import set_auto_fields
 from app.research.events import current_cycle_posttest_dates
 from app.research.pipeline import emit_server_event
 from app.research.survey_engine import clear_survey_on_withdraw
@@ -461,7 +461,7 @@ async def get_posttest_status(
     *,
     accelerate: bool = False,
 ) -> ResearchPosttestStatus:
-    user_data = await get_json(redis, f"user:{user.id}")
+    user_data = await _read_posttest_user(redis, user.id)
     if user_data is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
@@ -473,12 +473,15 @@ async def get_posttest_status(
         if user_data is None or not user_research_eligible(user_data):
             return ResearchPosttestStatus()
 
+    return _posttest_status(user_data)
+
+
+def _posttest_status(user_data: dict[str, Any]) -> ResearchPosttestStatus:
     now = datetime.now(timezone.utc)
     due_at = _parse_iso(user_data.get("posttest_due_at"))
     completed_at = user_data.get("posttest_completed_at")
 
     due = bool(due_at and now >= due_at and not completed_at)
-    overdue = bool(due_at and now >= due_at and not completed_at)
     completed = bool(completed_at)
     followup_open = open_day14_followup(user_data, now) is not None
 
@@ -486,7 +489,7 @@ async def get_posttest_status(
 
     return ResearchPosttestStatus(
         due=due,
-        overdue=overdue,
+        overdue=due,
         completed=completed,
         due_at=user_data.get("posttest_due_at"),
         completed_at=completed_at,
@@ -496,33 +499,55 @@ async def get_posttest_status(
     )
 
 
+async def _read_posttest_user(redis: Redis, user_id: str) -> dict[str, Any] | None:
+    key = f"user:{user_id}"
+    record = await mongo_store.find_by_cache_key(key)
+    return record if record is not None else await get_json(redis, key)
+
+
+def _require_posttest_cycle(user: dict[str, Any] | None, cycle: str | None) -> dict[str, Any]:
+    record = user or {}
+    consent = record.get("research_consent") or {}
+    if not user_research_eligible(record) or consent.get("accepted_at") != cycle:
+        raise HTTPException(status_code=409, detail="后测所属同意周期已变更")
+    return consent
+
+
 async def _finish_posttest_submission(
     redis: Redis, session: dict[str, Any], answer: str, cycle: str | None,
 ) -> dict[str, Any]:
     user_id, session_id = session["user_id"], session["id"]
-    latest = await get_json(redis, f"user:{user_id}") or {}
-    if not user_research_eligible(latest) or latest["research_consent"].get("accepted_at") != cycle:
-        raise HTTPException(status_code=409, detail="后测所属同意周期已变更")
-    if latest.get("posttest_session_id") == session_id:
-        return session
+    key = f"user:{user_id}"
+    latest = await _read_posttest_user(redis, user_id) or {}
+    consent = _require_posttest_cycle(latest, cycle)
+    if latest.get("posttest_session_id") != session_id:
+        completed_at = session["completed_at"]
+        await index_add_user_session(redis, user_id, session_id, datetime.fromisoformat(completed_at).timestamp())
+        await enqueue_posttest_for_blind_review(
+            redis, user_id, answer, posttest_session_id=session_id, consent=consent,
+        )
+        await set_auto_fields(
+            redis, user_id, {"J1": answer, "posttest_answer": answer, "posttest_status": "done"}, consent=consent,
+        )
 
-    completed_at = session["completed_at"]
-    await index_add_user_session(redis, user_id, session_id, datetime.fromisoformat(completed_at).timestamp())
-    await enqueue_posttest_for_blind_review(
-        redis, user_id, answer, posttest_session_id=session_id, consent_accepted_at=cycle,
-    )
-    await set_auto_field(redis, user_id, "J1", answer)
-    await set_auto_field(redis, user_id, "posttest_answer", answer)
-    await set_auto_field(redis, user_id, "posttest_status", "done")
-    latest = await get_json(redis, f"user:{user_id}") or {}
-    if not user_research_eligible(latest) or latest["research_consent"].get("accepted_at") != cycle:
-        raise HTTPException(status_code=409, detail="后测所属同意周期已变更")
-    latest["posttest_completed_at"] = completed_at
-    latest["posttest_session_id"] = session_id
-    latest["updated_at"] = datetime.now(timezone.utc).isoformat()
-    await set_json(redis, f"user:{user_id}", latest)
+        def complete(record: dict[str, Any]) -> None | Unchanged[None]:
+            _require_posttest_cycle(record, cycle)
+            if record.get("posttest_session_id") == session_id:
+                return Unchanged(None)
+            record["posttest_completed_at"] = completed_at
+            record["posttest_session_id"] = session_id
+            record["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+        saved = await update_cached_document(redis, key, complete)
+        if saved is None:
+            _require_posttest_cycle(None, cycle)
+
+    cached = await get_json(redis, key) or {}
+    if cached.get("posttest_session_id") != session_id:
+        await refresh_json_cache(redis, key)
     await mongo_store.collection("system_indexes").update_one(
-        {"_id": f"research:posttest-submission:{user_id}", "session_id": session_id},
+        {"_id": f"research:posttest-submission:{user_id}", "session_id": session_id,
+         "status": {"$ne": "completed"}},
         {"$set": {"status": "completed"}},
         upsert=False,
     )
@@ -567,7 +592,7 @@ async def get_stalled_posttest_receipt_counts() -> dict[str, int]:
 async def _resume_posttest_submission(
     redis: Redis, user_id: str, receipt: dict[str, Any] | None, fingerprint: str, answer: str,
 ) -> dict[str, Any]:
-    user_data = await get_json(redis, f"user:{user_id}") or {}
+    user_data = await _read_posttest_user(redis, user_id) or {}
     if not user_research_eligible(user_data):
         raise HTTPException(status_code=403, detail="Research consent required")
     if receipt is not None:
@@ -585,7 +610,7 @@ async def submit_posttest_answer(
     user: UserInDB,
     answer: str,
 ) -> dict[str, Any]:
-    user_data = await get_json(redis, f"user:{user.id}")
+    user_data = await _read_posttest_user(redis, user.id)
     if user_data is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     if not user_research_eligible(user_data):
@@ -600,7 +625,7 @@ async def submit_posttest_answer(
     if user_data.get("posttest_completed_at"):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Posttest already completed")
 
-    status_view = await get_posttest_status(redis, user)
+    status_view = _posttest_status(user_data)
     if not status_view.due and not user.is_admin:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Posttest is not due yet")
 
@@ -610,6 +635,7 @@ async def submit_posttest_answer(
     created_at, date_value, time_value = now_iso, now.date().isoformat(), now.strftime("%H:%M")
     session_id = uuid4().hex
     cycle = (user_data.get("research_consent") or {}).get("accepted_at")
+    _require_posttest_cycle(await _read_posttest_user(redis, user.id), cycle)
     if not await receipts.insert_if_absent(receipt_id, {
         "doc_type": "posttest_submission_receipt",
         "status": "processing",
@@ -622,7 +648,9 @@ async def submit_posttest_answer(
         receipt = await receipts.find_one({"_id": receipt_id})
         return await _resume_posttest_submission(redis, user.id, receipt, fingerprint, trimmed)
 
-    await emit_server_event(redis, user.id, "posttest.open", {"due_at": user_data.get("posttest_due_at")})
+    await emit_server_event(redis, user.id, "posttest.open", {
+        "due_at": user_data.get("posttest_due_at"), "_consent_accepted_at": cycle,
+    })
     assignment = user_data.get("experiment_assignment") or {}
     transcript = [
         {"role": "system", "text": "研究追访：匹配难度独立追问（Day 7）"},

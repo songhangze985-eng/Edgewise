@@ -203,6 +203,53 @@ async def check_legacy_invite_allocation(port, redis_port):
     print("PASS: concurrent legacy profiles resolved one committed invitation code")
 
 
+async def check_posttest_completion_recovery(redis):
+    from fastapi import HTTPException
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.models.schemas import ResearchConsentUpdate
+    from app.services.research_service import set_research_consent, submit_posttest_answer
+
+    consent = {"accepted": True, "accepted_at": "2026-01-01T00:00:00+00:00"}
+    due = "2026-01-08T00:00:00+00:00"
+    users = mongo_store.collection("users")
+    withdrawn = SimpleNamespace(id="posttest-withdrawal-smoke", is_admin=False)
+    withdrawn_key = f"user:{withdrawn.id}"
+    await set_json(redis, withdrawn_key, {"id": withdrawn.id, "research_consent": consent, "posttest_due_at": due})
+    update_one = users.update_one
+
+    async def withdraw_before_completion(query, update, **kwargs):
+        if query.get("_id") == withdrawn_key and update.get("$set", {}).get("posttest_session_id"):
+            await set_research_consent(redis, withdrawn, ResearchConsentUpdate(accepted=False))
+        return await update_one(query, update, **kwargs)
+
+    with patch.object(users, "update_one", side_effect=withdraw_before_completion):
+        try:
+            await submit_posttest_answer(redis, withdrawn, "同意撤回前提交的答卷")
+            raise AssertionError("Posttest committed after withdrawal")
+        except HTTPException as exc:
+            assert exc.status_code == 409
+    record = await users.find_one({"_id": withdrawn_key})
+    assert record["research_consent"]["accepted"] is False and "posttest_session_id" not in record
+
+    learner = SimpleNamespace(id="posttest-retry-smoke", is_admin=False)
+    key = f"user:{learner.id}"
+    await set_json(redis, key, {"id": learner.id, "research_consent": consent, "posttest_due_at": due})
+    with patch("app.core.document_updates.refresh_json_cache", side_effect=OSError("publication interrupted")):
+        try:
+            await submit_posttest_answer(redis, learner, "可重试答卷")
+            raise AssertionError("Expected cache publication failure")
+        except OSError as exc:
+            assert str(exc) == "publication interrupted"
+    saved = await users.find_one({"_id": key})
+    result = await submit_posttest_answer(redis, learner, "可重试答卷")
+    assert await users.find_one({"_id": key}) == saved
+    assert json.loads(await redis.get(key))["posttest_session_id"] == result["id"] == saved["posttest_session_id"]
+    receipt = await mongo_store.collection("system_indexes").find_one({"_id": f"research:posttest-submission:{learner.id}"})
+    assert receipt["status"] == "completed"
+    print("PASS: posttest preserved a concurrent withdrawal and recovered cache publication without rewriting completion")
+
+
 async def check_interview_answer_concurrency(port, token):
     root = "/api/v1/interview/sessions"
     started = request(port, root, {"rounds": [{"name": "Interview", "question_count": 2}]}, token)
@@ -419,7 +466,19 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
     if mongo_uri:
         env.update({"MONGODB_URI": mongo_uri, "MONGODB_DB_NAME": mongo_db_name, "MONGODB_STRICT_LIVE": "true"})
         os.environ.update({"MONGODB_URI": mongo_uri, "MONGODB_DB_NAME": mongo_db_name, "MONGODB_STRICT_LIVE": "true"})
-    api = subprocess.Popen([python, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(api_port)], cwd=root / "backend", env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    api_fixture = """
+import sys
+import uvicorn
+from app.services import research_service
+
+# Wait for a real due date in both storage modes.
+research_service.POSTTEST_DAYS = 2 / 86400
+uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
+"""
+    api = subprocess.Popen(
+        [python, "-c", api_fixture, str(api_port)], cwd=root / "backend", env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
     try:
         wait_for_api(api, api_port)
         sys.path.insert(0, str(root / "backend"))
@@ -572,18 +631,11 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
         except HTTPError as exc:
             assert exc.code == 403, exc.code
 
-        async def set_test_due_date():
-            client = from_url(f"redis://127.0.0.1:{redis_port}/0", decode_responses=True)
-            try:
-                key = f"user:{login['user']['id']}"
-                record = json.loads(await client.get(key))
-                record["posttest_due_at"] = consent["accepted_at"]
-                await client.set(key, json.dumps(record, ensure_ascii=False), keepttl=True)
-            finally:
-                await client.aclose()
-
-        asyncio.run(set_test_due_date())
-        status = request(api_port, base + "/research/posttest/status", token=token)
+        for _ in range(30):
+            status = request(api_port, base + "/research/posttest/status", token=token)
+            if status["due"]:
+                break
+            time.sleep(0.1)
         assert status["due"] is True, status
         posttest_payload = {"answer": "我会先完成影响最大的任务，再验证效果。"}
         posttest = request(api_port, base + "/research/posttest/submit", posttest_payload, token)
@@ -1171,6 +1223,7 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
                             assert "user:conflict" in json.loads(file.read_text())
                         assert (await target.find_one({"_id": "user:conflict"}))["name"] == "live"
                         assert (await target.find_one({"_id": "user:new"}))["name"] == "new"
+                    await check_posttest_completion_recovery(client)
                 finally:
                     await client.aclose()
                     await mongo_store._motor_client.drop_database(mongo_db_name)

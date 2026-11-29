@@ -17,14 +17,17 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-async def _auto_storage_id(redis: Redis, user_id: str) -> str:
-    user = await get_json(redis, f"user:{user_id}") or {}
-    consent = user.get("research_consent") or {}
+def _storage_id_for_consent(user_id: str, consent: dict[str, Any]) -> str:
     if consent.get("had_declined"):
         cycle = consent.get("accepted_at") or "unknown"
         digest = hashlib.sha256(cycle.encode()).hexdigest()
         return f"{user_id}:cycle:{digest}"
     return user_id
+
+
+async def _auto_storage_id(redis: Redis, user_id: str) -> str:
+    user = await get_json(redis, f"user:{user_id}") or {}
+    return _storage_id_for_consent(user_id, user.get("research_consent") or {})
 
 
 async def get_auto_value_raw(redis: Redis, user_id: str, field: str) -> str | None:
@@ -46,20 +49,37 @@ async def set_auto_field(
     *,
     source_event_id: str | None = None,
 ) -> None:
-    storage_id = await _auto_storage_id(redis, user_id)
+    await set_auto_fields(redis, user_id, {field: value}, source_event_id=source_event_id)
+
+
+async def set_auto_fields(
+    redis: Redis,
+    user_id: str,
+    fields: dict[str, Any],
+    *,
+    source_event_id: str | None = None,
+    consent: dict[str, Any] | None = None,
+) -> None:
+    """Persist fields together under one consent scope."""
+    storage_id = (
+        await _auto_storage_id(redis, user_id) if consent is None else _storage_id_for_consent(user_id, consent)
+    )
     key, meta_key = auto_hash_key(storage_id), auto_meta_key(storage_id)
-    serialized = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
     meta = {
         "computed_at": _now_iso(),
         "rule_version": RULE_VERSION,
         "source_event_id": source_event_id,
     }
     await mongo_store.update_nested_fields(
-        key, nested_attr="fields", updates={field: value},
-        base_fields={"user_id": user_id, "doc_type": "research_auto", f"metadata.{field}": meta},
+        key, nested_attr="fields", updates=fields,
+        base_fields={"user_id": user_id, "doc_type": "research_auto",
+                     **{f"metadata.{field}": meta for field in fields}},
     )
-    await redis.hset(key, field, serialized)
-    await redis.hset(meta_key, field, json.dumps(meta, ensure_ascii=False))
+    serialized_meta = json.dumps(meta, ensure_ascii=False)
+    for field, value in fields.items():
+        serialized = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        await redis.hset(key, field, serialized)
+        await redis.hset(meta_key, field, serialized_meta)
 
 
 async def increment_auto_counter(
