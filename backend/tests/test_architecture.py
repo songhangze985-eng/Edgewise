@@ -46,11 +46,14 @@ class TestArchitecture(unittest.TestCase):
             if isinstance(node, ast.Attribute):
                 self.assertNotEqual(node.attr, "set_json", f"{source}:{node.lineno}")
 
-    def test_user_account_updates_use_versioned_documents(self):
+    def test_account_and_session_updates_use_versioned_documents(self):
         root = Path(__file__).resolve().parents[1] / "app"
         creators = {
-            ("services/auth_service.py", "register_user"),
-            ("services/seed_service.py", "seed_demo_user_if_needed"),
+            ("services/auth_service.py", "register_user"): "f'user:{user_id}'",
+            ("services/seed_service.py", "seed_demo_user_if_needed"): "f'user:{user_id}'",
+            ("services/research_service.py", "submit_posttest_answer"): "f'session:{session_id}'",
+            ("services/session_service.py", "create_interview_session"): "f'session:{session_id}'",
+            ("services/seed_service.py", "seed_demo_sessions_if_needed"): "f'session:{session_id}'",
         }
         write_key_position = {"set_json": 1, "upsert_by_cache_key": 0, "update_nested_fields": 0}
         for source in root.rglob("*.py"):
@@ -67,16 +70,16 @@ class TestArchitecture(unittest.TestCase):
                     key = next((arg.value for arg in call.keywords if arg.arg == "key"),
                                call.args[position] if len(call.args) > position else None)
                     parts = key.values if isinstance(key, ast.JoinedStr) else []
-                    explicit_account_key = (
-                        len(parts) == 2 and isinstance(parts[0], ast.Constant) and parts[0].value == "user:"
+                    explicit_record_key = (
+                        len(parts) == 2 and isinstance(parts[0], ast.Constant) and parts[0].value in ("user:", "session:")
                         and isinstance(parts[1], ast.FormattedValue)
                     ) or (
                         isinstance(key, ast.Constant) and isinstance(key.value, str)
-                        and key.value.startswith("user:") and key.value.count(":") == 1
+                        and key.value.startswith(("user:", "session:")) and key.value.count(":") == 1
                     )
-                    if explicit_account_key:
-                        creation = (source.relative_to(root).as_posix(), function.name) in creators
+                    if explicit_record_key:
+                        creation = creators.get((source.relative_to(root).as_posix(), function.name))
                         self.assertTrue(
-                            creation and name == "set_json" and ast.unparse(key) == "f'user:{user_id}'",
-                            f"{source}:{call.lineno} must update the account with update_cached_document",
+                            name == "set_json" and ast.unparse(key) == creation,
+                            f"{source}:{call.lineno} must update the document with update_cached_document",
                         )

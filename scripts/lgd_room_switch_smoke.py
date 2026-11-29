@@ -35,7 +35,18 @@ document.addEventListener('DOMContentLoaded', async () => {
     await wait(() => start() && !start().disabled); start().click(); await wait(() => phase() === '审题');
     await fetch('/fixture/release');
     await fetch('/fixture/saved');
-    await fetch('/fixture/result', {method:'POST',body: JSON.stringify({phase:phase() || 'finished'})});
+    const afterRelease = phase();
+    if (afterRelease !== '审题') throw new Error('Late score changed the next room: ' + afterRelease);
+    for (const label of ['审题','按序发言','自由抢答','总结汇报','考官追问']) {
+      await wait(() => phase() === label); skip().click();
+    }
+    const revise = () => [...document.querySelectorAll('button')].find(b => b.textContent.trim() === '会修订');
+    await wait(revise);
+    revise().click();
+    await wait(() => document.body.textContent.includes('请重试研究反馈') && revise() && !revise().disabled);
+    revise().click();
+    await wait(() => !revise());
+    await fetch('/fixture/result', {method:'POST',body: JSON.stringify({phase:afterRelease, retried:true})});
   } catch (error) {
     await fetch('/fixture/result', {method:'POST',body: JSON.stringify({error:String(error)})});
   }
@@ -52,7 +63,7 @@ def exercise(chrome):
     release = threading.Event()
     saved = threading.Event()
     finished = threading.Event()
-    handoffs, sessions, results = [], [], []
+    handoffs, sessions, followups, results = [], [], [], []
 
     class Handler(SimpleHTTPRequestHandler):
         def __init__(self, *args):
@@ -61,8 +72,8 @@ def exercise(chrome):
         def log_message(self, *args):
             pass
 
-        def reply(self, data, mime="application/json"):
-            self.send_response(200)
+        def reply(self, data, mime="application/json", status=200):
+            self.send_response(status)
             self.send_header("Content-Type", mime)
             self.end_headers()
             self.wfile.write(data.encode())
@@ -97,6 +108,10 @@ def exercise(chrome):
                 return self.reply('{"score":88}')
             if self.path.endswith("/lgd/handoff"):
                 handoffs.append(body["room_id"])
+            elif self.path.endswith("/research-followup"):
+                followups.append(body)
+                if len(followups) == 1:
+                    return self.reply('{"detail":"请重试研究反馈"}', status=503)
             elif self.path.endswith("/complete"):
                 sessions.append((body["metadata"]["room_id"], body["score"]))
                 saved.set()
@@ -113,9 +128,11 @@ def exercise(chrome):
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             assert finished.wait(40), "Room switch scenario did not finish"
-            assert results == [{"phase": "审题"}], results
-            assert handoffs == ["first"], handoffs
-            assert sessions == [("first", 88)], sessions
+            assert results == [{"phase": "审题", "retried": True}], results
+            assert handoffs == ["first", "second"], handoffs
+            assert sessions == [("first", 88), ("second", 88)], sessions
+            assert len(followups) == 2 and followups[0] == followups[1], followups
+            assert followups[0]["revised"] and followups[0]["submission_id"], followups
         finally:
             room_ready.set()
             release.set()
@@ -127,4 +144,4 @@ def exercise(chrome):
 
 if __name__ == "__main__":
     exercise(sys.argv[1])
-    print("PASS: the originating room retained its score and the next room remained in reading")
+    print("PASS: room switching preserved the originating score and follow-up retry reused its submission ID")

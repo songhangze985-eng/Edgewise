@@ -30,7 +30,7 @@ from app.services.recruiting_dossier_service import (
     generate_hr_pressure_followup_probe,
     run_resume_screener_agent,
 )
-from app.services.research_service import apply_research_followup
+from app.services.research_followup import apply_research_followup
 from app.services.revision_service import apply_revision_decision, record_question_attempt
 from app.services.session_service import (
     complete_interview_session,
@@ -231,7 +231,7 @@ async def submit_research_followup(
         redis,
         session_id,
         current_user,
-        payload.model_dump(exclude_unset=True),
+        payload,
     )
     return SessionResponse.model_validate(session)
 

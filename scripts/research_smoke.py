@@ -160,6 +160,23 @@ async def check_practice_completion_with_withdrawal(port, token):
             "user_id": public_user["id"], "event": "research.arm.assigned",
         }) == 1
     print("PASS: concurrent first consents saved one assignment, incentive and assignment event")
+    followup = request(port, sessions, {"type": "interview"}, token)
+    followup_path = f"{sessions}/{followup['id']}"
+    request(port, f"{followup_path}/complete", {"duration_minutes": 1}, token)
+    followup_payload = {"viewed_feedback": True, "revised": True, "submission_id": "retry-smoke"}
+    response = request(port, f"{followup_path}/research-followup", followup_payload, token)
+    assert request(port, f"{followup_path}/research-followup", followup_payload, token) == response
+    try:
+        request(port, f"{followup_path}/research-followup", {**followup_payload, "revised": False}, token)
+        raise AssertionError("A follow-up ID accepted a changed submission")
+    except HTTPError as exc:
+        assert exc.code == 409
+    assert response["metadata"]["research_path"]["revised"] and "research_followup_deliveries" not in response
+    with MongoClient(mongo_uri) as mongo:
+        events = mongo[mongo_db_name].research_events
+        for event in ("feedback.view", "answer.revise"):
+            assert events.count_documents({"event": event, "props.session_id": followup["id"]}) == 1
+    print("PASS: research follow-up retries kept one session update and one copy of each event")
     practice = request(port, sessions, {
         "type": "interview",
         "topic": "实验指派练习",
@@ -248,6 +265,44 @@ async def check_posttest_completion_recovery(redis):
     receipt = await mongo_store.collection("system_indexes").find_one({"_id": f"research:posttest-submission:{learner.id}"})
     assert receipt["status"] == "completed"
     print("PASS: posttest preserved a concurrent withdrawal and recovered cache publication without rewriting completion")
+
+
+async def check_followup_event_recovery(redis):
+    from fastapi import HTTPException
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.models.schemas import ResearchFollowupUpdate
+    from app.research import events
+    from app.research.auto_fields import get_auto_fields
+    from app.services.research_followup import apply_research_followup
+
+    user = SimpleNamespace(id="followup-retry-smoke", is_admin=False)
+    await set_json(redis, f"user:{user.id}", {"id": user.id, "research_consent": {"accepted": True}})
+    session_id = "followup-recovery-smoke"
+    await set_json(redis, f"session:{session_id}", {"id": session_id, "user_id": user.id, "status": "completed"})
+    payload = ResearchFollowupUpdate(viewed_feedback=True, revised=True, submission_id="after-store")
+    persist = events.persist_stream_event
+
+    async def interrupt_after_storage(owner, event, *args, **kwargs):
+        await persist(owner, event, *args, **kwargs)
+        if event == "answer.revise":
+            raise OSError("confirmation interrupted")
+
+    with patch.object(events, "persist_stream_event", side_effect=interrupt_after_storage):
+        try:
+            await apply_research_followup(redis, session_id, user, payload)
+            raise AssertionError("Expected pending follow-up after storage interruption")
+        except HTTPException as exc:
+            assert exc.status_code == 503
+    recovered = await apply_research_followup(redis, session_id, user, payload)
+    assert recovered["metadata"]["research_path"]["revised"] is True
+    stream = await redis.xrange(f"research:event:{user.id}")
+    assert sum(row["event"] == "answer.revise" for _, row in stream) == 1
+    persisted = await mongo_store.collection("research_events").count_documents({
+        "user_id": user.id, "event": "answer.revise",
+    })
+    assert persisted == (await get_auto_fields(redis, user.id))["revision_count"] == 1
+    print("PASS: follow-up recovered after event storage without repeating the stream or derived count")
 
 
 async def check_referral_and_membership(port, admin_token, invite_codes):
@@ -1270,6 +1325,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                         assert (await target.find_one({"_id": "user:conflict"}))["name"] == "live"
                         assert (await target.find_one({"_id": "user:new"}))["name"] == "new"
                     await check_posttest_completion_recovery(client)
+                    await check_followup_event_recovery(client)
                 finally:
                     await client.aclose()
                     await mongo_store._motor_client.drop_database(mongo_db_name)

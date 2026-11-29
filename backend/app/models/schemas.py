@@ -96,6 +96,7 @@ class ResearchFollowupUpdate(APIModel):
     viewed_feedback: bool | None = None
     revised: bool | None = None
     declined_revision_reason: str | None = Field(default=None, max_length=500)
+    submission_id: str | None = Field(default=None, min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 class ResearchClientEvent(APIModel):

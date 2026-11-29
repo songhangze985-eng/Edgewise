@@ -15,7 +15,7 @@ from redis.asyncio import Redis
 from app.core.document_updates import DocumentUpdateConflict, Unchanged, update_cached_document
 from app.core.index_store import get_all_user_ids, get_user_session_ids, index_add_user_session
 from app.core.mongo_client import mongo_store
-from app.core.redis_client import get_json, refresh_json_cache, set_json
+from app.core.redis_client import get_durable_json, get_json, refresh_json_cache, set_json
 from app.data.posttest_probes import POSTTEST_PROBES
 from app.models.schemas import (
     ExperimentAssignmentView,
@@ -34,7 +34,7 @@ from app.research.events import current_cycle_posttest_dates
 from app.research.pipeline import emit_server_event
 from app.research.survey_engine import clear_survey_on_withdraw
 from app.services.referral_reward_service import apply_experiment_referral_incentive
-from app.services.session_access import require_accessible_session
+from app.services.research_followup import session_without_followup_deliveries
 from app.services.referral_service import ensure_user_invite_code
 
 PRODUCT_VERSION = "1.0.0-mvp"
@@ -461,7 +461,7 @@ async def get_posttest_status(
     *,
     accelerate: bool = False,
 ) -> ResearchPosttestStatus:
-    user_data = await _read_posttest_user(redis, user.id)
+    user_data = await get_durable_json(redis, f"user:{user.id}")
     if user_data is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
@@ -499,12 +499,6 @@ def _posttest_status(user_data: dict[str, Any]) -> ResearchPosttestStatus:
     )
 
 
-async def _read_posttest_user(redis: Redis, user_id: str) -> dict[str, Any] | None:
-    key = f"user:{user_id}"
-    record = await mongo_store.find_by_cache_key(key)
-    return record if record is not None else await get_json(redis, key)
-
-
 def _require_posttest_cycle(user: dict[str, Any] | None, cycle: str | None) -> dict[str, Any]:
     record = user or {}
     consent = record.get("research_consent") or {}
@@ -518,7 +512,7 @@ async def _finish_posttest_submission(
 ) -> dict[str, Any]:
     user_id, session_id = session["user_id"], session["id"]
     key = f"user:{user_id}"
-    latest = await _read_posttest_user(redis, user_id) or {}
+    latest = await get_durable_json(redis, key) or {}
     consent = _require_posttest_cycle(latest, cycle)
     if latest.get("posttest_session_id") != session_id:
         completed_at = session["completed_at"]
@@ -592,7 +586,7 @@ async def get_stalled_posttest_receipt_counts() -> dict[str, int]:
 async def _resume_posttest_submission(
     redis: Redis, user_id: str, receipt: dict[str, Any] | None, fingerprint: str, answer: str,
 ) -> dict[str, Any]:
-    user_data = await _read_posttest_user(redis, user_id) or {}
+    user_data = await get_durable_json(redis, f"user:{user_id}") or {}
     if not user_research_eligible(user_data):
         raise HTTPException(status_code=403, detail="Research consent required")
     if receipt is not None:
@@ -610,7 +604,7 @@ async def submit_posttest_answer(
     user: UserInDB,
     answer: str,
 ) -> dict[str, Any]:
-    user_data = await _read_posttest_user(redis, user.id)
+    user_data = await get_durable_json(redis, f"user:{user.id}")
     if user_data is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     if not user_research_eligible(user_data):
@@ -635,7 +629,7 @@ async def submit_posttest_answer(
     created_at, date_value, time_value = now_iso, now.date().isoformat(), now.strftime("%H:%M")
     session_id = uuid4().hex
     cycle = (user_data.get("research_consent") or {}).get("accepted_at")
-    _require_posttest_cycle(await _read_posttest_user(redis, user.id), cycle)
+    _require_posttest_cycle(await get_durable_json(redis, f"user:{user.id}"), cycle)
     if not await receipts.insert_if_absent(receipt_id, {
         "doc_type": "posttest_submission_receipt",
         "status": "processing",
@@ -736,58 +730,6 @@ async def record_session_completion(redis: Redis, session: dict[str, Any]) -> No
 
     key = f"user:{session['user_id']}"
     await update_cached_document(redis, key, change)
-
-
-async def apply_research_followup(
-    redis: Redis,
-    session_id: str,
-    current_user: UserInDB,
-    payload: dict[str, Any],
-) -> dict[str, Any]:
-    session = await require_accessible_session(redis, session_id, current_user)
-
-    if session.get("status") != "completed":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Research follow-up is only available for completed sessions",
-        )
-
-    now = datetime.now(timezone.utc).isoformat()
-    metadata = session.get("metadata") or {}
-    research_path = dict(metadata.get("research_path") or {})
-
-    if payload.get("viewed_feedback") is True and not research_path.get("viewed_feedback_at"):
-        research_path["viewed_feedback_at"] = now
-        await emit_server_event(
-            redis,
-            session["user_id"],
-            "feedback.view",
-            {"session_id": session_id},
-        )
-    if "revised" in payload and payload["revised"] is not None:
-        research_path["revised"] = payload["revised"]
-        research_path["followup_submitted_at"] = now
-        if payload["revised"] is True:
-            await emit_server_event(
-                redis,
-                session["user_id"],
-                "answer.revise",
-                {"session_id": session_id},
-            )
-    if payload.get("declined_revision_reason") is not None:
-        research_path["declined_revision_reason"] = payload["declined_revision_reason"]
-        await emit_server_event(
-            redis,
-            session["user_id"],
-            "feedback.reject",
-            {"session_id": session_id, "reason": payload["declined_revision_reason"]},
-        )
-
-    metadata["research_path"] = research_path
-    session["metadata"] = metadata
-    session["updated_at"] = now
-    await set_json(redis, f"session:{session_id}", session)
-    return session
 
 
 def _transcript_length(metadata: dict[str, Any]) -> int:
@@ -935,7 +877,7 @@ async def export_research_jsonl(redis: Redis, *, anonymize: bool) -> str:
         consent = user_data.get("research_consent") or {}
         assignment = user_data.get("experiment_assignment") or {}
         document = {
-            "session": session,
+            "session": session_without_followup_deliveries(session),
             "research_export": {
                 "user_id": export_user_pseudonym(user_data["id"]) if anonymize else user_data["id"],
                 "consent_version": consent.get("version"),

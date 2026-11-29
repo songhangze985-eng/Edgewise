@@ -17,7 +17,7 @@ from app.core.mongo_client import mongo_store
 from app.core.rate_limiter import api_rate_limiter
 from app.core.redis_client import get_cache_telemetry
 from app.models.schemas import UserInDB
-from app.research.client_events import get_stalled_event_receipt_counts
+from app.research.event_delivery import get_stalled_event_receipt_counts
 from app.services.research_service import get_stalled_posttest_receipt_counts
 
 router = APIRouter(prefix="/system", tags=["system"])

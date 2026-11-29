@@ -5,7 +5,7 @@ from typing import Any
 
 from redis.asyncio import Redis
 
-from app.core.redis_client import get_json
+from app.core.redis_client import get_durable_json, get_json
 from app.research.derive import derive_event_fields
 from app.services.referral_reward_service import append_reward_entry
 from app.research.events import append_research_event, user_has_research_consent
@@ -42,7 +42,14 @@ async def on_research_event(
         if event_id is None:
             return None
 
-    user_data = await get_json(redis, f"user:{user_id}")
+    cycle = props.get("_consent_accepted_at")
+    key = f"user:{user_id}"
+    if cycle is None:
+        user_data = await get_json(redis, key)
+    else:
+        user_data = await get_durable_json(redis, key)
+        if ((user_data or {}).get("research_consent") or {}).get("accepted_at") != cycle:
+            return event_id
     if user_has_research_consent(user_data) or event in (
         "research.consent.granted",
         "research.consent.withdrawn",

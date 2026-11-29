@@ -19,7 +19,7 @@ from app.api.v1.research import read_posttest_status, read_blind_review_pending
 from app.core.migration import migrate_redis_to_mongo
 from app.core.redis_client import set_json
 from app.core.index_store import get_all_user_ids, get_user_session_ids, index_add_user_session, index_user_registration
-from app.models.schemas import ResearchConsentUpdate, ResearchEventsBatch
+from app.models.schemas import ResearchConsentUpdate, ResearchEventsBatch, ResearchFollowupUpdate
 from app.research.auto_fields import get_auto_fields, get_auto_metadata, set_auto_field
 from app.research.derive import derive_daily_aggregates, derive_event_fields
 from app.research.admin_stats.loader import aggregate_trigger_rows, load_cohort, load_user_timeline, summarize_event_identifiers
@@ -29,10 +29,13 @@ from app.research.blind_review import enqueue_posttest_for_blind_review, list_bl
 from app.research.keys import auto_hash_key, auto_meta_key, blind_pool_key, survey_hash_key, survey_queue_key, survey_shown_key, survey_state_key
 from app.research.pipeline import emit_server_event
 from app.research.client_events import ingest_client_events
+from app.research import events
 from app.research.events import read_event_stream
-from app.research.survey_engine import _is_answered_or_declined, enqueue_trigger, get_pending_survey_items, get_survey_answers, handle_survey_trigger_event, record_survey_response
+from app.research.survey_engine import _is_answered_or_declined, enqueue_trigger, get_pending_survey_items, get_survey_answers, get_survey_state, handle_survey_trigger_event, record_survey_response
 from app.services.research_survey_service import export_research_panel, export_research_panel_csv, pending_survey, submit_survey_answers, ingest_events
 from app.services import research_service
+from app.services.research_followup import FOLLOWUP_DELIVERIES, apply_research_followup
+from app.services.session_access import update_accessible_session
 from app.services.research_service import _pick_balanced_arm, get_posttest_status, submit_posttest_answer, _iter_consented_sessions, export_research_jsonl, export_research_csv
 from app.core.index_store import get_referral_invitee_ids
 from app.services.series_service import list_series, upsert_series
@@ -82,6 +85,120 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def publish_cache(self, redis, key):
         record = await mongo_store.find_by_cache_key(key)
         await redis.set(key, json.dumps(record))
+
+    async def prepare_followup(self):
+        record = {
+            "id": "followup", "user_id": "u1", "type": "interview", "status": "completed",
+            "created_at": "2026-01-09T10:00:00+00:00", "updated_at": "2026-01-09T10:01:00+00:00",
+            "metadata": {"research_eligible": True},
+        }
+        await set_json(self.redis, "user:u1", {
+            "id": "u1", "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00+00:00"},
+        })
+        await set_json(self.redis, "session:followup", record)
+        await index_add_user_session(self.redis, "u1", "followup", datetime.fromisoformat(record["created_at"]).timestamp())
+        return SimpleNamespace(id="u1", is_admin=False)
+
+    async def test_research_followup_merges_with_concurrent_metadata_and_publishes_first_view_once(self):
+        user = await self.prepare_followup()
+
+        def first():
+            return apply_research_followup(
+                self.redis, "followup", user, ResearchFollowupUpdate(viewed_feedback=True, revised=False),
+            )
+
+        async def write_metadata_and_view():
+            await update_accessible_session(
+                self.redis, "followup", user, lambda record: record["metadata"].update({"notes": "saved"}),
+            )
+            await apply_research_followup(
+                self.redis, "followup", user, ResearchFollowupUpdate(viewed_feedback=True),
+            )
+
+        result = await overlap_document_writes(mongo_store.collection("sessions"), first, write_metadata_and_view)
+        self.assertEqual(result["metadata"]["notes"], "saved")
+        self.assertFalse(result["metadata"]["research_path"]["revised"])
+        self.assertNotIn(FOLLOWUP_DELIVERIES, result)
+        stream = [row["event"] for _, row in self.redis.streams["research:event:u1"]]
+        self.assertEqual(stream.count("feedback.view"), 1)
+
+    async def test_research_followup_recovers_an_appended_event_without_repeating_the_submission(self):
+        user = await self.prepare_followup()
+        payload = ResearchFollowupUpdate(viewed_feedback=True, revised=True, submission_id="stable-id")
+        persist = events.persist_stream_event
+
+        async def fail_followup_event(uid, event, *args, **kwargs):
+            if event == "answer.revise":
+                raise OSError("event storage unavailable")
+            await persist(uid, event, *args, **kwargs)
+
+        with patch.object(events, "persist_stream_event", side_effect=fail_followup_event):
+            with self.assertRaises(HTTPException) as pending:
+                await apply_research_followup(self.redis, "followup", user, payload)
+        self.assertEqual(pending.exception.status_code, 503)
+        saved = await mongo_store.find_by_cache_key("session:followup")
+        self.assertTrue(saved["metadata"]["research_path"]["revised"])
+        self.assertTrue(saved[FOLLOWUP_DELIVERIES]["request-stable-id"]["events"])
+        exported = json.loads(await export_research_jsonl(self.redis, anonymize=False))["session"]
+        self.assertNotIn(FOLLOWUP_DELIVERIES, exported)
+
+        recovered = await apply_research_followup(self.redis, "followup", user, payload)
+        self.assertEqual(recovered["updated_at"], saved["updated_at"])
+        settled = await mongo_store.find_by_cache_key("session:followup")
+        self.assertEqual(set(settled[FOLLOWUP_DELIVERIES]["request-stable-id"]), {"fingerprint"})
+        self.assertEqual(await apply_research_followup(self.redis, "followup", user, payload), recovered)
+        with self.assertRaises(HTTPException) as reused:
+            await apply_research_followup(self.redis, "followup", user, payload.model_copy(update={"revised": False}))
+        self.assertEqual(reused.exception.status_code, 409)
+        stream = [row["event"] for _, row in self.redis.streams["research:event:u1"]]
+        self.assertEqual(stream.count("feedback.view"), 1)
+        self.assertEqual(stream.count("answer.revise"), 1)
+        self.assertEqual((await get_auto_fields(self.redis, user.id))["revision_count"], 1)
+        persisted = await mongo_store.list_collection_docs("research_events", {"event": "answer.revise"})
+        self.assertEqual(len(persisted), 1)
+
+    async def test_research_followup_does_not_publish_if_session_write_fails(self):
+        user = await self.prepare_followup()
+        payload = ResearchFollowupUpdate(viewed_feedback=True)
+        with patch.object(mongo_store.collection("sessions"), "update_one", side_effect=OSError("save interrupted")):
+            with self.assertRaisesRegex(OSError, "save interrupted"):
+                await apply_research_followup(self.redis, "followup", user, payload)
+        self.assertFalse(self.redis.streams.get("research:event:u1"))
+
+    async def test_research_followup_does_not_replay_across_consent_cycles(self):
+        user = await self.prepare_followup()
+        payload = ResearchFollowupUpdate(viewed_feedback=True, submission_id="old-view")
+        with patch.object(self.redis, "eval", side_effect=OSError("append unavailable")):
+            with self.assertRaises(HTTPException) as pending:
+                await apply_research_followup(self.redis, "followup", user, payload)
+        self.assertEqual(pending.exception.status_code, 503)
+        await set_json(self.redis, "user:u1", {
+            "id": user.id, "research_consent": {"accepted": True, "accepted_at": "2026-01-10T00:00:00Z", "had_declined": True},
+        })
+        await apply_research_followup(self.redis, "followup", user, payload)
+        self.assertFalse(self.redis.streams.get("research:event:u1"))
+        saved = await mongo_store.find_by_cache_key("session:followup")
+        self.assertNotIn("events", saved[FOLLOWUP_DELIVERIES]["request-old-view"])
+
+    async def test_followup_already_stored_in_previous_cycle_skips_derivation_after_reconsent(self):
+        user = await self.prepare_followup()
+        persist = events.persist_stream_event
+
+        async def persist_then_reconsent(*args, **kwargs):
+            await persist(*args, **kwargs)
+            await set_json(self.redis, "user:u1", {
+                "id": user.id,
+                "research_consent": {"accepted": True, "accepted_at": "2026-01-10T00:00:00Z", "had_declined": True},
+            })
+
+        with patch.object(events, "persist_stream_event", side_effect=persist_then_reconsent):
+            await apply_research_followup(
+                self.redis, "followup", user, ResearchFollowupUpdate(viewed_feedback=True),
+            )
+        stored = await mongo_store.list_collection_docs("research_events", {"event": "feedback.view"})
+        self.assertEqual([entry["consent_cycle"] for entry in stored], ["2026-01-01T00:00:00+00:00"])
+        self.assertNotIn("feedback_viewed", await get_auto_fields(self.redis, user.id))
+        self.assertEqual(await get_survey_state(self.redis, user.id), {})
 
     async def test_practice_completion_and_consent_withdrawal_preserve_each_other(self):
         completed_at = "2026-01-01T10:00:00+00:00"

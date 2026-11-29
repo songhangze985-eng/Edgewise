@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { submitResearchFollowup } from '../../api/research'
 import { getErrorMessage } from '../../api/client'
+import { createClientEventId } from '../../research/eventFormat'
 import styles from './ResearchFollowupCard.module.css'
 
 const DECLINE_REASONS = [
@@ -11,22 +12,27 @@ const DECLINE_REASONS = [
 ]
 
 export default function ResearchFollowupCard({ sessionId, onDone }) {
-  const [revised, setRevised] = useState(null)
+  const [showReason, setShowReason] = useState(false)
   const [reason, setReason] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
+  const submission = useRef(null)
 
   const finish = async (payload) => {
     if (!sessionId) {
       onDone?.()
       return
     }
+    const fingerprint = JSON.stringify([sessionId, payload])
+    if (submission.current?.fingerprint !== fingerprint) {
+      submission.current = { fingerprint, id: createClientEventId() }
+    }
     setSubmitting(true)
     setError('')
     try {
       await submitResearchFollowup(
         sessionId,
-        { viewed_feedback: true, ...payload },
+        { viewed_feedback: true, ...payload, submission_id: submission.current.id },
         { skipErrorToast: true }
       )
       onDone?.()
@@ -34,13 +40,6 @@ export default function ResearchFollowupCard({ sessionId, onDone }) {
       setError(getErrorMessage(err, '保存研究反馈失败'))
     } finally {
       setSubmitting(false)
-    }
-  }
-
-  const handleReviseChoice = (willRevise) => {
-    setRevised(willRevise)
-    if (willRevise) {
-      finish({ revised: true })
     }
   }
 
@@ -60,12 +59,12 @@ export default function ResearchFollowupCard({ sessionId, onDone }) {
           用于记录完整准备路径（查看反馈 → 修订或说明不采纳理由）。跳过不影响产品使用。
         </p>
         {error && <p className={styles.error}>{error}</p>}
-        {revised === null && (
+        {!showReason && (
           <div className={styles.actions}>
-            <button type="button" disabled={submitting} onClick={() => handleReviseChoice(true)}>
+            <button type="button" disabled={submitting} onClick={() => finish({ revised: true })}>
               会修订
             </button>
-            <button type="button" disabled={submitting} onClick={() => setRevised(false)}>
+            <button type="button" disabled={submitting} onClick={() => setShowReason(true)}>
               暂不修订
             </button>
             <button type="button" className={styles.link} disabled={submitting} onClick={() => onDone?.()}>
@@ -73,7 +72,7 @@ export default function ResearchFollowupCard({ sessionId, onDone }) {
             </button>
           </div>
         )}
-        {revised === false && (
+        {showReason && (
           <div className={styles.reasonBlock}>
             <p className={styles.reasonHint}>可选：不采纳的主要原因</p>
             <div className={styles.reasons}>

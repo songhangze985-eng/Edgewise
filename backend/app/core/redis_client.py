@@ -160,6 +160,12 @@ async def _maybe_lazy_repair_legacy_key(redis: Redis, key: str, parsed: Any) -> 
     _SYNCED_KEYS_SEEN.add(key)
 
 
+async def get_durable_json(redis: Redis, key: str) -> dict[str, Any] | None:
+    """Read the durable record first, with a fallback for legacy Redis-only records."""
+    doc = await mongo_store.find_by_cache_key(key)
+    return doc if doc is not None else await get_json(redis, key)
+
+
 async def get_json(redis: Redis, key: str) -> dict[str, Any] | None:
     """Cache-Aside Read: Check Redis first; on miss, backfill from MongoDB with anti-penetration sentinel."""
     raw_value = await redis.get(key)

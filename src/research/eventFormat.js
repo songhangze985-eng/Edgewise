@@ -1,4 +1,4 @@
-function createClientEventId() {
+export function createClientEventId() {
   const crypto = globalThis.crypto
   if (typeof crypto?.randomUUID === 'function') return crypto.randomUUID()
   if (typeof crypto?.getRandomValues === 'function') {
