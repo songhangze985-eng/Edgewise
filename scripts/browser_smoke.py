@@ -1,6 +1,7 @@
 import asyncio
 import http.client
 import json
+import shutil
 import socket
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from urllib.request import urlopen
 import websockets
 
 config = json.load(sys.stdin)
+chrome_bin = Path(shutil.which("google-chrome") or "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome").resolve()
 
 
 def free_port():
@@ -209,7 +211,7 @@ async def exercise(websocket_url):
 try:
     with tempfile.TemporaryDirectory(prefix="edgewise-browser-") as directory:
         chrome = subprocess.Popen([
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "--headless=new", "--disable-gpu",
+            chrome_bin, "--headless=new", "--disable-gpu",
             "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
             "--remote-allow-origins=*", f"--remote-debugging-port={debug_port}",
             f"--user-data-dir={directory}", "about:blank",
@@ -218,8 +220,9 @@ try:
             for _ in range(100):
                 try:
                     with urlopen(f"http://127.0.0.1:{debug_port}/json", timeout=1) as response:
-                        pages = json.load(response)
-                    if pages:
+                        page = next((tab for tab in json.load(response)
+                                     if tab.get("type") == "page" and tab.get("url") == "about:blank"), None)
+                    if page:
                         break
                 except Exception:
                     pass
@@ -228,7 +231,7 @@ try:
                 time.sleep(0.1)
             else:
                 raise RuntimeError("Chrome DevTools did not start")
-            asyncio.run(exercise(pages[0]["webSocketDebuggerUrl"]))
+            asyncio.run(exercise(page["webSocketDebuggerUrl"]))
         finally:
             chrome.terminate()
             chrome.wait(timeout=10)

@@ -11,6 +11,16 @@ jobs:
   autoloop-verification:
     name: Autoloop Hygiene, Full-Stack Unit & E2E Guard
     runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:8.0
+        ports:
+          - 27017/tcp
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1})'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
 
     steps:
       - name: Checkout Repository
@@ -57,6 +67,16 @@ jobs:
 
       - name: 4. Execute Backend Python Unit Test Suite
         run: npm run test:backend
+
+      - name: Verify research recovery against MongoDB and Redis
+        env:
+          EDGEWISE_TEST_MONGO_URI: mongodb://127.0.0.1:${{ job.services.mongo.ports[27017] }}
+        run: |
+          node_modules/.bin/vite preview --host 127.0.0.1 --port 3000 --strictPort &
+          preview_pid=$!
+          trap 'kill "$preview_pid" 2>/dev/null || true' EXIT
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:3000/ -o /dev/null
+          python scripts/research_smoke.py
 
       - name: 5. Empirical Monitor, Daily Derive, Blind Review, Paper Sync & Dataset ETL Checks
         run: |
