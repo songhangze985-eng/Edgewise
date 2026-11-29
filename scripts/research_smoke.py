@@ -159,7 +159,10 @@ async def check_practice_completion_with_withdrawal(port, token):
         assert db.research_events.count_documents({
             "user_id": public_user["id"], "event": "research.arm.assigned",
         }) == 1
-    print("PASS: concurrent first consents saved one assignment, incentive and assignment event")
+        assert db.research_events.count_documents({
+            "user_id": public_user["id"], "event": "research.consent.granted",
+        }) == 1
+    print("PASS: concurrent first consents saved one grant event, assignment and incentive")
     followup = request(port, sessions, {"type": "interview"}, token)
     followup_path = f"{sessions}/{followup['id']}"
     request(port, f"{followup_path}/complete", {"duration_minutes": 1}, token)
@@ -390,6 +393,43 @@ async def check_expired_event_append(redis):
         assert await events.count_documents({"user_id": user.id, "_append_receipt": receipt_key}) == 1
         assert (await get_auto_fields(redis, user.id))["entry_reselect_count"] == 1
     print("PASS: expired append receipts reused exact evidence from Redis and from MongoDB after migration")
+
+
+async def check_consent_event_recovery(redis):
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.models.schemas import ResearchConsentUpdate
+    from app.research import events
+    from app.research.survey_engine import get_pending_survey_items
+    from app.services.research_service import set_research_consent
+    from app.services.research_survey_service import run_daily_derive
+
+    user = SimpleNamespace(id="consent-delivery-smoke")
+    await set_json(redis, f"user:{user.id}", {"id": user.id, "invite_code": "ALREADY", "experiment_assignment": {"arm": "00"}})
+    persist = events.persist_stream_event
+
+    async def fail_grant_storage(user_id, name, *args, **kwargs):
+        if name == "research.consent.granted":
+            raise OSError("injected outage publishing committed consent")
+        return await persist(user_id, name, *args, **kwargs)
+
+    with patch.object(events, "persist_stream_event", side_effect=fail_grant_storage):
+        accepted = await set_research_consent(redis, user, ResearchConsentUpdate(accepted=True))
+    assert accepted.accepted
+    assert (await get_pending_survey_items(redis, user.id))["items"] == []
+    await run_daily_derive(redis, user.id)
+    repeated = await set_research_consent(redis, user, ResearchConsentUpdate(accepted=True))
+    assert repeated == accepted
+    offered = await get_pending_survey_items(redis, user.id)
+    assert [item["id"] for item in offered["items"]] == ["A1", "A2", "A3"]
+    stream = await redis.xrange(f"research:event:{user.id}")
+    grant_ids = [entry_id for entry_id, fields in stream if fields["event"] == "research.consent.granted"]
+    grants = await mongo_store.list_collection_docs(
+        "research_events", {"user_id": user.id, "event": "research.consent.granted"},
+    )
+    assert len(grant_ids) == len(grants) == 1 and grants[0]["stream_entry_id"] == grant_ids[0]
+    assert grants[0]["ts"] == repeated.accepted_at
+    print("PASS: daily derive recovered committed consent and queued the initial survey without repeating the grant")
 
 
 async def check_survey_cycle_withdrawal(redis):
@@ -1623,6 +1663,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     )
                     await check_feedback_survey_confirmation(client)
                     await check_expired_event_append(client)
+                    await check_consent_event_recovery(client)
                     await check_survey_cycle_withdrawal(client)
                     await check_survey_answer_cycle(client)
                 finally:

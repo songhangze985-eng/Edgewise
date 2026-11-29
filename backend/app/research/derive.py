@@ -7,7 +7,7 @@ from typing import Any
 from redis.asyncio import Redis
 
 from app.core.index_store import get_referral_invitee_ids, get_user_session_ids
-from app.core.redis_client import get_json
+from app.core.redis_client import get_durable_json, get_json
 from app.research.keys import RULE_VERSION
 from app.research.experiment_config import session_counts_toward_activation
 from app.research.auto_fields import (
@@ -17,10 +17,13 @@ from app.research.auto_fields import (
     get_auto_value_raw,
     increment_auto_counter,
     set_auto_field,
+    set_auto_fields,
 )
 from app.research.events import (
+    CONSENT_TRANSITION_EVENTS,
     completed_research_practice_at,
     current_cycle_posttest_dates,
+    event_matches_consent_cycle,
     event_times_in_consent_cycle,
     read_event_stream,
     user_has_research_consent,
@@ -186,8 +189,25 @@ async def derive_event_fields(
     *,
     event_id: str | None = None,
     receipt_id: str | None = None,
+    occurred_at: str | None = None,
 ) -> bool:
     """Apply event fields and report a new qualified activation to the dispatcher."""
+    if event in CONSENT_TRANSITION_EVENTS:
+        user_data = await get_durable_json(redis, f"user:{user_id}") or {}
+        consent = user_data.get("research_consent") or {}
+        if not event_matches_consent_cycle(props, consent):
+            return False
+        if event == "research.consent.withdrawn":
+            fields = {"consent_withdrawn": 1}
+        else:
+            created_at = _parse_ts(user_data.get("created_at"))
+            recorded_at = _parse_ts(occurred_at) or datetime.now(timezone.utc)
+            if not created_at or recorded_at - created_at > timedelta(hours=24):
+                return False
+            fields = {"A5-auto": 1, "is_first_use": 1}
+        await set_auto_fields(redis, user_id, fields, source_event_id=event_id, consent=consent)
+        return False
+
     user_data = await get_json(redis, f"user:{user_id}") or {}
     counter = _RECOVERABLE_COUNTER_FIELDS.get(event)
     if counter:
@@ -447,14 +467,6 @@ async def derive_event_fields(
     elif event == "payment.refunded":
         await set_auto_field(redis, user_id, "refunded", 1, source_event_id=event_id)
 
-    elif event == "research.consent.granted":
-        created_at = _parse_ts(user_data.get("created_at"))
-        if created_at and (datetime.now(timezone.utc) - created_at) <= timedelta(hours=24):
-            await set_auto_field(redis, user_id, "A5-auto", 1, source_event_id=event_id)
-            await set_auto_field(redis, user_id, "is_first_use", 1, source_event_id=event_id)
-
-    elif event == "research.consent.withdrawn":
-        await set_auto_field(redis, user_id, "consent_withdrawn", 1, source_event_id=event_id)
     return False
 
 

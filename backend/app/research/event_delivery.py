@@ -13,7 +13,11 @@ from app.core.mongo_client import mongo_store
 from app.research import pipeline
 from app.research.derive import counter_derivation_is_saved
 from app.research.events import (
-    RecordedStreamAppend, StreamAppendWindowElapsed, append_research_event, find_recorded_stream_append,
+    CONSENT_TRANSITION_EVENTS,
+    RecordedStreamAppend,
+    StreamAppendWindowElapsed,
+    append_research_event,
+    find_recorded_stream_append,
     persist_stream_event,
 )
 from app.research.keys import event_stream_key
@@ -137,6 +141,7 @@ async def deliver_research_event(
         if entry_id is None:
             entry_id = await append_research_event(
                 redis, user_id, event_name, props=props, ts=ts,
+                skip_consent_check=event_name in CONSENT_TRANSITION_EVENTS,
                 on_stream_append=record_stream_append,
                 stream_receipt=stream_receipt,
             )
@@ -146,7 +151,8 @@ async def deliver_research_event(
                 saved_append.timestamp, saved_append.consent_cycle, append_receipt=receipt_key,
             )
         if entry_id and dispatch:
-            if verify_derivation:
+            repeat_derivation = verify_derivation and event_name in CONSENT_TRANSITION_EVENTS
+            if verify_derivation and not repeat_derivation:
                 if not counter_saved and not await counter_derivation_is_saved(redis, user_id, event_name, entry_id):
                     return unconfirmed
                 checkpoint = await receipts.update_one(
@@ -163,7 +169,7 @@ async def deliver_research_event(
                     {"$set": {"phase": "event_stored"}},
                     upsert=False,
                 )
-            if receipt_id and not resume_survey:
+            if receipt_id and not resume_survey and not repeat_derivation:
                 claim = await receipts.update_one(
                     {"_id": receipt_id, "status": "processing", "phase": "event_stored"},
                     {"$set": {"phase": "dispatching"}}, upsert=False,
@@ -190,6 +196,7 @@ async def deliver_research_event(
 
             dispatched_id = await pipeline.on_research_event(
                 redis, user_id, event_name, props=dispatch_props, event_id=entry_id, skip_append=True,
+                occurred_at=ts,
                 skip_derivation=resume_survey, receipt_id=receipt_id,
                 before_survey=claim_survey if receipt_id and not replaying_survey else None,
             )

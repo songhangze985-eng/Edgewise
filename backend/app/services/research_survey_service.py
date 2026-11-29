@@ -28,6 +28,7 @@ from app.research.survey_responses import record_survey_response
 from app.research.survey_retirement import clear_retired_survey_scopes
 from app.research.blind_review import list_blind_review_batch, submit_blind_scores
 from app.services.research_followup import replay_pending_followups
+from app.services.research_consent_events import replay_pending_consent_events
 
 
 async def ingest_events(redis: Redis, user: UserInDB, events: list[Any]) -> tuple[int, list[str], list[dict[str, Any]]]:
@@ -138,6 +139,7 @@ async def submit_survey_answers(
 
 async def run_daily_derive(redis: Redis, user_id: str | None = None) -> int:
     await clear_retired_survey_scopes(redis, user_id or None)
+    await replay_pending_consent_events(redis, user_id or None)
     await replay_pending_followups(redis, user_id or None)
     if user_id:
         await derive_daily_aggregates(redis, user_id)

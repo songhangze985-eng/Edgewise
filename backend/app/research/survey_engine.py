@@ -16,7 +16,7 @@ from app.core.redis_client import get_durable_json, get_json
 from app.research.auto_fields import get_auto_fields
 from app.research.counter_receipts import preserve_counter_receipt
 from app.research.events import (
-    append_research_event, completed_research_practice_at, current_cycle_posttest_dates,
+    CONSENT_TRANSITION_EVENTS, append_research_event, completed_research_practice_at, current_cycle_posttest_dates,
     event_matches_consent_cycle, user_has_research_consent,
 )
 from app.research.keys import (
@@ -387,6 +387,7 @@ def can_replay_survey_event(event: str, *, counter_receipt: bool) -> bool:
     return (
         event == "survey.shown"
         or event in _SURVEY_NOOP_EVENTS
+        or event in CONSENT_TRANSITION_EVENTS
         or (counter_receipt and event in SURVEY_COUNTER_RECEIPT_EVENTS)
     )
 

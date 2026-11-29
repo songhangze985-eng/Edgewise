@@ -48,36 +48,9 @@ from test_mongo_cache_ratelimit_memory import FakeRedis
 
 
 class StreamRedis(FakeRedis):
-    async def eval(self, script, key_count, stream, receipt, event, ts, props, cycle, deadline):
-        assert key_count == 2 and "XADD" in script
-        saved = await self.get(receipt)
-        if saved is not None:
-            return saved
-        if datetime.now(timezone.utc).timestamp() * 1000 >= deadline:
-            return None
-        event_id = await self.xadd(stream, {
-            "event": event, "ts": ts, "props": props, "append_receipt": receipt, "append_consent_cycle": cycle,
-        })
-        saved = json.dumps([event_id, ts, cycle])
-        await self.set(receipt, saved)
-        return saved
-
     async def zrangebyscore(self, key, min, max, *, start, num):
         items = sorted((self.zsets.get(key) or {}).items(), key=lambda item: (item[1], item[0]))
         return [item_id for item_id, score in items if score <= float(max)][start:start + num]
-
-    async def xrevrange(self, key, count=500):
-        return list(reversed(self.streams.get(key, [])))[:count]
-
-    async def xrange(self, key, min="-", max="+", count=1000):
-        entries = self.streams.get(key, [])
-        if min != "-":
-            previous = tuple(map(int, min.removeprefix("(").split("-")))
-            entries = [entry for entry in entries if tuple(map(int, entry[0].split("-"))) > previous]
-        if max != "+":
-            last = tuple(map(int, max.split("-")))
-            entries = [entry for entry in entries if tuple(map(int, entry[0].split("-"))) <= last]
-        return entries[:count]
 
 
 class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -365,7 +338,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch("app.core.document_updates.refresh_json_cache", new_callable=AsyncMock),
-            patch.object(research_service, "emit_server_event", new_callable=AsyncMock),
+            patch.object(research_service, "deliver_pending_consent_events", new_callable=AsyncMock),
         ):
             accepted = await overlap_document_writes(mongo_store.collection("users"), accept, withdraw)
         self.assertTrue(accepted.accepted)
@@ -373,6 +346,99 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(accepted.withdrawn_at)
         self.assertGreaterEqual(accepted.accepted_at, withdrawn.withdrawn_at)
         self.assertNotEqual(accepted.accepted_at, prior_cycle)
+
+    async def test_daily_derive_recovers_consent_event_after_account_commit(self):
+        from app.research import derive
+        from app.services.research_consent_events import PENDING_CONSENT_EVENTS
+
+        user = SimpleNamespace(id="u1")
+        await set_json(self.redis, "user:u1", {
+            "id": user.id, "invite_code": "ALREADY", "experiment_assignment": {"arm": "00"},
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        persist = events.persist_stream_event
+
+        async def interrupt_grant(owner, event, *args, **kwargs):
+            if event == "research.consent.granted":
+                raise OSError("consent event storage unavailable")
+            return await persist(owner, event, *args, **kwargs)
+
+        with patch.object(events, "persist_stream_event", side_effect=interrupt_grant):
+            committed = await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=True))
+        self.assertTrue(committed.accepted)
+        user_record = await mongo_store.find_by_cache_key("user:u1")
+        self.assertTrue(user_record["research_consent"]["accepted"])
+        self.assertEqual(len(user_record[PENDING_CONSENT_EVENTS]), 1)
+
+        with patch.object(derive, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.now(timezone.utc) + timedelta(days=2)
+            await run_daily_derive(self.redis, user.id)
+        self.assertEqual((await mongo_store.find_by_cache_key("user:u1"))[PENDING_CONSENT_EVENTS], {})
+
+        stored = await mongo_store.list_collection_docs("research_events", {"event": "research.consent.granted"})
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["ts"], user_record["research_consent"]["accepted_at"])
+        self.assertEqual((await get_auto_fields(self.redis, user.id))["is_first_use"], 1)
+        self.assertEqual([item["id"] for item in (await get_pending_survey_items(self.redis, user.id))["items"]],
+                         ["A1", "A2", "A3"])
+        repeated = await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=True))
+        self.assertEqual(repeated.accepted_at, user_record["research_consent"]["accepted_at"])
+        self.assertEqual(sum(row["event"] == "research.consent.granted"
+                             for _, row in self.redis.streams["research:event:u1"]), 1)
+
+    async def test_same_consent_resumes_derived_fields_and_pending_survey(self):
+        receipts = mongo_store.collection("system_indexes")
+        update = receipts.update_one
+
+        async def fail_after_derivation(query, mutation, **kwargs):
+            if query.get("phase") == "dispatching" and mutation.get("$set", {}).get("phase") == "derived":
+                raise OSError("derived checkpoint unavailable")
+            return await update(query, mutation, **kwargs)
+
+        for phase in ("dispatching", "triggering_survey"):
+            with self.subTest(phase=phase):
+                user = SimpleNamespace(id=phase)
+                await set_json(self.redis, f"user:{user.id}", {
+                    "id": user.id, "invite_code": "ALREADY", "experiment_assignment": {"arm": "00"},
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                })
+                interruption = (
+                    patch.object(receipts, "update_one", side_effect=fail_after_derivation)
+                    if phase == "dispatching"
+                    else patch.object(survey_engine, "_enqueue_trigger", side_effect=OSError("queue unavailable"))
+                )
+                with interruption:
+                    initial = await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=True))
+                stalled = await receipts.find_one({"phase": phase, "status": "processing"})
+                self.assertIsNotNone(stalled)
+                resumed = await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=True))
+                self.assertEqual(resumed, initial)
+                self.assertEqual((await get_auto_fields(self.redis, user.id))["is_first_use"], 1)
+                self.assertTrue((await get_pending_survey_items(self.redis, user.id))["items"])
+                stream = await self.redis.xrange(f"research:event:{user.id}")
+                self.assertEqual([row["event"] for _, row in stream].count("research.consent.granted"), 1)
+                self.assertEqual((await receipts.find_one({"_id": stalled["_id"]}))["status"], "accepted")
+
+    async def test_delayed_withdrawal_event_is_archived_without_changing_the_next_cycle(self):
+        user = SimpleNamespace(id="u1")
+        await set_json(self.redis, "user:u1", {
+            "id": user.id, "invite_code": "ALREADY", "experiment_assignment": {"arm": "00"},
+            "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00+00:00"},
+        })
+        with patch("app.core.document_updates.refresh_json_cache", side_effect=OSError("cache unavailable")):
+            with self.assertRaises(OSError):
+                await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=False))
+        withdrawn = (await mongo_store.find_by_cache_key("user:u1"))["research_consent"]
+        self.assertFalse(withdrawn["accepted"])
+        self.assertEqual(await self.redis.xrange("research:event:u1"), [])
+
+        active = await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=True))
+
+        event = await mongo_store.collection("research_events").find_one({"event": "research.consent.withdrawn"})
+        self.assertEqual(event["consent_cycle"], withdrawn["accepted_at"])
+        self.assertNotEqual(active.accepted_at, event["consent_cycle"])
+        self.assertNotIn("consent_withdrawn", await get_auto_fields(self.redis, user.id))
+        self.assertTrue((await get_pending_survey_items(self.redis, user.id))["items"])
 
     async def test_delayed_withdrawal_cleanup_preserves_new_survey_queue_state_and_quota(self):
         user = await self.prepare_followup()
@@ -488,7 +554,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_survey_cleanup_still_runs_if_withdrawal_event_fails(self):
         user = await self.prepare_followup()
         await enqueue_trigger(self.redis, user.id, "consent_granted")
-        with patch.object(research_service, "emit_server_event", side_effect=OSError("event store unavailable")):
+        with patch.object(research_service, "deliver_pending_consent_events", side_effect=OSError("event store unavailable")):
             with self.assertRaises(OSError):
                 await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=False))
         self.assertFalse((await mongo_store.find_by_cache_key("user:u1"))["research_consent"]["accepted"])

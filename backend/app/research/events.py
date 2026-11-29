@@ -140,10 +140,11 @@ ALLOWED_CLIENT_EVENTS = frozenset(
     }
 )
 
-SERVER_EVENTS = frozenset(
+CONSENT_TRANSITION_EVENTS = frozenset({"research.consent.granted", "research.consent.withdrawn"})
+
+
+SERVER_EVENTS = CONSENT_TRANSITION_EVENTS | frozenset(
     {
-        "research.consent.granted",
-        "research.consent.withdrawn",
         "research.arm.assigned",
         "posttest.open",
         "copilot.triage",
@@ -300,16 +301,17 @@ async def append_research_event(
 
     props = props or {}
     consent_cycle = None
-    if not skip_consent_check:
+    if skip_consent_check:
+        if event in CONSENT_TRANSITION_EVENTS:
+            consent_cycle = props.get("_consent_accepted_at")
+    else:
         key = f"user:{user_id}"
         if "_consent_accepted_at" in props:
             user_data = await get_durable_json(redis, key)
         else:
             user_data = await get_json(redis, key)
         if not user_has_research_consent(user_data):
-            if event not in (
-                "research.consent.granted",
-                "research.consent.withdrawn",
+            if event not in CONSENT_TRANSITION_EVENTS and event not in (
                 "research.arm.assigned",
                 "org.joined",
                 "org.mentor_share",

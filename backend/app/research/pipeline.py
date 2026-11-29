@@ -8,7 +8,9 @@ from redis.asyncio import Redis
 from app.core.redis_client import get_durable_json, get_json
 from app.research.derive import derive_event_fields
 from app.services.referral_reward_service import append_reward_entry
-from app.research.events import append_research_event, event_matches_consent_cycle, user_has_research_consent
+from app.research.events import (
+    CONSENT_TRANSITION_EVENTS, append_research_event, event_matches_consent_cycle, user_has_research_consent,
+)
 from app.research.survey_engine import handle_survey_trigger_event
 
 
@@ -19,6 +21,7 @@ async def on_research_event(
     *,
     props: dict[str, Any] | None = None,
     event_id: str | None = None,
+    occurred_at: str | None = None,
     skip_append: bool = False,
     skip_derivation: bool = False,
     receipt_id: str | None = None,
@@ -26,9 +29,7 @@ async def on_research_event(
 ) -> str | None:
     props = props or {}
     if not skip_append:
-        exempt = event in (
-            "research.consent.granted",
-            "research.consent.withdrawn",
+        exempt = event in CONSENT_TRANSITION_EVENTS or event in (
             "research.arm.assigned",
             "auth.register",
         )
@@ -55,9 +56,7 @@ async def on_research_event(
         user_data = await get_durable_json(redis, key)
         if not event_matches_consent_cycle(props, (user_data or {}).get("research_consent") or {}):
             return event_id
-    if user_has_research_consent(user_data) or event in (
-        "research.consent.granted",
-        "research.consent.withdrawn",
+    if user_has_research_consent(user_data) or event in CONSENT_TRANSITION_EVENTS or event in (
         "research.arm.assigned",
         "posttest.open",
         "org.joined",
@@ -65,7 +64,9 @@ async def on_research_event(
         "workshop.completed",
     ):
         if not skip_derivation:
-            newly_qualified = await derive_event_fields(redis, user_id, event, props, event_id=event_id, receipt_id=receipt_id)
+            newly_qualified = await derive_event_fields(
+                redis, user_id, event, props, event_id=event_id, receipt_id=receipt_id, occurred_at=occurred_at,
+            )
             if newly_qualified:
                 await _record_referral_activation(redis, user_id, event_id=event_id)
         if before_survey is not None and not await before_survey():

@@ -4,6 +4,7 @@ migration & index backfill, admin auth on storage endpoints, and survey nested s
 """
 import json
 import unittest
+from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from unittest.mock import patch
 
@@ -199,6 +200,34 @@ class FakeRedis:
         entry_id = f"1700000000000-{seq}"
         self.streams.setdefault(key, []).append((entry_id, dict(fields)))
         return entry_id
+
+
+    async def eval(self, script, key_count, stream, receipt, event, ts, props, cycle, deadline):
+        assert key_count == 2 and "XADD" in script
+        saved = await self.get(receipt)
+        if saved is not None:
+            return saved
+        if datetime.now(timezone.utc).timestamp() * 1000 >= deadline:
+            return None
+        event_id = await self.xadd(stream, {
+            "event": event, "ts": ts, "props": props, "append_receipt": receipt, "append_consent_cycle": cycle,
+        })
+        saved = json.dumps([event_id, ts, cycle])
+        await self.set(receipt, saved)
+        return saved
+
+    async def xrevrange(self, key, count=500):
+        return list(reversed(self.streams.get(key, [])))[:count]
+
+    async def xrange(self, key, min="-", max="+", count=1000):
+        entries = self.streams.get(key, [])
+        if min != "-":
+            previous = tuple(map(int, min.removeprefix("(").split("-")))
+            entries = [entry for entry in entries if tuple(map(int, entry[0].split("-"))) > previous]
+        if max != "+":
+            last = tuple(map(int, max.split("-")))
+            entries = [entry for entry in entries if tuple(map(int, entry[0].split("-"))) <= last]
+        return entries[:count]
 
 
 class TestMongoCacheRateLimitMemory(unittest.IsolatedAsyncioTestCase):
