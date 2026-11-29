@@ -445,6 +445,29 @@ async def check_survey_answer_cycle(redis):
     assert archived["answers"]["A1"]["value"] == old[0]["value"]
     print("PASS: isolated survey answers and recovered a new-cycle receipt after a delayed old-cycle write")
 
+    async def lose_skip_confirmation(query, *args, **kwargs):
+        if query.get("responses.A7a") == "processing":
+            raise OSError("injected interruption before skip confirmation")
+        return await original(query, *args, **kwargs)
+
+    skip = [{"item_id": "A7a", "skipped": True}]
+    with patch.object(surveys, "update_one", side_effect=lose_skip_confirmation):
+        try:
+            await submit_survey_answers(redis, user, skip, submission_id="same-cycle-skip")
+        except OSError:
+            pass
+        else:
+            raise AssertionError("Expected skip confirmation failure")
+    skipped = (await get_survey_answers(redis, user.id))["A7a"]
+    saved = await submit_survey_answers(redis, user, [{"item_id": "A7a", "value": 5}])
+    assert (await submit_survey_answers(redis, user, skip, submission_id="same-cycle-skip")) == [
+        {"item_id": "A7a", **skipped},
+    ]
+    assert (await get_survey_answers(redis, user.id))["A7a"]["value"] == saved[0]["value"] == 5
+    stream = await redis.xrange(f"research:event:{user.id}")
+    assert sum(event["event"] == "survey.skip" for _, event in stream) == 1
+    print("PASS: same-cycle replacement kept the previous receipt recoverable after its confirmation failed")
+
 
 async def check_referral_and_membership(port, admin_token, invite_codes):
     from pymongo import MongoClient

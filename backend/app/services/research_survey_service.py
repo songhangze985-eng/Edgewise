@@ -22,7 +22,7 @@ from app.research.derive import derive_daily_aggregates, get_report_auto_fields
 from app.research.client_events import ingest_client_events
 from app.research.events import current_cycle_posttest_dates, event_times_in_consent_cycle, get_survey_offer, user_has_research_consent
 from app.research.keys import RULE_VERSION, SURVEY_ITEMS_VERSION
-from app.research.survey_answers import find_survey_answer_for_receipt, get_survey_answers
+from app.research.survey_answers import confirm_survey_answer, find_survey_answer_for_receipt, get_survey_answers
 from app.research.survey_engine import get_pending_survey_items, load_survey_items, record_survey_response
 from app.research.blind_review import list_blind_review_batch, submit_blind_scores
 from app.services.research_followup import replay_pending_followups
@@ -127,13 +127,17 @@ async def submit_survey_answers(
             if not claim["matched_count"]:
                 receipt = await receipts.find_one({"_id": receipt_id})
                 saved = ((receipt or {}).get("responses") or {}).get(item_id)
+                if saved == "processing":
+                    record = await find_survey_answer_for_receipt(user.id, user_data, item_id, receipt_id)
+                    if record is None:
+                        # A replacing answer may have confirmed this receipt since the first read.
+                        receipt = await receipts.find_one({"_id": receipt_id})
+                        saved = ((receipt or {}).get("responses") or {}).get(item_id)
                 if isinstance(saved, dict):
                     if "answered_at" in saved:
                         saved = {**saved, "value": item.get("value")}
                     results.append({"item_id": item_id, **saved})
                     continue
-                if saved == "processing":
-                    record = await find_survey_answer_for_receipt(user.id, user_data, item_id, receipt_id)
                 if not isinstance(record, dict):
                     raise HTTPException(status_code=503, detail="Survey submission could not be confirmed")
         if record is None:
@@ -147,17 +151,8 @@ async def submit_survey_answers(
                 submission_receipt_id=receipt_id,
                 offer_event_id=offer_event_id,
             )
-        if receipt_id is not None:
-            summary = {key: value for key, value in record.items() if key != "value"}
-            confirmed = await receipts.update_one(
-                {"_id": receipt_id, response_path: "processing"},
-                {"$set": {response_path: summary}},
-                upsert=False,
-            )
-            if not confirmed["matched_count"]:
-                receipt = await receipts.find_one({"_id": receipt_id})
-                if ((receipt or {}).get("responses") or {}).get(item_id) != summary:
-                    raise HTTPException(status_code=503, detail="Survey submission could not be confirmed")
+        if receipt_id is not None and not await confirm_survey_answer(receipt_id, item_id, record):
+            raise HTTPException(status_code=503, detail="Survey submission could not be confirmed")
         results.append({"item_id": item_id, **record})
     await invalidate_stats_cache(redis)
     return results

@@ -1843,6 +1843,45 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         events = self.redis.streams["research:event:u1"]
         self.assertEqual(sum(row["event"] == "survey.skip" for _, row in events), 1)
 
+    async def test_survey_retry_confirms_original_answer_after_same_cycle_replacement(self):
+        user = SimpleNamespace(id="u1")
+        first = [{"item_id": "A1", "value": "首次求职"}]
+        next_answer = [{"item_id": "A1", "value": "在职考虑换工作"}]
+        surveys = mongo_store.collection("surveys")
+        original = surveys.update_one
+        lose_first_confirmation = False
+        original_answer = None
+
+        async def lose_confirmation(query, update, **kwargs):
+            if lose_first_confirmation and query.get("responses.A1") == "processing":
+                raise OSError("lost confirmation")
+            return await original(query, update, **kwargs)
+
+        def replace_answer():
+            return submit_survey_answers(self.redis, user, next_answer)
+
+        async def store_first_answer():
+            nonlocal lose_first_confirmation, original_answer
+            lose_first_confirmation = True
+            try:
+                with self.assertRaises(OSError):
+                    await submit_survey_answers(self.redis, user, first, submission_id="original")
+                original_answer = (await get_survey_answers(self.redis, user.id))["A1"]
+            finally:
+                lose_first_confirmation = False
+
+        with patch.object(surveys, "update_one", side_effect=lose_confirmation):
+            updated = await overlap_document_writes(
+                surveys, replace_answer, store_first_answer, document_id=survey_answers_key(user.id),
+            )
+        retry = await submit_survey_answers(self.redis, user, first, submission_id="original")
+        self.assertEqual(retry, [{"item_id": "A1", **original_answer}])
+        current = (await get_survey_answers(self.redis, user.id))["A1"]
+        self.assertEqual(updated, [{"item_id": "A1", **current}])
+        self.assertEqual(current["value"], "在职考虑换工作")
+        self.assertEqual([row["event"] for _, row in self.redis.streams["research:event:u1"]],
+                         ["survey.answer", "survey.answer"])
+
     async def test_posttest_acceleration_requires_admin(self):
         with self.assertRaises(HTTPException) as raised:
             await read_posttest_status(research_accelerate=True, current_user=SimpleNamespace(is_admin=False), redis=self.redis)
