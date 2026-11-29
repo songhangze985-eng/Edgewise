@@ -250,6 +250,48 @@ async def check_posttest_completion_recovery(redis):
     print("PASS: posttest preserved a concurrent withdrawal and recovered cache publication without rewriting completion")
 
 
+async def check_referral_and_membership(port, admin_token, invite_codes):
+    from pymongo import MongoClient
+    from app.core.mongo_client import key_to_collection_and_id
+
+    auth = "/api/v1/auth"
+    org = "/api/v1/org"
+    credentials = {"email": "org-referral-smoke@example.test", "password": "Testing123!"}
+    user = request(port, f"{auth}/register", {**credentials, "name": "Org and referral smoke"})
+    token = request(port, f"{auth}/login", credentials)["access_token"]
+    institution = request(port, f"{org}/admin/orgs", {
+        "name": "Smoke institution", "pilot_period": "test period", "service_description": "test service",
+    }, admin_token)
+    claims = "/api/v1/research/referral/claim"
+    join_path = f"{org}/join/{institution['invite_code']}"
+    join_payload = {"org_consent_accepted": True, "cohort": "Concurrent smoke"}
+    first, second, member, duplicate = await asyncio.gather(
+        *(asyncio.to_thread(request, port, claims, {"invite_code": code}, token) for code in invite_codes),
+        asyncio.to_thread(request, port, join_path, join_payload, token),
+        asyncio.to_thread(request, port, join_path, join_payload, token),
+        return_exceptions=True,
+    )
+    assert first == second == {"message": "Referral recorded"}, (first, second)
+    if isinstance(member, HTTPError):
+        member, duplicate = duplicate, member
+    assert isinstance(duplicate, HTTPError) and duplicate.code == 400, duplicate
+    assert member["org_id"] == institution["id"] and member["role"] == "member", member
+    request(port, f"{org}/admin/orgs/{institution['id']}/mentors", {"user_id": user["id"]}, admin_token)
+    profile = request(port, f"{auth}/me", token=token)
+    membership = request(port, f"{org}/me", token=token)
+    assert membership["role"] == "mentor" and membership["consent"]["cohort"] == join_payload["cohort"], membership
+
+    with MongoClient(mongo_uri) as mongo:
+        db = mongo[mongo_db_name]
+        collection, _ = key_to_collection_and_id(f"research:invite_event:{profile['referred_by']}:{user['id']}")
+        bindings = list(db[collection].find({"invitee_id": user["id"], "invite_code": {"$exists": True}}))
+        assert len(bindings) == 1 and bindings[0]["inviter_id"] == profile["referred_by"], bindings
+        account = db.users.find_one({"_id": f"user:{user['id']}"})
+        assert account["org_role"] == "mentor" and account["org_id"] == institution["id"]
+        assert account["referred_by"] == profile["referred_by"]
+    print("PASS: competing HTTP referrals and organisation joins persisted one binding and one membership")
+
+
 async def check_interview_answer_concurrency(port, token):
     root = "/api/v1/interview/sessions"
     started = request(port, root, {"rounds": [{"name": "Interview", "question_count": 2}]}, token)
@@ -646,6 +688,10 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
         admin_token = admin["access_token"]
         admin_id = admin["user"]["id"]
         request(api_port, base + "/research/consent", {"accepted": True}, admin_token)
+        if mongo_uri:
+            asyncio.run(check_referral_and_membership(
+                api_port, admin_token, [admin["user"]["invite_code"], login["user"]["invite_code"]],
+            ))
         try:
             request(api_port, base + "/research/survey/answer", survey_submission, admin_token)
             raise AssertionError("An account submitted a different account's survey context")

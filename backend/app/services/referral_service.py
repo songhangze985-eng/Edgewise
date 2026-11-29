@@ -73,43 +73,44 @@ async def resolve_inviter_by_code(redis: Redis, invite_code: str) -> dict[str, A
 
 async def bind_referral(
     redis: Redis,
-    invitee_data: dict[str, Any],
+    invitee_id: str,
     invite_code: str,
-) -> dict[str, Any]:
-    if invitee_data.get("referred_by"):
-        return invitee_data
+) -> dict[str, Any] | None:
+    async def claim(record: dict[str, Any]) -> dict[str, Any] | Unchanged[None]:
+        if record.get("referred_by"):
+            return Unchanged(None)
+        inviter = await resolve_inviter_by_code(redis, invite_code)
+        if not inviter:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid invite code")
+        if inviter["id"] == invitee_id:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot use your own invite code")
 
-    inviter = await resolve_inviter_by_code(redis, invite_code)
-    if not inviter:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid invite code")
-    if inviter["id"] == invitee_data["id"]:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot use your own invite code")
-
-    now = datetime.now(timezone.utc).isoformat()
-    invitee_data["referred_by"] = inviter["id"]
-    invitee_data["updated_at"] = now
-    await set_json(redis, f"user:{invitee_data['id']}", invitee_data)
-
-    event_id = f"{inviter['id']}:{invitee_data['id']}"
-    await set_json(
-        redis,
-        f"research:invite_event:{event_id}",
-        {
+        now = datetime.now(timezone.utc).isoformat()
+        record["referred_by"] = inviter["id"]
+        record["updated_at"] = now
+        return {
             "inviter_id": inviter["id"],
-            "invitee_id": invitee_data["id"],
+            "invitee_id": invitee_id,
             "invite_code": inviter.get("invite_code") or invite_code.strip().upper(),
             "created_at": now,
-        },
-    )
-    await redis.sadd(referral_invitees_key(inviter["id"]), invitee_data["id"])
+        }
+
+    updated = await update_cached_document(redis, f"user:{invitee_id}", claim)
+    if updated is None:
+        return None
+    record, binding, _ = updated
+    if binding is None:
+        return record
+
+    inviter_id = binding["inviter_id"]
+    event_id = f"{inviter_id}:{invitee_id}"
+    await set_json(redis, f"research:invite_event:{event_id}", binding)
+    await redis.sadd(referral_invitees_key(inviter_id), invitee_id)
     await redis.sadd("research:invite_events:all", event_id)
     await emit_server_event(
-        redis,
-        inviter["id"],
-        "referral.bound",
-        {"inviter_id": inviter["id"], "invitee_id": invitee_data["id"]},
+        redis, inviter_id, "referral.bound", {"inviter_id": inviter_id, "invitee_id": invitee_id},
     )
-    return invitee_data
+    return record
 
 
 async def build_referral_stats(redis: Redis) -> list[dict[str, Any]]:

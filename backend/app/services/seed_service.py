@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from uuid import uuid4
 
 from redis.asyncio import Redis
 
 from app.config import settings
+from app.core.document_updates import Unchanged, update_cached_document
 from app.core.index_store import (
     get_all_lgd_room_ids,
     get_all_question_ids,
@@ -236,22 +238,29 @@ async def seed_questions_if_needed(redis: Redis) -> None:
             existing_questions.append(record)
 
 
+def _demo_research_consent(accepted_at: str) -> dict[str, Any]:
+    return {"accepted": True, "accepted_at": accepted_at, "version": RESEARCH_CONSENT_VERSION}
+
+
 async def seed_demo_user_if_needed(redis: Redis) -> dict | None:
     existing_id = await lookup_user_id_by_email(redis, DEMO_EMAIL)
     if existing_id:
-        user = await get_json(redis, f"user:{existing_id}")
-        if user and not user.get("research_consent"):
-            user["research_consent"] = {
-                "accepted": True,
-                "accepted_at": user.get("created_at") or datetime.now(timezone.utc).isoformat(),
-                "version": RESEARCH_CONSENT_VERSION,
-            }
-            await set_json(redis, f"user:{existing_id}", user)
-        if user:
-            user = await ensure_user_invite_code(redis, user)
-            if user.get("research_consent", {}).get("accepted") and not user.get("experiment_assignment"):
-                await assign_experiment_arm(redis, existing_id, source="seed")
-                user = await get_json(redis, f"user:{existing_id}")
+        def initialize_consent(record: dict[str, Any]) -> None | Unchanged[None]:
+            if record.get("research_consent"):
+                return Unchanged(None)
+            record["research_consent"] = _demo_research_consent(
+                record.get("created_at") or datetime.now(timezone.utc).isoformat(),
+            )
+
+        key = f"user:{existing_id}"
+        updated = await update_cached_document(redis, key, initialize_consent)
+        if updated is None:
+            return None
+        user, _, _ = updated
+        user = await ensure_user_invite_code(redis, user)
+        if user.get("research_consent", {}).get("accepted") and not user.get("experiment_assignment"):
+            await assign_experiment_arm(redis, existing_id, source="seed")
+            user = await get_json(redis, key)
         return user
 
     now = datetime.now(timezone.utc).isoformat()
@@ -269,11 +278,7 @@ async def seed_demo_user_if_needed(redis: Redis) -> dict | None:
         "created_at": now,
         "updated_at": now,
         "password_hash": hash_password(DEMO_PASSWORD),
-        "research_consent": {
-            "accepted": True,
-            "accepted_at": now,
-            "version": RESEARCH_CONSENT_VERSION,
-        },
+        "research_consent": _demo_research_consent(now),
     }
     await set_json(redis, f"user:{user_id}", user_record)
     await index_user_registration(redis, user_id=user_id, email=DEMO_EMAIL)

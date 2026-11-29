@@ -1,8 +1,10 @@
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from document_update_fixture import overlap_document_writes
+from fastapi import HTTPException
 from test_mongo_cache_ratelimit_memory import FakeRedis
 
 from app.core import document_updates
@@ -10,8 +12,8 @@ from app.core.index_store import index_user_registration, lookup_user_id_by_invi
 from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.core.redis_client import set_json
 from app.core.security import hash_password
-from app.models.schemas import UserLogin
-from app.services import auth_service, referral_service, research_service
+from app.models.schemas import ResearchConsentUpdate, UserLogin
+from app.services import auth_service, org_service, referral_service, research_service, seed_service
 
 
 class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
@@ -33,6 +35,11 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
             await redis.set(key, json.dumps(record))
 
         self.enterContext(patch.object(document_updates, "refresh_json_cache", side_effect=publish))
+
+    async def withdraw(self):
+        await research_service.set_research_consent(
+            self.redis, SimpleNamespace(id=self.user["id"]), ResearchConsentUpdate(accepted=False),
+        )
 
     async def test_login_never_replaces_a_committed_consent_change(self):
         password = "local-test-password"
@@ -149,3 +156,96 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(accelerated["research_consent"]["accepted"])
         self.assertEqual(accelerated["posttest_due_at"], accelerated["followup_task_due_at"])
         self.assertEqual(await mongo_store.find_by_cache_key(self.key), accelerated)
+
+    async def test_competing_referral_claims_publish_only_the_committed_binding(self):
+        await set_json(self.redis, self.key, self.user)
+        for code in ("EARLY", "LATE"):
+            await set_json(self.redis, f"user:{code.lower()}", {"id": code.lower(), "invite_code": code})
+
+        def claim(code):
+            return referral_service.bind_referral(self.redis, self.user["id"], code)
+
+        with patch.object(referral_service, "emit_server_event", new_callable=AsyncMock) as emit:
+            delayed = await overlap_document_writes(self.users, lambda: claim("EARLY"), lambda: claim("LATE"))
+            record = await mongo_store.find_by_cache_key(self.key)
+            self.assertEqual(record["referred_by"], "late")
+            repeated = await claim("INVALID")
+        self.assertEqual(delayed, record)
+        self.assertEqual(repeated, record)
+        invite_event = await mongo_store.find_by_cache_key(f"research:invite_event:late:{self.user['id']}")
+        self.assertEqual(invite_event["invite_code"], "LATE")
+        self.assertIsNone(await mongo_store.find_by_cache_key(f"research:invite_event:early:{self.user['id']}"))
+        emit.assert_awaited_once_with(
+            self.redis, "late", "referral.bound", {"inviter_id": "late", "invitee_id": self.user["id"]},
+        )
+
+    async def test_org_membership_writes_preserve_concurrent_research_withdrawal(self):
+        org = await org_service.create_org(
+            self.redis, name="Sample org", pilot_period="", service_description="",
+        )
+        user = SimpleNamespace(id=self.user["id"])
+
+        async def join():
+            await org_service.join_org(
+                self.redis, user, org["invite_code"], cohort="cohort", org_consent_accepted=True,
+                share_with_mentor=False, share_scope="session",
+            )
+
+        async def add_mentor():
+            await org_service.add_org_mentor(self.redis, org["id"], user.id)
+
+        for role, write in (("member", join), ("mentor", add_mentor)):
+            with self.subTest(role=role):
+                await set_json(self.redis, self.key, self.user)
+                self.assertIsNone(await overlap_document_writes(self.users, write, self.withdraw, document_id=self.key))
+                saved = await mongo_store.find_by_cache_key(self.key)
+                self.assertFalse(saved["research_consent"]["accepted"])
+                self.assertEqual(saved["org_role"], role)
+                self.assertEqual(saved["org_id"], org["id"])
+                self.assertEqual(json.loads(await self.redis.get(self.key)), saved)
+
+    async def test_org_join_claims_membership_once(self):
+        await set_json(self.redis, self.key, self.user)
+        org = await org_service.create_org(
+            self.redis, name="Sample org", pilot_period="", service_description="",
+        )
+        user = SimpleNamespace(id=self.user["id"])
+        member_key = f"org:{org['id']}:members"
+        sadd = self.redis.sadd
+        started = False
+
+        async def join():
+            return await org_service.join_org(
+                self.redis, user, org["invite_code"], cohort="cohort", org_consent_accepted=True,
+                share_with_mentor=False, share_scope="session",
+            )
+
+        async def interleave_join(key, *members):
+            nonlocal started
+            if key == member_key and not started:
+                started = True
+                await join()
+            return await sadd(key, *members)
+
+        with (
+            patch.object(self.redis, "sadd", side_effect=interleave_join),
+            patch.object(org_service, "emit_server_event", new_callable=AsyncMock) as emit,
+        ):
+            with self.assertRaises(HTTPException) as duplicate:
+                await join()
+        self.assertEqual(duplicate.exception.detail, "您已加入该机构")
+        emit.assert_awaited_once()
+
+    async def test_demo_consent_backfill_preserves_concurrent_withdrawal(self):
+        legacy = {key: value for key, value in self.user.items() if key != "research_consent"}
+        legacy.update({"email": seed_service.DEMO_EMAIL, "invite_code": "DEMOCODE"})
+        await set_json(self.redis, self.key, legacy)
+        await index_user_registration(self.redis, user_id=legacy["id"], email=legacy["email"])
+
+        with patch.object(seed_service, "assign_experiment_arm", new_callable=AsyncMock) as assign:
+            seeded = await overlap_document_writes(
+                self.users, lambda: seed_service.seed_demo_user_if_needed(self.redis), self.withdraw,
+            )
+        self.assertFalse(seeded["research_consent"]["accepted"])
+        self.assertEqual(seeded, await mongo_store.find_by_cache_key(self.key))
+        assign.assert_not_awaited()

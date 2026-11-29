@@ -10,6 +10,7 @@ from uuid import uuid4
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
+from app.core.document_updates import update_cached_document
 from app.core.index_store import get_user_session_ids
 from app.core.redis_client import get_json, set_json
 from app.models.schemas import UserInDB
@@ -187,12 +188,13 @@ async def add_org_mentor(redis: Redis, org_id: str, mentor_user_id: str) -> None
     if not org:
         raise HTTPException(status_code=404, detail="机构不存在")
     await redis.sadd(f"org:{org_id}:mentors", mentor_user_id)
-    user_data = await get_json(redis, f"user:{mentor_user_id}")
-    if user_data:
-        user_data["org_id"] = org_id
-        user_data["org_role"] = "mentor"
-        user_data["updated_at"] = _now_iso()
-        await set_json(redis, f"user:{mentor_user_id}", user_data)
+
+    def set_role(record: dict[str, Any]) -> None:
+        record["org_id"] = org_id
+        record["org_role"] = "mentor"
+        record["updated_at"] = _now_iso()
+
+    await update_cached_document(redis, f"user:{mentor_user_id}", set_role)
 
 
 async def preview_join(redis: Redis, code: str) -> dict[str, Any]:
@@ -233,11 +235,10 @@ async def join_org(
     if not org:
         raise HTTPException(status_code=404, detail="机构不存在")
 
-    if await redis.sismember(f"org:{org_id}:members", user.id):
+    if not await redis.sadd(f"org:{org_id}:members", user.id):
         raise HTTPException(status_code=400, detail="您已加入该机构")
 
     now = _now_iso()
-    await redis.sadd(f"org:{org_id}:members", user.id)
 
     consent = {
         "org_id": org_id,
@@ -254,16 +255,18 @@ async def join_org(
     }
     await set_json(redis, f"user:{user.id}:org_consent", consent)
 
-    user_data = await get_json(redis, f"user:{user.id}")
-    if user_data:
-        user_data["org_id"] = org_id
-        user_data["org_role"] = "member"
-        user_data["org_joined_at"] = now
-        user_data["org_invite_method"] = org.get("invite_method")
-        user_data["org_fee_paid"] = org.get("fee_paid")
-        user_data["org_human_coaching"] = org.get("human_coaching")
-        user_data["updated_at"] = now
-        await set_json(redis, f"user:{user.id}", user_data)
+    def set_membership(record: dict[str, Any]) -> None:
+        record.update({
+            "org_id": org_id,
+            "org_role": "member",
+            "org_joined_at": now,
+            "org_invite_method": org.get("invite_method"),
+            "org_fee_paid": org.get("fee_paid"),
+            "org_human_coaching": org.get("human_coaching"),
+            "updated_at": _now_iso(),
+        })
+
+    await update_cached_document(redis, f"user:{user.id}", set_membership)
 
     await emit_server_event(
         redis,

@@ -45,3 +45,38 @@ class TestArchitecture(unittest.TestCase):
                 self.assertNotIn("set_json", {alias.name for alias in node.names}, f"{source}:{node.lineno}")
             if isinstance(node, ast.Attribute):
                 self.assertNotEqual(node.attr, "set_json", f"{source}:{node.lineno}")
+
+    def test_user_account_updates_use_versioned_documents(self):
+        root = Path(__file__).resolve().parents[1] / "app"
+        creators = {
+            ("services/auth_service.py", "register_user"),
+            ("services/seed_service.py", "seed_demo_user_if_needed"),
+        }
+        write_key_position = {"set_json": 1, "upsert_by_cache_key": 0, "update_nested_fields": 0}
+        for source in root.rglob("*.py"):
+            for function in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+                if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for call in ast.walk(function):
+                    if not isinstance(call, ast.Call):
+                        continue
+                    name = getattr(call.func, "id", None) or getattr(call.func, "attr", None)
+                    if name not in write_key_position:
+                        continue
+                    position = write_key_position[name]
+                    key = next((arg.value for arg in call.keywords if arg.arg == "key"),
+                               call.args[position] if len(call.args) > position else None)
+                    parts = key.values if isinstance(key, ast.JoinedStr) else []
+                    explicit_account_key = (
+                        len(parts) == 2 and isinstance(parts[0], ast.Constant) and parts[0].value == "user:"
+                        and isinstance(parts[1], ast.FormattedValue)
+                    ) or (
+                        isinstance(key, ast.Constant) and isinstance(key.value, str)
+                        and key.value.startswith("user:") and key.value.count(":") == 1
+                    )
+                    if explicit_account_key:
+                        creation = (source.relative_to(root).as_posix(), function.name) in creators
+                        self.assertTrue(
+                            creation and name == "set_json" and ast.unparse(key) == "f'user:{user_id}'",
+                            f"{source}:{call.lineno} must update the account with update_cached_document",
+                        )

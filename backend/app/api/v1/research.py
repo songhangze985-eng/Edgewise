@@ -5,7 +5,6 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 from redis.asyncio import Redis
 
 from app.api.deps import get_current_admin, get_current_user, get_redis
-from app.core.redis_client import get_json, set_json
 from app.models.schemas import (
     BlindReviewItem,
     BlindReviewScoreSubmit,
@@ -120,10 +119,9 @@ async def claim_referral(
     current_user: UserInDB = Depends(get_current_user),
     redis: Redis = Depends(get_redis),
 ) -> MessageResponse:
-    user_data = await get_json(redis, f"user:{current_user.id}")
+    user_data = await bind_referral(redis, current_user.id, payload.invite_code)
     if user_data is None:
         return MessageResponse(message="User not found")
-    await bind_referral(redis, user_data, payload.invite_code)
     return MessageResponse(message="Referral recorded")
 
 
