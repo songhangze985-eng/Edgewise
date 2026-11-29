@@ -160,6 +160,32 @@ async def check_practice_completion_with_withdrawal(port, token):
     print("PASS: concurrent practice completion and consent withdrawal both reached their read endpoints")
 
 
+async def check_legacy_invite_allocation(port, redis_port):
+    from pymongo import MongoClient
+    from redis.asyncio import from_url
+
+    auth = "/api/v1/auth"
+    credentials = {"email": "legacy-invite-smoke@example.test", "password": "Testing123!"}
+    user = request(port, f"{auth}/register", {**credentials, "name": "Legacy invite smoke"})
+    token = request(port, f"{auth}/login", credentials)["access_token"]
+    with MongoClient(mongo_uri) as mongo:
+        db = mongo[mongo_db_name]
+        key = f"user:{user['id']}"
+        assert db.users.update_one({"_id": key}, {"$unset": {"invite_code": ""}}).modified_count == 1
+        old_index = f"index:user:invite_code:{user['invite_code']}"
+        db.system_indexes.delete_one({"_id": old_index})
+        async with from_url(f"redis://127.0.0.1:{redis_port}/0") as redis:
+            await redis.delete(key, f"user:invite_code:{user['invite_code']}")
+        profiles = await asyncio.gather(*(
+            asyncio.to_thread(request, port, f"{auth}/me", token=token) for _ in range(5)
+        ))
+        code = db.users.find_one({"_id": key})["invite_code"]
+        assert code and {profile["invite_code"] for profile in profiles} == {code}
+        indexes = list(db.system_indexes.find({"user_id": user["id"], "invite_code": {"$exists": True}}))
+        assert [index["invite_code"] for index in indexes] == [code], indexes
+    print("PASS: concurrent legacy profiles resolved one committed invitation code")
+
+
 async def check_interview_answer_concurrency(port, token):
     root = "/api/v1/interview/sessions"
     started = request(port, root, {"rounds": [{"name": "Interview", "question_count": 2}]}, token)
@@ -439,6 +465,7 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
             asyncio.run(check_interview_followup(api_port, practice_token))
             asyncio.run(check_diagnostic_metadata(api_port, practice_token))
             asyncio.run(check_practice_completion_with_withdrawal(api_port, practice_token))
+            asyncio.run(check_legacy_invite_allocation(api_port, redis_port))
         result = request(api_port, base + "/research/events", {"events": [{"event": "feedback.view"}]}, token)
         assert result["accepted"] == 0 and result["outcomes"][0]["reason"] == "consent_required", result
         try:

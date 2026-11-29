@@ -261,11 +261,11 @@ class LocalMongoCollection:
     async def delete_one(self, filter_dict: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             doc_id = filter_dict.get("_id")
-            if isinstance(doc_id, str) and doc_id in self._docs:
-                del self._docs[doc_id]
-                self._flush()
-                return {"deleted_count": 1}
-            for k, doc in list(self._docs.items()):
+            if isinstance(doc_id, str):
+                candidates = ((doc_id, self._docs[doc_id]),) if doc_id in self._docs else ()
+            else:
+                candidates = self._docs.items()
+            for k, doc in candidates:
                 if _matches_filter(doc, filter_dict):
                     del self._docs[k]
                     self._flush()

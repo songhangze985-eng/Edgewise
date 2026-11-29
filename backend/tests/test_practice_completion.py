@@ -31,7 +31,7 @@ class TestPracticeCompletion(unittest.IsolatedAsyncioTestCase):
         self.record["rounds"] = [{"questions": [{"tests_passed": 1, "tests_total": 2}]}]
         with (
             patch.object(mongo_store, "collection", return_value=LocalMongoCollection("sessions")),
-            patch("app.services.session_access.refresh_json_cache", new_callable=AsyncMock),
+            patch("app.core.document_updates.refresh_json_cache", new_callable=AsyncMock),
             patch.object(coding_session, "datetime") as clock,
         ):
             clock.now.side_effect = [datetime.fromisoformat(FIRST), datetime.fromisoformat(RETRY)]
@@ -49,7 +49,7 @@ class TestPracticeCompletion(unittest.IsolatedAsyncioTestCase):
         payload = InterviewSessionComplete(score=85, metadata={"score_status": "ok"})
         with (
             patch.object(mongo_store, "collection", return_value=LocalMongoCollection("sessions")),
-            patch("app.services.session_access.refresh_json_cache", new_callable=AsyncMock),
+            patch("app.core.document_updates.refresh_json_cache", new_callable=AsyncMock),
             patch.object(session_service, "record_session_completion", new_callable=AsyncMock) as record_completion,
             patch.object(session_service, "emit_server_event", new_callable=AsyncMock) as emit,
             patch.object(session_service, "datetime") as clock,

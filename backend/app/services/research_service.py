@@ -12,10 +12,10 @@ from uuid import uuid4
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
-from app.core.document_updates import DocumentUpdateConflict, Unchanged, update_document
+from app.core.document_updates import DocumentUpdateConflict, Unchanged, update_cached_document
 from app.core.index_store import get_all_user_ids, get_user_session_ids, index_add_user_session
 from app.core.mongo_client import mongo_store
-from app.core.redis_client import get_json, refresh_json_cache, set_json
+from app.core.redis_client import get_json, set_json
 from app.data.posttest_probes import POSTTEST_PROBES
 from app.models.schemas import (
     ExperimentAssignmentView,
@@ -214,11 +214,6 @@ def experiment_task_continuity(user_data: dict[str, Any]) -> str | None:
     return None
 
 
-async def hydrate_public_user_fields(redis: Redis, user_data: dict[str, Any]) -> dict[str, Any]:
-    await ensure_user_invite_code(redis, user_data)
-    return user_data
-
-
 def extract_touchpoint(client_metadata: dict[str, Any]) -> dict[str, Any]:
     nested = client_metadata.get("touchpoint")
     if isinstance(nested, dict):
@@ -349,7 +344,7 @@ async def set_research_consent(
         user_data = await get_json(redis, key)
         if user_data is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-        await ensure_user_invite_code(redis, user_data)
+        user_data = await ensure_user_invite_code(redis, user_data)
         if payload.experiment_arm or not user_data.get("experiment_assignment"):
             await assign_experiment_arm(
                 redis,
@@ -375,13 +370,12 @@ async def set_research_consent(
         return consent
 
     try:
-        updated = await update_document(redis, key, change)
+        updated = await update_cached_document(redis, key, change)
     except DocumentUpdateConflict:
         raise HTTPException(status_code=409, detail="User is being updated") from None
     if updated is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     _, consent_record, _ = updated
-    await refresh_json_cache(redis, key)
 
     from app.research.admin_stats.cache import invalidate_stats_cache
 
@@ -670,7 +664,8 @@ async def get_research_invite(redis: Redis, user: UserInDB) -> ResearchInviteVie
     user_data = await get_json(redis, f"user:{user.id}")
     if user_data is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    code = await ensure_user_invite_code(redis, user_data)
+    user_data = await ensure_user_invite_code(redis, user_data)
+    code = user_data["invite_code"]
     incentive = user_data.get("referral_incentive") or "none"
     return ResearchInviteView(
         invite_code=code,
@@ -704,9 +699,7 @@ async def record_session_completion(redis: Redis, session: dict[str, Any]) -> No
         record["updated_at"] = datetime.now(timezone.utc).isoformat()
 
     key = f"user:{session['user_id']}"
-    updated = await update_document(redis, key, change)
-    if updated is not None and updated[2]:
-        await refresh_json_cache(redis, key)
+    await update_cached_document(redis, key, change)
 
 
 async def apply_research_followup(

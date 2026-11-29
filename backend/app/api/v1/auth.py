@@ -7,7 +7,7 @@ from app.api.deps import get_current_token_payload, get_current_user, get_redis
 from app.models.schemas import MessageResponse, TokenResponse, UserLogin, UserPublic, UserRegister
 from app.core.redis_client import get_json
 from app.services.auth_service import _to_public_user, authenticate_user, invalidate_token, register_user
-from app.services.research_service import hydrate_public_user_fields
+from app.services.referral_service import ensure_user_invite_code
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -35,7 +35,7 @@ async def me(
 ) -> UserPublic:
     user_data = await get_json(redis, f"user:{current_user.id}")
     if user_data:
-        await hydrate_public_user_fields(redis, user_data)
+        user_data = await ensure_user_invite_code(redis, user_data)
         return _to_public_user(user_data)
     return UserPublic.model_validate(current_user.model_dump(exclude={"password_hash"}))
 

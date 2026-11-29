@@ -12,7 +12,7 @@ from typing import Any
 
 from redis.asyncio import Redis
 
-from app.core.mongo_client import mongo_store
+from app.core.mongo_client import key_to_collection_and_id, mongo_store
 
 QUESTIONS_LIST_CACHE_KEY = "cache:questions:list_all"
 
@@ -32,7 +32,6 @@ async def index_user_registration(
     *,
     user_id: str,
     email: str,
-    invite_code: str | None = None,
 ) -> None:
     normalized_email = (email or "").strip().lower()
     if normalized_email:
@@ -47,19 +46,35 @@ async def index_user_registration(
         nested_attr="members",
         updates={user_id: True},
     )
-    if invite_code:
-        await index_user_invite_code(redis, user_id=user_id, invite_code=invite_code)
 
 
-async def index_user_invite_code(redis: Redis, *, user_id: str, invite_code: str) -> None:
-    normalized = (invite_code or "").strip().upper()
-    if not normalized:
-        return
-    await redis.set(f"user:invite_code:{normalized}", user_id)
+def _invite_code_key(invite_code: str) -> str:
+    return f"user:invite_code:{invite_code}"
+
+
+async def reserve_user_invite_code(redis: Redis, invite_code: str) -> bool:
+    """Claim a normalized code while keeping it private until the account write."""
+    if not invite_code or await lookup_user_id_by_invite_code(redis, invite_code):
+        return False
+    key = _invite_code_key(invite_code)
+    collection, document_id = key_to_collection_and_id(key)
+    return await mongo_store.collection(collection).insert_if_absent(document_id, {
+        "_cache_key": key, "_collection": collection, "invite_code": invite_code,
+    })
+
+
+async def release_user_invite_code(invite_code: str) -> None:
+    collection, document_id = key_to_collection_and_id(_invite_code_key(invite_code))
+    await mongo_store.collection(collection).delete_one({"_id": document_id, "user_id": {"$exists": False}})
+
+
+async def publish_user_invite_code(redis: Redis, *, user_id: str, invite_code: str) -> None:
+    key = _invite_code_key(invite_code)
     await mongo_store.upsert_by_cache_key(
-        f"user:invite_code:{normalized}",
-        {"invite_code": normalized, "user_id": user_id},
+        key,
+        {"invite_code": invite_code, "user_id": user_id},
     )
+    await redis.set(key, user_id)
 
 
 async def lookup_user_id_by_email(redis: Redis, email: str) -> str | None:
@@ -86,17 +101,18 @@ async def lookup_user_id_by_invite_code(redis: Redis, invite_code: str) -> str |
     normalized = (invite_code or "").strip().upper()
     if not normalized:
         return None
-    cached_uid = await redis.get(f"user:invite_code:{normalized}")
+    key = _invite_code_key(normalized)
+    cached_uid = await redis.get(key)
     if cached_uid:
         return cached_uid
 
-    idx_doc = await mongo_store.find_by_cache_key(f"user:invite_code:{normalized}")
+    idx_doc = await mongo_store.find_by_cache_key(key)
     uid = (idx_doc or {}).get("user_id")
     if not uid:
         user_doc = await mongo_store.find_user_by_invite_code(normalized)
         uid = (user_doc or {}).get("id")
     if uid:
-        await redis.set(f"user:invite_code:{normalized}", uid)
+        await redis.set(key, uid)
         return str(uid)
     return None
 

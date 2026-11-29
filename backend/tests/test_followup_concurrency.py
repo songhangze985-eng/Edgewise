@@ -26,7 +26,7 @@ class TestFollowupConcurrency(unittest.IsolatedAsyncioTestCase):
         }
         replacements = (
             patch.object(mongo_store, "collection", return_value=self.collection),
-            patch("app.services.session_access.refresh_json_cache", new_callable=AsyncMock),
+            patch("app.core.document_updates.refresh_json_cache", new_callable=AsyncMock),
             patch.object(followup_service, "pick_followup_gap", return_value="evidence"),
             patch.object(followup_service, "gap_is_filled", return_value=True),
             patch.object(followup_service.default_followup_provider, "build", return_value="依据是什么？"),

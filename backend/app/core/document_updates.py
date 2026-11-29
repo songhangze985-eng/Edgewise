@@ -9,7 +9,7 @@ from typing import Any, Generic, TypeVar
 from redis.asyncio import Redis
 
 from app.core.mongo_client import key_to_collection_and_id, mongo_store
-from app.core.redis_client import NULL_SENTINEL
+from app.core.redis_client import NULL_SENTINEL, refresh_json_cache
 
 _MAX_UPDATE_ATTEMPTS = 8
 _ChangeResult = TypeVar("_ChangeResult")
@@ -71,3 +71,12 @@ async def update_document(
         if result["matched_count"]:
             return record, output, True
     raise DocumentUpdateConflict
+
+
+async def update_cached_document(
+    redis: Redis, key: str, change: DocumentChange[_ChangeResult]
+) -> tuple[dict[str, Any], _ChangeResult, bool] | None:
+    updated = await update_document(redis, key, change)
+    if updated is not None and updated[2]:
+        await refresh_json_cache(redis, key)
+    return updated

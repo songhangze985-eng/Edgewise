@@ -102,7 +102,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         for delayed, meanwhile in ((complete, withdraw), (withdraw, complete)):
             with self.subTest(delayed=delayed.__name__):
                 await set_json(self.redis, key, {"id": "u1", "research_consent": {"accepted": True}})
-                with patch.object(research_service, "refresh_json_cache", side_effect=publish):
+                with patch("app.core.document_updates.refresh_json_cache", side_effect=publish):
                     self.assertIsNone(await overlap_document_writes(users, delayed, meanwhile))
                 record = await mongo_store.find_by_cache_key(key)
                 self.assertEqual(record["experiment_practice_completed_at"], completed_at)
@@ -130,7 +130,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
             withdrawn = await research_service.set_research_consent(self.redis, user, ResearchConsentUpdate(accepted=False))
 
         with (
-            patch.object(research_service, "refresh_json_cache", new_callable=AsyncMock),
+            patch("app.core.document_updates.refresh_json_cache", new_callable=AsyncMock),
             patch.object(research_service, "emit_server_event", new_callable=AsyncMock),
         ):
             accepted = await overlap_document_writes(mongo_store.collection("users"), accept, withdraw)

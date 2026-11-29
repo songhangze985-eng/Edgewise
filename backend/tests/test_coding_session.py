@@ -67,7 +67,7 @@ class TestCodingConcurrency(unittest.IsolatedAsyncioTestCase):
             "code_attempts": [],
         }
         self.redis.get.return_value = json.dumps(self.record)
-        publish = patch("app.services.session_access.refresh_json_cache", new_callable=AsyncMock)
+        publish = patch("app.core.document_updates.refresh_json_cache", new_callable=AsyncMock)
         publish.start()
         self.addCleanup(publish.stop)
         await mongo_store.upsert_by_cache_key("session:practice", self.record)

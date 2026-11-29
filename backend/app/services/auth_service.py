@@ -8,13 +8,13 @@ from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
 from app.config import settings
+from app.core.document_updates import update_cached_document
 from app.core.index_store import index_user_registration, lookup_user_id_by_email
 from app.core.redis_client import get_json, set_json
 from app.core.security import create_access_token, hash_password, verify_password
 from app.models.schemas import TokenResponse, UserInDB, UserLogin, UserPublic, UserRegister
 from app.services.referral_service import ensure_user_invite_code
 from app.research.pipeline import emit_server_event
-from app.services.research_service import hydrate_public_user_fields
 
 DEFAULT_TIER = "Free"
 DEFAULT_TIER_LABEL = "青铜免费版"
@@ -100,7 +100,7 @@ async def register_user(redis: Redis, payload: UserRegister) -> UserPublic:
 
     await set_json(redis, f"user:{user_id}", user_record)
     await index_user_registration(redis, user_id=user_id, email=normalized_email)
-    await ensure_user_invite_code(redis, user_record)
+    user_record = await ensure_user_invite_code(redis, user_record)
     await emit_server_event(redis, user_id, "auth.register", {"email_domain": normalized_email.split("@")[-1]})
 
     return _to_public_user(user_record)
@@ -123,9 +123,15 @@ async def authenticate_user(redis: Redis, payload: UserLogin) -> TokenResponse:
     user_record = await get_json(redis, f"user:{user.id}")
     if user_record is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
-    user_record["updated_at"] = datetime.now(timezone.utc).isoformat()
-    await hydrate_public_user_fields(redis, user_record)
-    await set_json(redis, f"user:{user.id}", user_record)
+    await ensure_user_invite_code(redis, user_record)
+
+    def record_login(record: dict[str, Any]) -> None:
+        record["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+    updated = await update_cached_document(redis, f"user:{user.id}", record_login)
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+    user_record, _, _ = updated
 
     return TokenResponse(
         access_token=token,

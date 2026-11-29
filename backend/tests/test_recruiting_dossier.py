@@ -55,7 +55,7 @@ class TestRecruitingDossierAndHrCrossStageInheritance(unittest.IsolatedAsyncioTe
         collection = patch.object(mongo_store, "collection", return_value=LocalMongoCollection("sessions"))
         collection.start()
         self.addCleanup(collection.stop)
-        cache = patch("app.services.session_access.refresh_json_cache", side_effect=publish)
+        cache = patch("app.core.document_updates.refresh_json_cache", side_effect=publish)
         cache.start()
         self.addCleanup(cache.stop)
 
@@ -152,7 +152,7 @@ class TestDiagnosticConcurrency(unittest.IsolatedAsyncioTestCase):
         collection = patch.object(mongo_store, "collection", return_value=self.collection)
         collection.start()
         self.addCleanup(collection.stop)
-        publisher = patch("app.services.session_access.refresh_json_cache", new_callable=AsyncMock)
+        publisher = patch("app.core.document_updates.refresh_json_cache", new_callable=AsyncMock)
         publisher.start()
         self.addCleanup(publisher.stop)
         await mongo_store.upsert_by_cache_key(self.key, self.record)

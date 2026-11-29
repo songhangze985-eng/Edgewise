@@ -16,7 +16,7 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
         collection = patch.object(mongo_store, "collection", return_value=self.collection)
         collection.start()
         self.addCleanup(collection.stop)
-        publish = patch("app.services.session_access.refresh_json_cache", new_callable=AsyncMock)
+        publish = patch("app.core.document_updates.refresh_json_cache", new_callable=AsyncMock)
         publish.start()
         self.addCleanup(publish.stop)
         self.redis = AsyncMock()

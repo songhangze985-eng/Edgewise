@@ -7,13 +7,16 @@ from typing import Any
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
+from app.core.document_updates import Unchanged, update_cached_document
 from app.core.index_store import (
     get_all_user_ids,
     get_referral_invitee_ids,
     referral_invitees_key,
     get_user_session_ids,
-    index_user_invite_code,
     lookup_user_id_by_invite_code,
+    publish_user_invite_code,
+    release_user_invite_code,
+    reserve_user_invite_code,
 )
 from app.core.redis_client import get_json, set_json
 from app.research.experiment_config import session_counts_toward_activation
@@ -27,20 +30,33 @@ def generate_invite_code() -> str:
     return secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:8].upper()
 
 
-async def ensure_user_invite_code(redis: Redis, user_data: dict[str, Any]) -> str:
-    existing = user_data.get("invite_code")
-    if existing:
-        return existing
+async def ensure_user_invite_code(redis: Redis, user_data: dict[str, Any]) -> dict[str, Any]:
+    if user_data.get("invite_code"):
+        return user_data
+    user_id = user_data["id"]
     for _ in range(8):
         code = generate_invite_code()
-        if not await lookup_user_id_by_invite_code(redis, code):
-            await index_user_invite_code(redis, user_id=user_data["id"], invite_code=code)
-            user_data["invite_code"] = code
-            if user_data.get("referral_incentive") is None:
-                user_data["referral_incentive"] = DEFAULT_REFERRAL_INCENTIVE
-            user_data["updated_at"] = datetime.now(timezone.utc).isoformat()
-            await set_json(redis, f"user:{user_data['id']}", user_data)
-            return code
+        if not await reserve_user_invite_code(redis, code):
+            continue
+
+        def assign(record: dict[str, Any]) -> None | Unchanged[None]:
+            if record.get("invite_code"):
+                return Unchanged(None)
+            record["invite_code"] = code
+            if record.get("referral_incentive") is None:
+                record["referral_incentive"] = DEFAULT_REFERRAL_INCENTIVE
+            record["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+        updated = await update_cached_document(redis, f"user:{user_id}", assign)
+        if updated is None:
+            await release_user_invite_code(code)
+            raise HTTPException(status_code=404, detail="User not found")
+        record, _, allocated = updated
+        if allocated:
+            await publish_user_invite_code(redis, user_id=user_id, invite_code=code)
+        else:
+            await release_user_invite_code(code)
+        return record
     raise HTTPException(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         detail="Could not allocate invite code",

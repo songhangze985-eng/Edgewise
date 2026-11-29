@@ -5,8 +5,8 @@ from typing import Any, TypeVar
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
-from app.core.document_updates import DocumentChange, DocumentUpdateConflict, update_document
-from app.core.redis_client import get_json, refresh_json_cache
+from app.core.document_updates import DocumentChange, DocumentUpdateConflict, update_cached_document
+from app.core.redis_client import get_json
 from app.models.schemas import UserInDB
 
 _ChangeResult = TypeVar("_ChangeResult")
@@ -47,14 +47,12 @@ async def update_session_if_present(
 
     key = f"session:{session_id}"
     try:
-        updated = await update_document(redis, key, apply)
+        updated = await update_cached_document(redis, key, apply)
     except DocumentUpdateConflict:
         raise HTTPException(status_code=409, detail="Session is being updated") from None
     if updated is None:
         return None
-    session, result, changed = updated
-    if changed:
-        await refresh_json_cache(redis, key)
+    session, result, _ = updated
     return session, result
 
 
