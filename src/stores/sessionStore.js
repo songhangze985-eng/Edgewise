@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import * as dashboardApi from '../api/dashboard'
 import * as interviewApi from '../api/interview'
-import useAuthStore, { ownsSession } from './authStore'
+import useAuthStore, { ownsSession, requestForSession } from './authStore'
 import useResearchStore from './researchStore'
 
 function mapSession(session) {
@@ -106,16 +106,8 @@ const useSessionStore = create((set, get) => ({
   },
 
   async completePractice(id, payload, token) {
-    if (!token || !ownsSession(token)) return null
-    const config = { skipErrorToast: true, headers: { Authorization: `Bearer ${token}` } }
-    let completed
-    try {
-      completed = await interviewApi.completeSession(id, payload, config)
-    } catch (error) {
-      if (!ownsSession(token)) return null
-      throw error
-    }
-    if (!ownsSession(token)) return null
+    const completed = await requestForSession(token, config => interviewApi.completeSession(id, payload, config))
+    if (!completed) return null
     get().refresh().catch(() => {})
     return completed
   },
@@ -135,12 +127,11 @@ const useSessionStore = create((set, get) => ({
   }) {
     const token = useAuthStore.getState().accessToken
     if (!token || !ownsSession(token)) return null
-    const config = { skipErrorToast: true, headers: { Authorization: `Bearer ${token}` } }
     let id = sessionId
     const researchMeta = useResearchStore.getState().getSessionMetadata()
     const mergedMetadata = { ...researchMeta, ...metadata }
     if (!id) {
-      const created = await interviewApi.createSession(
+      const created = await requestForSession(token, config => interviewApi.createSession(
         {
           type,
           topic,
@@ -149,8 +140,8 @@ const useSessionStore = create((set, get) => ({
           metadata: mergedMetadata,
         },
         config,
-      )
-      if (!ownsSession(token)) return null
+      ))
+      if (!created) return null
       id = created.id
     }
     const completed = await get().completePractice(

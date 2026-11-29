@@ -154,3 +154,47 @@ test('an older history refresh cannot roll back a newer result for the same acco
   assert.deepEqual(sessions.getState().sessions.map(session => session.id), ['new'])
   assert.equal(sessions.getState().loading, false)
 })
+
+test('coding and assessment follow-up writes use the initiating session', async t => {
+  const { server, api, signIn } = await setup(t)
+  const { requestForSession } = await server.ssrLoadModule('/src/stores/authStore.js')
+  const coding = await server.ssrLoadModule('/src/api/coding.js')
+  const assessment = await server.ssrLoadModule('/src/api/assessment.js')
+  const cases = [
+    [config => coding.patchCodingExplain('practice', { transcript: 'explanation' }, config),
+      config => coding.completeCodingSession('practice', config), '/coding/sessions/practice/explain',
+      '/coding/sessions/practice/complete'],
+    [config => assessment.submitAssessmentAnswer('practice', { section: 'personality', choice: 'A' }, config),
+      config => assessment.completeAssessmentSession('practice', config), '/assessment/sessions/practice/answers',
+      '/assessment/sessions/practice/complete'],
+  ]
+
+  for (const [save, complete, saveUrl, completeUrl] of cases) {
+    for (const switched of [false, true]) {
+      signIn('alice')
+      let release
+      let started
+      const pending = new Promise(resolve => { started = resolve })
+      const writes = []
+      api.defaults.adapter = async config => {
+        writes.push([config.url, config.headers.Authorization])
+        if (config.url === saveUrl) {
+          await new Promise(resolve => {
+            release = resolve
+            started()
+          })
+        }
+        return { config, status: 200, data: { id: 'practice' } }
+      }
+      const saved = requestForSession('alice', save)
+      await pending
+      if (switched) signIn('bob')
+      release()
+      assert.deepEqual(await saved, switched ? null : { id: 'practice' })
+      const completed = await requestForSession('alice', complete)
+      assert.deepEqual(completed, switched ? null : { id: 'practice' })
+      assert.deepEqual(writes, switched ? [[saveUrl, 'Bearer alice']] :
+        [[saveUrl, 'Bearer alice'], [completeUrl, 'Bearer alice']])
+    }
+  }
+})

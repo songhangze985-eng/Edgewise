@@ -38,6 +38,19 @@ export function ownsSession(token) {
   return useAuthStore.getState().accessToken === token && readPersistedToken() === token
 }
 
+// Keep multi-step writes bound to the account that started the operation.
+export async function requestForSession(token, request) {
+  if (!token || !ownsSession(token)) return null
+  const config = { skipErrorToast: true, headers: { Authorization: `Bearer ${token}` } }
+  try {
+    const result = await request(config)
+    return ownsSession(token) ? result : null
+  } catch (error) {
+    if (!ownsSession(token)) return null
+    throw error
+  }
+}
+
 async function maybeClaimReferral(token) {
   const { default: useResearchStore } = await import('./researchStore')
   const { claimReferral } = await import('../api/research')

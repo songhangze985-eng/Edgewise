@@ -6,6 +6,7 @@ import {
   submitAssessmentAnswer,
 } from '../../api/assessment'
 import { getErrorMessage } from '../../api/client'
+import useAuthStore, { ownsSession, requestForSession } from '../../stores/authStore'
 import { showToast } from '../../stores/toastStore'
 import { sanitizeHtml } from '../../utils/sanitizeHtml'
 import styles from './Assessment.module.css'
@@ -29,6 +30,7 @@ function categoryLabel(blocks, cat) {
 }
 
 export default function Assessment() {
+  const token = useAuthStore((s) => s.accessToken)
   const [phase, setPhase] = useState(PHASE.INTRO)
   const [session, setSession] = useState(null)
   const [loading, setLoading] = useState(false)
@@ -70,6 +72,10 @@ export default function Assessment() {
     return () => window.clearInterval(id)
   }, [phase, blockIndex, currentBlock?.category, syncBlockTimer])
 
+  const writeAnswer = useCallback(payload => requestForSession(token, config =>
+    submitAssessmentAnswer(session.id, payload, config),
+  ), [session?.id, token])
+
   const flushBlockTime = useCallback(async () => {
     if (!session?.id || !currentBlock) return
     const spent = Math.max(
@@ -77,16 +83,17 @@ export default function Assessment() {
       Math.round((Date.now() - (blockStartedRef.current || Date.now())) / 1000),
     )
     try {
-      const next = await submitAssessmentAnswer(session.id, {
+      const next = await writeAnswer({
         section: 'aptitude',
         block_category: currentBlock.category,
         block_time_spent_sec: spent,
       })
+      if (!next) return
       setSession(next)
     } catch {
       /* best effort */
     }
-  }, [session?.id, currentBlock])
+  }, [session?.id, currentBlock, writeAnswer])
 
   useEffect(() => {
     if (phase !== PHASE.APTITUDE || blockRemaining !== 0 || !currentBlock) return
@@ -95,7 +102,7 @@ export default function Assessment() {
     let cancelled = false
     ;(async () => {
       await flushBlockTime()
-      if (cancelled) return
+      if (cancelled || !ownsSession(token)) return
       if (blockIndex + 1 < blocks.length) {
         setBlockIndex((i) => i + 1)
         setQIndexInBlock(0)
@@ -107,12 +114,13 @@ export default function Assessment() {
     return () => {
       cancelled = true
     }
-  }, [blockRemaining, phase, blockIndex, blocks.length, currentBlock, flushBlockTime])
+  }, [blockRemaining, phase, blockIndex, blocks.length, currentBlock, flushBlockTime, token])
 
   const handleStart = async () => {
     setLoading(true)
     try {
-      const data = await createAssessmentSession()
+      const data = await requestForSession(token, createAssessmentSession)
+      if (!data) return
       setSession(data)
       setBlockIndex(0)
       setQIndexInBlock(0)
@@ -132,55 +140,30 @@ export default function Assessment() {
     if (!session?.id || !currentAptitudeItem) return
     setLoading(true)
     try {
-      const next = await submitAssessmentAnswer(session.id, {
+      const next = await writeAnswer({
         section: 'aptitude',
         item_id: currentAptitudeItem.id,
         choice_index: choiceIndex,
         time_spent_sec: itemElapsedSec(),
       })
+      if (!next) return
       setSession(next)
       itemStartedRef.current = Date.now()
       if (qIndexInBlock + 1 < blockItems.length) {
         setQIndexInBlock((i) => i + 1)
       } else if (blockIndex + 1 < blocks.length) {
         await flushBlockTime()
+        if (!ownsSession(token)) return
         setBlockIndex((i) => i + 1)
         setQIndexInBlock(0)
       } else {
         await flushBlockTime()
+        if (!ownsSession(token)) return
         setPhase(PHASE.PERSONALITY)
         setPersonalityIndex(0)
       }
     } catch (err) {
-      showToast(getErrorMessage(err, '保存答案失败'), 'error')
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const skipAptitudeItem = async () => {
-    if (!session?.id || !currentAptitudeItem) return
-    setLoading(true)
-    try {
-      const next = await submitAssessmentAnswer(session.id, {
-        section: 'aptitude',
-        item_id: currentAptitudeItem.id,
-        time_spent_sec: itemElapsedSec(),
-      })
-      setSession(next)
-      itemStartedRef.current = Date.now()
-      if (qIndexInBlock + 1 < blockItems.length) {
-        setQIndexInBlock((i) => i + 1)
-      } else if (blockIndex + 1 < blocks.length) {
-        await flushBlockTime()
-        setBlockIndex((i) => i + 1)
-        setQIndexInBlock(0)
-      } else {
-        await flushBlockTime()
-        setPhase(PHASE.PERSONALITY)
-      }
-    } catch (err) {
-      showToast(getErrorMessage(err, '跳过失败'), 'error')
+      showToast(getErrorMessage(err, choiceIndex === undefined ? '跳过失败' : '保存答案失败'), 'error')
     } finally {
       setLoading(false)
     }
@@ -190,39 +173,25 @@ export default function Assessment() {
     if (!session?.id || !currentPersonality) return
     setLoading(true)
     try {
-      const next = await submitAssessmentAnswer(session.id, {
-        section: 'personality',
-        item_id: currentPersonality.id,
-        choice,
-      })
-      setSession(next)
+      if (choice !== undefined) {
+        const next = await writeAnswer({
+          section: 'personality',
+          item_id: currentPersonality.id,
+          choice,
+        })
+        if (!next) return
+        setSession(next)
+      }
       if (personalityIndex + 1 < personalityItems.length) {
         setPersonalityIndex((i) => i + 1)
       } else {
-        const done = await completeAssessmentSession(session.id)
+        const done = await requestForSession(token, config => completeAssessmentSession(session.id, config))
+        if (!done) return
         setSession(done)
         setPhase(PHASE.REPORT)
       }
     } catch (err) {
-      showToast(getErrorMessage(err, '保存选择失败'), 'error')
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const skipPersonality = async () => {
-    if (!session?.id || !currentPersonality) return
-    setLoading(true)
-    try {
-      if (personalityIndex + 1 < personalityItems.length) {
-        setPersonalityIndex((i) => i + 1)
-      } else {
-        const done = await completeAssessmentSession(session.id)
-        setSession(done)
-        setPhase(PHASE.REPORT)
-      }
-    } catch (err) {
-      showToast(getErrorMessage(err, '提交失败'), 'error')
+      showToast(getErrorMessage(err, choice === undefined ? '提交失败' : '保存选择失败'), 'error')
     } finally {
       setLoading(false)
     }
@@ -314,7 +283,7 @@ export default function Assessment() {
               type="button"
               className={styles.btnGhost}
               disabled={loading}
-              onClick={skipAptitudeItem}
+              onClick={() => submitAptitudeChoice()}
             >
               跳过本题
             </button>
@@ -358,7 +327,7 @@ export default function Assessment() {
               type="button"
               className={styles.btnGhost}
               disabled={loading}
-              onClick={skipPersonality}
+              onClick={() => submitPersonalityChoice()}
             >
               跳过
             </button>

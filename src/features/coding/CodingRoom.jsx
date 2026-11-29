@@ -7,6 +7,7 @@ import {
   recordCodingAttempt,
 } from '../../api/coding'
 import { getErrorMessage } from '../../api/client'
+import useAuthStore, { ownsSession, requestForSession } from '../../stores/authStore'
 import { showToast } from '../../stores/toastStore'
 import useSpeechToText from '../../hooks/useSpeechToText'
 import { trackResearchEvent } from '../../research/track'
@@ -32,6 +33,7 @@ function flattenQuestions(session) {
 export default function CodingRoom() {
   const { sessionId } = useParams()
   const navigate = useNavigate()
+  const token = useAuthStore((s) => s.accessToken)
   const [session, setSession] = useState(null)
   const [qIndex, setQIndex] = useState(0)
   const [source, setSource] = useState('')
@@ -111,13 +113,15 @@ export default function CodingRoom() {
 
   const persistExplain = useCallback(async (text) => {
     const metrics = analyzeCodingExplain(text)
-    await patchCodingExplain(sessionId, { transcript: text, speech_metrics: metrics })
-  }, [sessionId])
+    return requestForSession(token, config => patchCodingExplain(
+      sessionId, { transcript: text, speech_metrics: metrics }, config,
+    ))
+  }, [sessionId, token])
 
   const handleToggleMic = () => {
     if (listening) {
       stopStt()
-      persistExplain(explainText).catch(() => {})
+      persistExplain(explainText).catch(err => showToast(getErrorMessage(err), 'error'))
     } else {
       startStt()
     }
@@ -145,6 +149,7 @@ export default function CodingRoom() {
         tests,
         entryPoint: current.entry_point,
       })
+      if (!ownsSession(token)) return
       const summary = {
         ...result,
         kind,
@@ -152,7 +157,7 @@ export default function CodingRoom() {
       if (kind === 'run') setLastRun(summary)
       else setLastSubmit(summary)
 
-      await recordCodingAttempt(sessionId, {
+      const saved = await requestForSession(token, config => recordCodingAttempt(sessionId, {
         question_id: current.id,
         language: current.coding_language || 'javascript',
         source,
@@ -160,7 +165,8 @@ export default function CodingRoom() {
         tests_passed: result.passed ?? 0,
         tests_total: result.total ?? tests.length,
         case_results: result.cases || [],
-      })
+      }, config))
+      if (!saved) return
 
       trackResearchEvent(kind === 'run' ? 'coding.run' : 'coding.submit', {
         session_id: sessionId,
@@ -173,7 +179,7 @@ export default function CodingRoom() {
         showToast(`提交完成：${result.passed}/${result.total} 通过`, result.passed === result.total ? 'success' : 'warning')
       }
     } catch (err) {
-      showToast(getErrorMessage(err, '运行失败'), 'error')
+      if (ownsSession(token)) showToast(getErrorMessage(err, '运行失败'), 'error')
     } finally {
       setRunning(false)
     }
@@ -191,7 +197,8 @@ export default function CodingRoom() {
       if (explainText.trim()) {
         await persistExplain(explainText)
       }
-      const completed = await completeCodingSession(sessionId)
+      const completed = await requestForSession(token, config => completeCodingSession(sessionId, config))
+      if (!completed) return
       navigate(`/analytics/report/${completed.id}`)
     } catch (err) {
       showToast(getErrorMessage(err, '结束会话失败'), 'error')

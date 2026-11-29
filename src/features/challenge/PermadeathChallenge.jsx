@@ -21,7 +21,7 @@ import {
 } from '../../api/interview'
 import { getErrorMessage } from '../../api/client'
 import useResumeStore from '../../stores/resumeStore'
-import useAuthStore from '../../stores/authStore'
+import useAuthStore, { ownsSession, requestForSession } from '../../stores/authStore'
 import useSessionStore from '../../stores/sessionStore'
 import useSurveyStore from '../../stores/surveyStore'
 import useSettingsStore from '../../stores/settingsStore'
@@ -409,7 +409,7 @@ export default function PermadeathChallenge() {
         },
       ]
 
-      const created = await createSession({
+      const created = await requestForSession(token, config => createSession({
         type: 'interview',
         position: selectedPosition,
         difficulty: difficultyId === 'standard' ? 'medium' : 'hard',
@@ -429,10 +429,11 @@ export default function PermadeathChallenge() {
           },
           counts_toward_activation: true,
         },
-      })
+      }, config))
+      if (!created) return
 
       if (includeWrittenTest) {
-        createAssessmentSession()
+        requestForSession(token, createAssessmentSession)
           .then((asRow) => {
             if (asRow?.id) setAssessmentSessionId(asRow.id)
           })
@@ -515,6 +516,7 @@ export default function PermadeathChallenge() {
     businessRounds,
     activeStages.length,
     startTimer,
+    token,
   ])
 
   // Unified Blind Gatekeeper: seals score if >= passLine, or immediately halts & unseals if < passLine
@@ -867,20 +869,21 @@ export default function PermadeathChallenge() {
     try {
       if (assessmentSessionId) {
         const firstAns = Number(writtenAnswers.w_logic_1 ?? 0)
-        await submitAssessmentAnswer(assessmentSessionId, {
+        await requestForSession(token, config => submitAssessmentAnswer(assessmentSessionId, {
           section: 'aptitude',
           item_id: 'A01',
           choice_index: firstAns,
           time_spent_sec: Math.max(5, timer),
-        }).catch(() => {})
-        await completeAssessmentSession(assessmentSessionId).catch(() => {})
+        }, config)).catch(() => {})
+        await requestForSession(token, config => completeAssessmentSession(assessmentSessionId, config)).catch(() => {})
       }
+      if (!ownsSession(token)) return
       const writtenEval = evaluateWrittenSimulation(writtenAnswers, writtenNote)
       settleStageGate(writtenEval.score, writtenEval.summary)
     } finally {
       setSubmitting(false)
     }
-  }, [submitting, assessmentSessionId, writtenAnswers, writtenNote, timer, settleStageGate])
+  }, [submitting, assessmentSessionId, writtenAnswers, writtenNote, timer, settleStageGate, token])
 
   // Stage Business Round 1 handler: Execution & Released Resume Project Deep-Dive
   const handleSubmitBizRound1 = useCallback(async () => {
