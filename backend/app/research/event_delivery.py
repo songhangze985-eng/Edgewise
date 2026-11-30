@@ -14,7 +14,7 @@ from app.research import pipeline
 from app.research.derive import REPLAYABLE_DERIVATION_EVENTS, counter_derivation_is_saved
 from app.research.events import (
     CONSENT_TRANSITION_EVENTS,
-    ORG_JOINED_EVENT,
+    INSTITUTIONAL_EVENTS,
     RecordedStreamAppend,
     StreamAppendWindowElapsed,
     append_research_event,
@@ -140,7 +140,7 @@ async def deliver_research_event(
                 entry_id = saved_append.entry_id
                 await record_stream_append(entry_id, saved_append.timestamp, saved_append.consent_cycle)
         if entry_id is None:
-            admitted_org_event = event_name == ORG_JOINED_EVENT and "consent_cycle" in item
+            admitted_org_event = event_name in INSTITUTIONAL_EVENTS and "consent_cycle" in item
             entry_id = await append_research_event(
                 redis, user_id, event_name, props=props, ts=ts,
                 skip_consent_check=event_name in CONSENT_TRANSITION_EVENTS or admitted_org_event,

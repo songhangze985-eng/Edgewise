@@ -46,20 +46,21 @@ class TestArchitecture(unittest.TestCase):
             if isinstance(node, ast.Attribute):
                 self.assertNotEqual(node.attr, "set_json", f"{source}:{node.lineno}")
 
-    def test_org_rosters_and_mentor_roles_use_the_membership_service(self):
+    def test_org_storage_keys_belong_to_their_domain_services(self):
         root = Path(__file__).resolve().parents[1] / "app"
         for source in root.rglob("*.py"):
-            if source == root / "services/org_memberships.py":
-                continue
             for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
                 parts = node.values if isinstance(node, ast.JoinedStr) else [node]
                 if not parts:
                     continue
                 prefix = getattr(parts[0], "value", None)
                 suffix = getattr(parts[-1], "value", None)
-                if isinstance(prefix, str) and isinstance(suffix, str):
-                    self.assertFalse(prefix.startswith("org:") and suffix.endswith((":members", ":mentors")),
-                                     f"{source}:{node.lineno} bypasses the institution membership service")
+                if not isinstance(prefix, str) or not isinstance(suffix, str) or not prefix.startswith("org:"):
+                    continue
+                if suffix.endswith((":members", ":mentors")):
+                    self.assertEqual(source, root / "services/org_memberships.py", f"{source}:{node.lineno}")
+                if suffix.endswith(":workshops") or prefix.startswith(("org:workshop:", "org:workshop-completion:")):
+                    self.assertEqual(source, root / "services/org_workshops.py", f"{source}:{node.lineno}")
 
     def test_account_and_session_updates_use_versioned_documents(self):
         root = Path(__file__).resolve().parents[1] / "app"

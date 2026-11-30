@@ -20,6 +20,7 @@ from app.models.schemas import (
 )
 from app.services import org_service
 from app.services.org_memberships import add_org_mentor, update_org_consent
+from app.services.org_workshops import add_workshop, complete_workshop as mark_workshop_completed
 
 router = APIRouter(prefix="/org", tags=["org"])
 
@@ -70,7 +71,7 @@ async def admin_add_workshop(
     _admin: UserInDB = Depends(get_current_admin),
     redis: Redis = Depends(get_redis),
 ) -> OrgWorkshopView:
-    ws = await org_service.add_workshop(
+    ws = await add_workshop(
         redis,
         org_id,
         title=payload.title,
@@ -172,7 +173,7 @@ async def complete_workshop(
     current_user: UserInDB = Depends(get_current_user),
     redis: Redis = Depends(get_redis),
 ) -> dict[str, object]:
-    return await org_service.complete_workshop(redis, current_user, workshop_id)
+    return await mark_workshop_completed(redis, current_user.id, workshop_id)
 
 
 @router.get("/{org_id}/aggregate")

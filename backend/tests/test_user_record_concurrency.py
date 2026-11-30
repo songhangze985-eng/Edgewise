@@ -14,7 +14,7 @@ from app.core.redis_client import set_json
 from app.core.security import hash_password
 from app.models.schemas import ResearchConsentUpdate, UserLogin
 from app.research import events
-from app.services import auth_service, org_memberships, org_service, referral_service, research_service, seed_service
+from app.services import auth_service, org_memberships, org_service, org_workshops, referral_service, research_service, seed_service
 from app.services.org_aggregate import build_org_aggregate
 from app.services.org_memberships import update_org_consent
 from app.services.research_survey_service import run_daily_derive
@@ -392,7 +392,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
     async def test_daily_derive_completes_a_join_interrupted_after_consent(self):
         await set_json(self.redis, self.key, self.user)
         org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
-        workshop = await org_service.add_workshop(self.redis, org["id"], title="Review", description="", mode="revision")
+        workshop = await org_workshops.add_workshop(self.redis, org["id"], title="Review", description="", mode="revision")
         user = SimpleNamespace(id=self.user["id"])
         update = self.users.update_one
 
@@ -411,7 +411,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await mongo_store.find_by_cache_key(f"{self.key}:org_consent"))["share_with_mentor"])
         self.assertIsNone(await org_service.get_membership(self.redis, user.id))
         with self.assertRaises(HTTPException) as denied:
-            await org_service.complete_workshop(self.redis, user, workshop["id"])
+            await org_workshops.complete_workshop(self.redis, user.id, workshop["id"])
         self.assertEqual(denied.exception.status_code, 403)
         with self.assertRaises(HTTPException) as denied:
             await update_org_consent(self.redis, user.id, share_with_mentor=False)
@@ -422,7 +422,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await org_service.get_membership(self.redis, user.id))["role"], "member")
         self.assertEqual((await org_service.list_orgs_admin(self.redis))[0]["member_count"], 1)
         self.assertEqual((await build_org_aggregate(self.redis, org["id"]))["totals"]["member_count"], 1)
-        self.assertTrue((await org_service.complete_workshop(self.redis, user, workshop["id"]))["completed"])
+        self.assertTrue((await org_workshops.complete_workshop(self.redis, user.id, workshop["id"]))["completed"])
 
     async def test_daily_derive_recovers_join_event_without_reapplying_initial_consent(self):
         await set_json(self.redis, self.key, {**self.user, "research_consent": {"accepted": False}})

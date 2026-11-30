@@ -11,6 +11,7 @@ from app.core.redis_client import get_json
 from app.research.experiment_config import session_counts_toward_activation
 from app.research.auto_fields import get_auto_value_raw
 from app.services.org_memberships import get_org_consent, get_org_member_ids
+from app.services.org_workshops import get_org_workshops, get_workshop_completions
 
 # Fixed threshold — not configurable per org or via API.
 AGGREGATE_MIN_GROUP_SIZE = 5
@@ -51,16 +52,6 @@ async def _member_qualified_activation(redis: Redis, user_id: str) -> bool:
     return False
 
 
-async def _member_workshop_done(redis: Redis, user_id: str, org_id: str) -> bool:
-    workshop_ids = await redis.lrange(f"org:{org_id}:workshops", 0, -1)
-    if not workshop_ids:
-        return False
-    for wid in workshop_ids:
-        if await redis.sismember(f"org:workshop:{wid}:completed", user_id):
-            return True
-    return False
-
-
 def _rate(numerator: int, denominator: int) -> float | None:
     if denominator <= 0:
         return None
@@ -69,8 +60,8 @@ def _rate(numerator: int, denominator: int) -> float | None:
 
 async def _group_metrics(
     redis: Redis,
-    org_id: str,
     member_ids: list[str],
+    workshop_members: set[str],
 ) -> dict[str, Any]:
     n = len(member_ids)
     if n < AGGREGATE_MIN_GROUP_SIZE:
@@ -85,12 +76,10 @@ async def _group_metrics(
         }
 
     qa_count = 0
-    ws_count = 0
     for uid in member_ids:
         if await _member_qualified_activation(redis, uid):
             qa_count += 1
-        if await _member_workshop_done(redis, uid, org_id):
-            ws_count += 1
+    ws_count = len(workshop_members.intersection(member_ids))
 
     return {
         "member_count": n,
@@ -109,6 +98,9 @@ async def build_org_aggregate(redis: Redis, org_id: str) -> dict[str, Any]:
         raise ValueError("org_not_found")
 
     member_ids = list(await get_org_member_ids(redis, org_id))
+    catalog = await get_org_workshops(redis, org_id)
+    completions = await get_workshop_completions(redis, org_id, [ws["id"] for ws in catalog])
+    workshop_members = {uid for _, uid in completions}
     cohorts: dict[str, list[str]] = {}
     unassigned: list[str] = []
 
@@ -123,30 +115,25 @@ async def build_org_aggregate(redis: Redis, org_id: str) -> dict[str, Any]:
 
     groups: list[dict[str, Any]] = []
     for label, ids in sorted(cohorts.items()):
-        row = await _group_metrics(redis, org_id, ids)
+        row = await _group_metrics(redis, ids, workshop_members)
         row["label"] = label
         groups.append(row)
 
     if unassigned:
-        row = await _group_metrics(redis, org_id, unassigned)
+        row = await _group_metrics(redis, unassigned, workshop_members)
         row["label"] = "未分班"
         groups.append(row)
 
-    totals = await _group_metrics(redis, org_id, member_ids)
-
-    workshop_ids = await redis.lrange(f"org:{org_id}:workshops", 0, -1)
-    workshops_public: list[dict[str, Any]] = []
-    for wid in workshop_ids:
-        ws = await get_json(redis, f"org:workshop:{wid}")
-        if ws:
-            workshops_public.append(
-                {
-                    "id": wid,
-                    "title": ws.get("title") or "",
-                    "mode": ws.get("mode") or "revision",
-                    "task_slug": ws.get("task_slug") or "",
-                }
-            )
+    totals = await _group_metrics(redis, member_ids, workshop_members)
+    workshops_public = [
+        {
+            "id": ws["id"],
+            "title": ws.get("title") or "",
+            "mode": ws.get("mode") or "revision",
+            "task_slug": ws.get("task_slug") or "",
+        }
+        for ws in catalog
+    ]
 
     return {
         "org_id": org_id,

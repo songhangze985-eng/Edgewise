@@ -9,7 +9,7 @@ class TestOrgAggregate(unittest.IsolatedAsyncioTestCase):
             pass
 
         redis = FakeRedis()
-        result = await _group_metrics(redis, "org1", ["u1", "u2", "u3"])
+        result = await _group_metrics(redis, ["u1", "u2", "u3"], set())
         assert result["member_count"] == 3
         assert result["suppressed"] is True
         assert result["suppressed_reason"] == SUPPRESSED_REASON

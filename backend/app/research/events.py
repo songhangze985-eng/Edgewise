@@ -144,9 +144,12 @@ CONSENT_TRANSITION_EVENTS = frozenset({"research.consent.granted", "research.con
 POSTTEST_OPEN_EVENT = "posttest.open"
 REFERRAL_BOUND_EVENT = "referral.bound"
 ORG_JOINED_EVENT = "org.joined"
+ORG_MENTOR_SHARE_EVENT = "org.mentor_share"
+WORKSHOP_COMPLETED_EVENT = "workshop.completed"
+INSTITUTIONAL_EVENTS = frozenset({ORG_JOINED_EVENT, ORG_MENTOR_SHARE_EVENT, WORKSHOP_COMPLETED_EVENT})
 
 
-SERVER_EVENTS = CONSENT_TRANSITION_EVENTS | frozenset(
+SERVER_EVENTS = CONSENT_TRANSITION_EVENTS | INSTITUTIONAL_EVENTS | frozenset(
     {
         "research.arm.assigned",
         POSTTEST_OPEN_EVENT,
@@ -175,9 +178,6 @@ SERVER_EVENTS = CONSENT_TRANSITION_EVENTS | frozenset(
         "coding.explain_words",
         "assessment.completed",
         "experience.submitted",
-        ORG_JOINED_EVENT,
-        "org.mentor_share",
-        "workshop.completed",
         "case.step_completed",
         "story.created",
         "story.theme_coverage",
@@ -308,7 +308,7 @@ async def append_research_event(
     if skip_consent_check:
         if event in CONSENT_TRANSITION_EVENTS:
             consent_cycle = props.get("_consent_accepted_at")
-        elif event == ORG_JOINED_EVENT:
+        elif event in INSTITUTIONAL_EVENTS:
             consent_cycle = recorded_consent_cycle
     else:
         key = f"user:{user_id}"
@@ -317,11 +317,10 @@ async def append_research_event(
         else:
             user_data = await get_json(redis, key)
         if not user_has_research_consent(user_data):
-            if event not in CONSENT_TRANSITION_EVENTS and event not in (
-                "research.arm.assigned",
-                ORG_JOINED_EVENT,
-                "org.mentor_share",
-                "workshop.completed",
+            if (
+                event not in CONSENT_TRANSITION_EVENTS
+                and event not in INSTITUTIONAL_EVENTS
+                and event != "research.arm.assigned"
             ):
                 return None
         else:

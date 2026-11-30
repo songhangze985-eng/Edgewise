@@ -689,6 +689,14 @@ async def check_referral_and_membership(port, admin_token, invite_codes):
         member, duplicate = duplicate, member
     assert isinstance(duplicate, HTTPError) and duplicate.code == 400, duplicate
     assert member["org_id"] == institution["id"] and member["role"] == "member", member
+    workshop = request(port, f"{org}/admin/orgs/{institution['id']}/workshops", {
+        "title": "Review", "mode": "revision",
+    }, admin_token)
+    completion_path = f"{org}/workshops/{workshop['id']}/complete"
+    completed = await asyncio.gather(*(asyncio.to_thread(request, port, completion_path, {}, token) for _ in range(2)))
+    assert completed == [{"workshop_id": workshop["id"], "completed": True}] * 2, completed
+    after = request(port, f"{org}/me", token=token)
+    assert after["workshops"][0]["id"] == workshop["id"] and after["workshops"][0]["completed"]
     request(port, f"{org}/admin/orgs/{institution['id']}/mentors", {"user_id": user["id"]}, admin_token)
     profile = request(port, f"{auth}/me", token=token)
     membership = request(port, f"{org}/me", token=token)
@@ -705,7 +713,10 @@ async def check_referral_and_membership(port, admin_token, invite_codes):
         assert account["org_mentor_org_ids"] == [institution["id"]]
         assert account["referred_by"] == profile["referred_by"]
         assert {key: value for key, value in bindings[0].items() if not key.startswith("_")} == account["referral_binding"]
-    print("PASS: competing HTTP referrals and organisation joins persisted one binding and one membership")
+        assert db.research_events.count_documents({
+            "user_id": user["id"], "event": "workshop.completed", "props.workshop_id": workshop["id"],
+        }) == 1
+    print("PASS: concurrent HTTP referral, organisation join and workshop completion each persisted once")
 
 
 async def check_referral_binding_recovery(redis):
@@ -878,6 +889,35 @@ async def check_org_mentor_grant_recovery(redis):
     assert not await redis.exists(f"org:{org['id']}:mentors")
     assert await list_mentor_shared_sessions(redis, mentor) == []
     print("PASS: mentor grant and affiliation remained consistent through account storage and cache failures")
+
+
+async def check_org_workshop_completion_recovery(redis):
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.research import events
+    from app.services.org_service import create_org, get_membership
+    from app.services.org_workshops import add_workshop, complete_workshop
+    from app.services.research_survey_service import run_daily_derive
+
+    org = await create_org(redis, name="Workshop recovery", pilot_period="", service_description="")
+    user_id = "workshop-recovery-smoke"
+    await set_json(redis, f"user:{user_id}", {"id": user_id, "org_id": org["id"], "org_role": "member"})
+    await redis.sadd(f"org:{org['id']}:members", user_id)
+    workshop = await add_workshop(redis, org["id"], title="Recovery", description="", mode="revision")
+    workshop_id = workshop["id"]
+    with patch.object(events, "persist_stream_event", side_effect=OSError("workshop event storage unavailable")):
+        assert (await complete_workshop(redis, user_id, workshop_id))["completed"]
+    await redis.delete(f"org:{org['id']}:workshops", f"org:workshop:{workshop_id}", f"org:workshop:{workshop_id}:completed")
+    assert (await get_membership(redis, user_id))["workshops"][0]["completed"]
+
+    await run_daily_derive(redis, user_id)
+    assert (await complete_workshop(redis, user_id, workshop_id))["completed"]
+    entries = await redis.xrange(f"research:event:{user_id}")
+    saved = await mongo_store.list_collection_docs("research_events", {
+        "user_id": user_id, "event": events.WORKSHOP_COMPLETED_EVENT,
+    })
+    assert len(entries) == 1 and [row["stream_entry_id"] for row in saved] == [entries[0][0]]
+    print("PASS: workshop completion survived Redis index loss and replay recovered its original event")
 
 
 async def check_interview_answer_concurrency(port, token):
@@ -1864,6 +1904,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     await check_org_consent_recovery(client)
                     await check_org_join_recovery(client)
                     await check_org_mentor_grant_recovery(client)
+                    await check_org_workshop_completion_recovery(client)
                     await check_followup_event_recovery(
                         client, root, {**env, "REDIS_URL": f"redis://127.0.0.1:{redis_port}/1"},
                     )

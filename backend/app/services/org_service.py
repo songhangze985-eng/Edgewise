@@ -13,19 +13,18 @@ from redis.asyncio import Redis
 from app.core.index_store import get_user_session_ids
 from app.core.redis_client import get_durable_json, get_json, set_json
 from app.models.schemas import UserInDB
+from app.research.events import ORG_MENTOR_SHARE_EVENT
 from app.research.pipeline import emit_server_event
 from app.services.org_aggregate import build_org_aggregate
 from app.services.org_memberships import (
     VALID_SHARE_SCOPES,
     get_org_consent,
     get_org_member_ids,
-    is_org_member,
     join_org_membership,
     org_join_is_pending,
     user_org_role,
 )
-
-VALID_WORKSHOP_MODES = frozenset({"revision", "pair"})
+from app.services.org_workshops import get_org_workshops, get_workshop_completions
 
 
 def _now_iso() -> str:
@@ -149,36 +148,6 @@ async def update_org_admin(
     return org
 
 
-async def add_workshop(
-    redis: Redis,
-    org_id: str,
-    *,
-    title: str,
-    description: str,
-    mode: str,
-    task_slug: str = "",
-) -> dict[str, Any]:
-    org = await get_json(redis, f"org:{org_id}")
-    if not org:
-        raise HTTPException(status_code=404, detail="机构不存在")
-    if mode not in VALID_WORKSHOP_MODES:
-        raise HTTPException(status_code=400, detail="无效的工作坊模式")
-    wid = uuid4().hex[:12]
-    now = _now_iso()
-    ws = {
-        "id": wid,
-        "org_id": org_id,
-        "title": title.strip(),
-        "description": description.strip(),
-        "mode": mode,
-        "task_slug": task_slug.strip(),
-        "created_at": now,
-    }
-    await set_json(redis, f"org:workshop:{wid}", ws)
-    await redis.rpush(f"org:{org_id}:workshops", wid)
-    return ws
-
-
 async def preview_join(redis: Redis, code: str) -> dict[str, Any]:
     org_id = await _get_org_id_by_code(redis, code)
     if not org_id:
@@ -240,19 +209,16 @@ async def get_membership(redis: Redis, user_id: str) -> dict[str, Any] | None:
     shared = await redis.smembers(f"user:{user_id}:org_mentor_sessions")
     workshops: list[dict[str, Any]] = []
     if org_id and role == "member":
-        workshop_ids = await redis.lrange(f"org:{org_id}:workshops", 0, -1)
-        for wid in workshop_ids:
-            ws = await get_json(redis, f"org:workshop:{wid}")
-            if not ws:
-                continue
-            done = await redis.sismember(f"org:workshop:{wid}:completed", user_id)
+        catalog = await get_org_workshops(redis, org_id)
+        completions = await get_workshop_completions(redis, org_id, [ws["id"] for ws in catalog], user_id=user_id)
+        for ws in catalog:
             workshops.append(
                 {
-                    "id": wid,
+                    "id": ws["id"],
                     "title": ws.get("title") or "",
                     "mode": ws.get("mode") or "revision",
                     "task_slug": ws.get("task_slug") or "",
-                    "completed": bool(done),
+                    "completed": (ws["id"], user_id) in completions,
                 }
             )
     return {
@@ -281,7 +247,7 @@ async def share_session_with_mentor(redis: Redis, user: UserInDB, session_id: st
     await emit_server_event(
         redis,
         user.id,
-        "org.mentor_share",
+        ORG_MENTOR_SHARE_EVENT,
         {"org_id": consent.get("org_id"), "session_id": session_id, "share_scope": consent.get("share_scope")},
     )
 
@@ -359,24 +325,6 @@ async def list_mentor_shared_sessions(redis: Redis, mentor: UserInDB) -> list[di
             rows.append(row)
     rows.sort(key=lambda r: r.get("completed_at") or "", reverse=True)
     return rows
-
-
-async def complete_workshop(redis: Redis, user: UserInDB, workshop_id: str) -> dict[str, Any]:
-    ws = await get_json(redis, f"org:workshop:{workshop_id}")
-    if not ws:
-        raise HTTPException(status_code=404, detail="工作坊不存在")
-    org_id = ws.get("org_id")
-    if not org_id or not await is_org_member(redis, org_id, user.id):
-        raise HTTPException(status_code=403, detail="仅机构成员可标记完成")
-
-    await redis.sadd(f"org:workshop:{workshop_id}:completed", user.id)
-    await emit_server_event(
-        redis,
-        user.id,
-        "workshop.completed",
-        {"org_id": org_id, "workshop_id": workshop_id, "mode": ws.get("mode")},
-    )
-    return {"workshop_id": workshop_id, "completed": True}
 
 
 async def get_aggregate_for_user(redis: Redis, user: UserInDB, org_id: str) -> dict[str, Any]:
