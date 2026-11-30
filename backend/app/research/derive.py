@@ -22,6 +22,7 @@ from app.research.auto_fields import (
 from app.research.events import (
     CONSENT_TRANSITION_EVENTS,
     POSTTEST_OPEN_EVENT,
+    REFERRAL_BOUND_EVENT,
     completed_research_practice_at,
     current_cycle_posttest_dates,
     event_matches_consent_cycle,
@@ -29,9 +30,10 @@ from app.research.events import (
     read_event_stream,
     user_has_research_consent,
 )
+from app.research.referral_binding import read_referral_binding
 
 # These events only set fixed consent fields, or have no derived fields.
-REPLAYABLE_DERIVATION_EVENTS = CONSENT_TRANSITION_EVENTS | {POSTTEST_OPEN_EVENT}
+REPLAYABLE_DERIVATION_EVENTS = CONSENT_TRANSITION_EVENTS | {POSTTEST_OPEN_EVENT, REFERRAL_BOUND_EVENT}
 
 POSITION_TO_ROLE = {
     "技术": "技术",
@@ -450,11 +452,6 @@ async def derive_event_fields(
     elif event == "referral.qualified_activation":
         await increment_auto_counter(redis, user_id, "referral_qualified_invitees", event_id)
 
-    elif event == "referral.bound":
-        inviter_id = props.get("inviter_id")
-        if inviter_id:
-            await increment_auto_counter(redis, inviter_id, "invitees_registered", event_id)
-
     elif event == "interview.complete":
         session_id = props.get("session_id")
         if isinstance(session_id, str) and session_id and user_has_research_consent(user_data):
@@ -553,10 +550,10 @@ async def get_research_referral_edges(
         return None
     edges = []
     for invitee_id in sorted(invitee_ids):
-        invitee = await get_json(redis, f"user:{invitee_id}") or {}
+        invitee = await get_durable_json(redis, f"user:{invitee_id}") or {}
         if invitee.get("referred_by") != user_id or not user_has_research_consent(invitee):
             continue
-        binding = await get_json(redis, f"research:invite_event:{user_id}:{invitee_id}") or {}
+        binding = await read_referral_binding(redis, user_id, invitee_id, invitee)
         bound_at = _parse_ts(binding.get("created_at"))
         if cutoff is not None and (bound_at is None or bound_at < cutoff):
             continue

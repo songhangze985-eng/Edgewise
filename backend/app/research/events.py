@@ -142,6 +142,7 @@ ALLOWED_CLIENT_EVENTS = frozenset(
 
 CONSENT_TRANSITION_EVENTS = frozenset({"research.consent.granted", "research.consent.withdrawn"})
 POSTTEST_OPEN_EVENT = "posttest.open"
+REFERRAL_BOUND_EVENT = "referral.bound"
 
 
 SERVER_EVENTS = CONSENT_TRANSITION_EVENTS | frozenset(
@@ -156,7 +157,7 @@ SERVER_EVENTS = CONSENT_TRANSITION_EVENTS | frozenset(
         "interview.answer.first_submit",
         "payment.paid",
         "payment.refunded",
-        "referral.bound",
+        REFERRAL_BOUND_EVENT,
         "report.insufficient",
         "question.invalid",
         "question.pool_relaxed",
@@ -327,12 +328,20 @@ async def append_research_event(
             if not await session_matches_consent_cycle(redis, user_id, props, consent):
                 return None
 
-    if event in ("referral.bound", "referral.qualified_activation"):
+    if event in (REFERRAL_BOUND_EVENT, "referral.qualified_activation"):
         invitee_id = props.get("invitee_id")
         if not isinstance(invitee_id, str) or not invitee_id:
             return None
-        invitee = await get_json(redis, f"user:{invitee_id}") or {}
+        invitee_key = f"user:{invitee_id}"
+        bound_cycle = "_invitee_consent_accepted_at"
+        invitee = (
+            await get_durable_json(redis, invitee_key) if bound_cycle in props else await get_json(redis, invitee_key)
+        ) or {}
         if invitee.get("referred_by") != user_id or not user_has_research_consent(invitee):
+            return None
+        if bound_cycle in props and not event_matches_consent_cycle(
+            {"_consent_accepted_at": props[bound_cycle]}, invitee["research_consent"],
+        ):
             return None
 
     timestamp = ts or datetime.now(timezone.utc).isoformat()

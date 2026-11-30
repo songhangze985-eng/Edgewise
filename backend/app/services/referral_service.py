@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import secrets
 from datetime import datetime, timezone
 from typing import Any
@@ -18,12 +19,17 @@ from app.core.index_store import (
     release_user_invite_code,
     reserve_user_invite_code,
 )
-from app.core.redis_client import get_json, set_json
+from app.core.mongo_client import mongo_store
+from app.core.redis_client import get_durable_json, get_json, set_json
+from app.research.event_delivery import deliver_research_event
+from app.research.events import REFERRAL_BOUND_EVENT, user_has_research_consent
 from app.research.experiment_config import session_counts_toward_activation
-from app.research.pipeline import emit_server_event
+from app.research.referral_binding import REFERRAL_BINDING, referral_binding_key
 
 REFERRAL_INCENTIVES = frozenset({"task_equity", "cash", "none"})
 DEFAULT_REFERRAL_INCENTIVE = "none"
+PENDING_REFERRAL_BINDING = "referral_binding_pending"
+logger = logging.getLogger(__name__)
 
 
 def generate_invite_code() -> str:
@@ -67,8 +73,7 @@ async def resolve_inviter_by_code(redis: Redis, invite_code: str) -> dict[str, A
     inviter_id = await lookup_user_id_by_invite_code(redis, invite_code)
     if not inviter_id:
         return None
-    inviter = await get_json(redis, f"user:{inviter_id}")
-    return inviter
+    return await get_durable_json(redis, f"user:{inviter_id}")
 
 
 async def bind_referral(
@@ -76,7 +81,7 @@ async def bind_referral(
     invitee_id: str,
     invite_code: str,
 ) -> dict[str, Any] | None:
-    async def claim(record: dict[str, Any]) -> dict[str, Any] | Unchanged[None]:
+    async def claim(record: dict[str, Any]) -> None | Unchanged[None]:
         if record.get("referred_by"):
             return Unchanged(None)
         inviter = await resolve_inviter_by_code(redis, invite_code)
@@ -88,29 +93,65 @@ async def bind_referral(
         now = datetime.now(timezone.utc).isoformat()
         record["referred_by"] = inviter["id"]
         record["updated_at"] = now
-        return {
+        record[REFERRAL_BINDING] = {
             "inviter_id": inviter["id"],
             "invitee_id": invitee_id,
             "invite_code": inviter.get("invite_code") or invite_code.strip().upper(),
             "created_at": now,
         }
+        pending = {}
+        if user_has_research_consent(inviter) and user_has_research_consent(record):
+            pending["research_cycles"] = {
+                "_consent_accepted_at": inviter["research_consent"].get("accepted_at"),
+                "_invitee_consent_accepted_at": record["research_consent"].get("accepted_at"),
+            }
+        record[PENDING_REFERRAL_BINDING] = pending
 
     updated = await update_cached_document(redis, f"user:{invitee_id}", claim)
     if updated is None:
         return None
-    record, binding, _ = updated
-    if binding is None:
+    return await _publish_referral_binding(redis, updated[0])
+
+
+async def _publish_referral_binding(redis: Redis, record: dict[str, Any]) -> dict[str, Any]:
+    pending = record.get(PENDING_REFERRAL_BINDING)
+    if pending is None:
         return record
 
+    binding = record[REFERRAL_BINDING]
     inviter_id = binding["inviter_id"]
-    event_id = f"{inviter_id}:{invitee_id}"
-    await set_json(redis, f"research:invite_event:{event_id}", binding)
+    invitee_id = binding["invitee_id"]
+    await set_json(redis, referral_binding_key(inviter_id, invitee_id), binding)
     await redis.sadd(referral_invitees_key(inviter_id), invitee_id)
-    await redis.sadd("research:invite_events:all", event_id)
-    await emit_server_event(
-        redis, inviter_id, "referral.bound", {"inviter_id": inviter_id, "invitee_id": invitee_id},
-    )
-    return record
+    if "research_cycles" in pending:
+        item = {
+            "event": REFERRAL_BOUND_EVENT,
+            "ts": binding["created_at"],
+            "props": {"inviter_id": inviter_id, "invitee_id": invitee_id, **pending["research_cycles"]},
+        }
+        outcome = await deliver_research_event(redis, inviter_id, item, receipt_id=f"research:referral-bound:{invitee_id}")
+        if outcome["status"] not in ("accepted", "duplicate") and outcome.get("reason") != "consent_required":
+            return record
+
+    def acknowledge(current: dict[str, Any]) -> None | Unchanged[None]:
+        if current.get(PENDING_REFERRAL_BINDING) is None or current.get(REFERRAL_BINDING) != binding:
+            return Unchanged(None)
+        current[PENDING_REFERRAL_BINDING] = None
+
+    updated = await update_cached_document(redis, f"user:{invitee_id}", acknowledge)
+    return updated[0] if updated is not None else record
+
+
+async def replay_pending_referral_bindings(redis: Redis, user_id: str | None = None) -> None:
+    filters: dict[str, Any] = {PENDING_REFERRAL_BINDING: {"$exists": True, "$ne": None}}
+    scopes = ({"_id": f"user:{user_id}"}, {"referred_by": user_id}) if user_id is not None else ({},)
+    users = mongo_store.collection("users")
+    for scope in scopes:
+        async for record in users.iter_documents({**filters, **scope}):
+            try:
+                await _publish_referral_binding(redis, record)
+            except Exception:
+                logger.exception("Referral binding remains pending for %s", record["_id"])
 
 
 async def build_referral_stats(redis: Redis) -> list[dict[str, Any]]:

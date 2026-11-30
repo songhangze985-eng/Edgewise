@@ -30,6 +30,7 @@ from app.research.blind_review import list_blind_review_batch, submit_blind_scor
 from app.services.research_followup import replay_pending_followups
 from app.services.research_consent_events import replay_pending_consent_events
 from app.services.research_posttest_events import replay_pending_posttest_events
+from app.services.referral_service import replay_pending_referral_bindings
 
 
 async def ingest_events(redis: Redis, user: UserInDB, events: list[Any]) -> tuple[int, list[str], list[dict[str, Any]]]:
@@ -142,6 +143,7 @@ async def run_daily_derive(redis: Redis, user_id: str | None = None) -> int:
     await clear_retired_survey_scopes(redis, user_id or None)
     await replay_pending_consent_events(redis, user_id or None)
     await replay_pending_posttest_events(redis, user_id or None)
+    await replay_pending_referral_bindings(redis, user_id or None)
     await replay_pending_followups(redis, user_id or None)
     if user_id:
         await derive_daily_aggregates(redis, user_id)

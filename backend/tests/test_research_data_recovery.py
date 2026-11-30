@@ -1953,6 +1953,60 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await get_referral_invitee_ids(self.redis, "u1"), {"invitee"})
         self.assertEqual(await self.redis.smembers("research:inviter:u1:invitees"), {"invitee"})
 
+    async def test_referral_report_reads_committed_evidence_and_daily_derive_repairs_publication(self):
+        from app.research.derive import get_research_referral_edges
+        from app.services import referral_service
+
+        cycle = "2026-01-02T00:00:00+00:00"
+        inviter = {
+            "id": "u1", "invite_code": "INVITE",
+            "research_consent": {"accepted": True, "had_declined": True, "accepted_at": cycle},
+        }
+        await set_json(self.redis, "user:u1", inviter)
+        await set_json(self.redis, "user:u2", {"id": "u2", "research_consent": {"accepted": True, "accepted_at": cycle}})
+        with patch.object(referral_service, "set_json", side_effect=OSError("projection unavailable")):
+            with self.assertRaisesRegex(OSError, "projection unavailable"):
+                await referral_service.bind_referral(self.redis, "u2", "INVITE")
+        binding = (await mongo_store.find_by_cache_key("user:u2"))["referral_binding"]
+        edges = await get_research_referral_edges(self.redis, "u1", inviter)
+        self.assertEqual([edge["bound_at"] for edge in edges], [binding["created_at"]])
+
+        with patch.object(events, "persist_stream_event", side_effect=OSError("event storage unavailable")):
+            await referral_service.bind_referral(self.redis, "u2", "INVITE")
+        await run_daily_derive(self.redis, "u1")
+        await referral_service.bind_referral(self.redis, "u2", "INVITE")
+
+        self.assertEqual(await mongo_store.find_by_cache_key("research:invite_event:u1:u2"), binding)
+        stored = await mongo_store.list_collection_docs("research_events", {"event": "referral.bound"})
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["ts"], binding["created_at"])
+        self.assertEqual([row["event"] for _, row in await self.redis.xrange("research:event:u1")], ["referral.bound"])
+        self.assertIsNone((await mongo_store.find_by_cache_key("user:u2"))["referral_binding_pending"])
+        self.assertNotIn("invitees_registered", await get_auto_fields(self.redis, "u1"))
+
+    async def test_referral_publication_checks_both_original_consent_cycles(self):
+        from app.services import referral_service
+
+        for changed in ("inviter", "invitee"):
+            with self.subTest(changed=changed):
+                inviter = f"{changed}-owner"
+                invitee = f"{changed}-participant"
+                for uid in (inviter, invitee):
+                    await set_json(self.redis, f"user:{uid}", {
+                        "id": uid, "invite_code": uid.upper(), "experiment_assignment": {"arm": "00"},
+                        "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00+00:00"},
+                    })
+                with patch.object(self.redis, "eval", side_effect=OSError("append unavailable")):
+                    await referral_service.bind_referral(self.redis, invitee, inviter.upper())
+                subject = SimpleNamespace(id=inviter if changed == "inviter" else invitee)
+                for accepted in (False, True):
+                    await research_service.set_research_consent(self.redis, subject, ResearchConsentUpdate(accepted=accepted))
+                await run_daily_derive(self.redis, invitee)
+                self.assertNotIn("referral.bound", [row["event"] for _, row in await self.redis.xrange(f"research:event:{inviter}")])
+                record = await mongo_store.find_by_cache_key(f"user:{invitee}")
+                self.assertEqual(record["referred_by"], inviter)
+                self.assertIsNone(record["referral_binding_pending"])
+
     async def test_partial_user_and_session_indexes_are_merged_with_durable_index(self):
         await index_user_registration(self.redis, user_id="u1", email="u1@example.test")
         await index_user_registration(self.redis, user_id="u2", email="u2@example.test")

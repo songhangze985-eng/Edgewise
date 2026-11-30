@@ -157,27 +157,44 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(accelerated["posttest_due_at"], accelerated["followup_task_due_at"])
         self.assertEqual(await mongo_store.find_by_cache_key(self.key), accelerated)
 
+    async def test_referral_retry_restores_the_original_binding_evidence(self):
+        await set_json(self.redis, self.key, self.user)
+        await set_json(self.redis, "user:inviter", {"id": "inviter", "invite_code": "INVITE"})
+        with patch.object(referral_service, "set_json", side_effect=OSError("binding evidence unavailable")) as save:
+            with self.assertRaisesRegex(OSError, "binding evidence unavailable"):
+                await referral_service.bind_referral(self.redis, self.user["id"], "INVITE")
+        self.assertEqual((await mongo_store.find_by_cache_key(self.key))["referred_by"], "inviter")
+        evidence_key = f"research:invite_event:inviter:{self.user['id']}"
+        self.assertIsNone(await mongo_store.find_by_cache_key(evidence_key))
+        await set_json(self.redis, "user:inviter", {"id": "inviter", "invite_code": "CHANGED"})
+
+        bound = await referral_service.bind_referral(self.redis, self.user["id"], "INVALID")
+
+        self.assertEqual(bound["referred_by"], "inviter")
+        self.assertEqual(await mongo_store.find_by_cache_key(evidence_key), save.await_args.args[2])
+        self.assertEqual(await self.redis.xrange("research:event:inviter"), [])
+
     async def test_competing_referral_claims_publish_only_the_committed_binding(self):
         await set_json(self.redis, self.key, self.user)
         for code in ("EARLY", "LATE"):
-            await set_json(self.redis, f"user:{code.lower()}", {"id": code.lower(), "invite_code": code})
+            await set_json(self.redis, f"user:{code.lower()}", {
+                "id": code.lower(), "invite_code": code, "research_consent": {"accepted": True},
+            })
 
         def claim(code):
             return referral_service.bind_referral(self.redis, self.user["id"], code)
 
-        with patch.object(referral_service, "emit_server_event", new_callable=AsyncMock) as emit:
-            delayed = await overlap_document_writes(self.users, lambda: claim("EARLY"), lambda: claim("LATE"))
-            record = await mongo_store.find_by_cache_key(self.key)
-            self.assertEqual(record["referred_by"], "late")
-            repeated = await claim("INVALID")
+        delayed = await overlap_document_writes(self.users, lambda: claim("EARLY"), lambda: claim("LATE"))
+        record = await mongo_store.find_by_cache_key(self.key)
+        self.assertEqual(record["referred_by"], "late")
+        repeated = await claim("INVALID")
         self.assertEqual(delayed, record)
         self.assertEqual(repeated, record)
         invite_event = await mongo_store.find_by_cache_key(f"research:invite_event:late:{self.user['id']}")
         self.assertEqual(invite_event["invite_code"], "LATE")
         self.assertIsNone(await mongo_store.find_by_cache_key(f"research:invite_event:early:{self.user['id']}"))
-        emit.assert_awaited_once_with(
-            self.redis, "late", "referral.bound", {"inviter_id": "late", "invitee_id": self.user["id"]},
-        )
+        self.assertEqual([row["event"] for _, row in await self.redis.xrange("research:event:late")], ["referral.bound"])
+        self.assertEqual(await self.redis.xrange("research:event:early"), [])
 
     async def test_org_membership_writes_preserve_concurrent_research_withdrawal(self):
         org = await org_service.create_org(

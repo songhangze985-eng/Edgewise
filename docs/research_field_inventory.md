@@ -50,7 +50,7 @@
 | `first_practice_completed_at` | `research/derive.py:495` |
 | `inactive_3d` | `research/derive.py:576` |
 | `institution_id` | `research/derive.py:227` |
-| `invitees_registered` | `research/derive.py:480` |
+| `invitees_registered` | `research/derive.py` 按有效邀请绑定计算 |
 | `invitees_valid_practice` | `research/derive.py:611` |
 | `invites_sent` | `research/derive.py:471` |
 | `is_first_use` | `research/derive.py:233`, `research/derive.py:515` |

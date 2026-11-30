@@ -702,7 +702,48 @@ async def check_referral_and_membership(port, admin_token, invite_codes):
         account = db.users.find_one({"_id": f"user:{user['id']}"})
         assert account["org_role"] == "mentor" and account["org_id"] == institution["id"]
         assert account["referred_by"] == profile["referred_by"]
+        assert {key: value for key, value in bindings[0].items() if not key.startswith("_")} == account["referral_binding"]
     print("PASS: competing HTTP referrals and organisation joins persisted one binding and one membership")
+
+
+async def check_referral_binding_recovery(redis):
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.research import events
+    from app.research.derive import get_research_referral_edges
+    from app.services import referral_service
+    from app.services.research_survey_service import run_daily_derive
+
+    inviter_id, invitee_id = "referral-recovery-owner", "referral-recovery-participant"
+    consent = {"accepted": True, "accepted_at": "2026-01-01T00:00:00+00:00"}
+    inviter = {"id": inviter_id, "invite_code": "RECOVERY", "research_consent": {**consent, "had_declined": True}}
+    await set_json(redis, f"user:{inviter_id}", inviter)
+    await set_json(redis, f"user:{invitee_id}", {"id": invitee_id, "research_consent": consent})
+    with patch.object(referral_service, "set_json", side_effect=OSError("binding projection unavailable")):
+        try:
+            await referral_service.bind_referral(redis, invitee_id, "RECOVERY")
+        except OSError:
+            pass
+        else:
+            raise AssertionError("Expected binding projection failure")
+    account = await mongo_store.find_by_cache_key(f"user:{invitee_id}")
+    binding = account["referral_binding"]
+    edges = await get_research_referral_edges(redis, inviter_id, inviter)
+    assert [edge["bound_at"] for edge in edges] == [binding["created_at"]]
+
+    with patch.object(events, "persist_stream_event", side_effect=OSError("research event storage unavailable")):
+        await referral_service.bind_referral(redis, invitee_id, "INELIGIBLE-RETRY-CODE")
+    await run_daily_derive(redis, inviter_id)
+
+    projection = await mongo_store.find_by_cache_key(f"research:invite_event:{inviter_id}:{invitee_id}")
+    assert projection == binding
+    stream = await redis.xrange(f"research:event:{inviter_id}")
+    ids = [entry_id for entry_id, fields in stream if fields["event"] == "referral.bound"]
+    stored = await mongo_store.list_collection_docs("research_events", {"user_id": inviter_id, "event": "referral.bound"})
+    assert len(ids) == 1 and [event["stream_entry_id"] for event in stored] == ids
+    assert stored[0]["ts"] == binding["created_at"]
+    assert (await mongo_store.find_by_cache_key(f"user:{invitee_id}"))["referral_binding_pending"] is None
+    print("PASS: referral evidence survived projection failure and daily derive recovered the original event once")
 
 
 async def check_interview_answer_concurrency(port, token):
@@ -1685,6 +1726,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                         assert (await target.find_one({"_id": "user:conflict"}))["name"] == "live"
                         assert (await target.find_one({"_id": "user:new"}))["name"] == "new"
                     await check_posttest_completion_recovery(client)
+                    await check_referral_binding_recovery(client)
                     await check_followup_event_recovery(
                         client, root, {**env, "REDIS_URL": f"redis://127.0.0.1:{redis_port}/1"},
                     )
