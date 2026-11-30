@@ -532,6 +532,13 @@ tier1Suite.test('F15.05: Speech metrics computation utility exports delivery met
   assert.ok(content.includes('detectStarCoverage'), 'Exports detectStarCoverage')
 })
 
+tier1Suite.test('F15.06: Interview rooms leave persisted scoring events to the API', () => {
+  const structured = readSource('src/features/interview/StructuredRoom.jsx')
+  const interview = readSource('src/features/interview/InterviewRoom.jsx')
+  assert.doesNotMatch(structured, /['"]structured\.category_score['"]/)
+  assert.doesNotMatch(interview, /trackResearchEvent\('question\.type'/)
+})
+
 // ============================================================================
 // F16: LGD Group Discussion Lobby & Room (/lgd/*)
 // ============================================================================

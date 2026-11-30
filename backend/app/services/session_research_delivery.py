@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from inspect import isawaitable
 from typing import Any, TypeVar
 from uuid import uuid4
 
@@ -43,13 +44,14 @@ async def prepare_session_events(
 
 async def update_practice_with_events(
     redis: Redis, session_id: str, user: UserInDB,
-    change: Callable[[dict[str, Any]], tuple[_Result, SessionEvents]],
+    change: Callable[[dict[str, Any]], tuple[_Result, SessionEvents] | Awaitable[tuple[_Result, SessionEvents]]],
     *, attribute_to_actor: bool = False, forbidden_detail: str = "You do not have access to this session",
 ) -> tuple[dict[str, Any], _Result]:
     key = f"practice-{uuid4().hex}"
 
     async def apply(session: dict[str, Any]) -> _Result:
-        response, events = change(session)
+        result = change(session)
+        response, events = await result if isawaitable(result) else result
         actor_id = user.id if attribute_to_actor else session["user_id"]
         delivery = await prepare_session_events(
             redis, actor_id, session["updated_at"], events, dispatch=False,

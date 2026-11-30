@@ -7,6 +7,7 @@ from document_update_fixture import overlap_document_writes
 
 from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.models.schemas import InterviewSessionComplete
+from app.models.session_records import SESSION_FIRST_VALID_ANSWER
 from app.services import case_service, revision_service, session_research_delivery, session_service
 
 
@@ -169,8 +170,13 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
             {"id": "q1", "type": "general", "title": "如何验证用户需求？"},
             {"id": "q2", "type": "professional", "title": "如何控制项目风险？"},
         ]}]
+        self.record["metadata"] = {"research_eligible": True}
+        self.record["created_at"] = "2026-01-02T00:00:00+00:00"
         self.redis.get.return_value = json.dumps(self.record)
         await mongo_store.upsert_by_cache_key(self.key, self.record)
+        await mongo_store.upsert_by_cache_key("user:learner", {
+            "id": self.user.id, "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00+00:00"},
+        })
         answers = (
             "我先访谈用户汇总问题，再安排团队验证需求，最后比较各方案的效果。",
             "我先按影响和概率排序风险，然后为每项风险设定负责人、观察指标和应急方案。",
@@ -182,16 +188,15 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
                 answer_text=answers[index],
             )
 
-        with (
-            patch.object(session_service, "record_first_valid_answer", new_callable=AsyncMock),
-            patch.object(session_service, "emit_server_event", new_callable=AsyncMock) as emit,
-        ):
+        with patch.object(session_research_delivery, "deliver_research_event", new_callable=AsyncMock) as emit:
             result = await overlap_document_writes(self.collection, lambda: score(0), lambda: score(1))
         self.assertEqual(result["question_index"], 0)
-        stored = (await mongo_store.find_by_cache_key(self.key))["rounds"][0]
+        session = await mongo_store.find_by_cache_key(self.key)
+        stored = session["rounds"][0]
         self.assertEqual(tuple(item["answer"] for item in stored["questions"]), answers)
         self.assertEqual(stored["completed_count"], 2)
-        self.assertEqual([call.args[2] for call in emit.await_args_list], ["question.type", "question.type"])
+        self.assertEqual(session[SESSION_FIRST_VALID_ANSWER]["question_index"], 1)
+        emit.assert_not_awaited()
 
     async def test_failed_answer_write_does_not_emit_invalid_event(self):
         self.record["rounds"] = [{"type": "standard", "questions": [{"id": "q1", "type": "general"}]}]
@@ -200,7 +205,7 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(self.collection, "update_one", side_effect=OSError("write interrupted")),
-            patch.object(session_service, "emit_server_event", new_callable=AsyncMock) as emit,
+            patch.object(session_research_delivery, "deliver_research_event", new_callable=AsyncMock) as emit,
         ):
             with self.assertRaisesRegex(OSError, "write interrupted"):
                 await session_service.score_interview_answer(

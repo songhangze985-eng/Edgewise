@@ -1216,9 +1216,6 @@ export default function InterviewRoom() {
               setSessionRounds(refreshed.rounds)
             }
           }
-          if (qMeta.type) {
-            trackResearchEvent('question.type', { type: qMeta.type, round_index: roundIndex })
-          }
         } catch {
           lastSttFailedRef.current = false
           /* scoring / revision best-effort */

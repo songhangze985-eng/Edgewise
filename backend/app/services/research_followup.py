@@ -11,7 +11,7 @@ from redis.asyncio import Redis
 
 from app.core.document_updates import DocumentUpdateConflict, Unchanged
 from app.models.schemas import ResearchFollowupUpdate, UserInDB
-from app.models.session_records import SESSION_RESEARCH_DELIVERIES, session_without_research_deliveries
+from app.models.session_records import SESSION_RESEARCH_DELIVERIES, session_without_research_internals
 from app.services.session_access import update_accessible_session
 from app.services.session_research_delivery import (
     deliver_pending_session_events, prepare_session_events,
@@ -72,4 +72,4 @@ async def apply_research_followup(
         raise HTTPException(status_code=404, detail="Session not found")
     if (session.get(SESSION_RESEARCH_DELIVERIES) or {}).get(key, {}).get("events"):
         raise HTTPException(status_code=503, detail="Research follow-up saved, event delivery pending")
-    return session_without_research_deliveries(session)
+    return session_without_research_internals(session)

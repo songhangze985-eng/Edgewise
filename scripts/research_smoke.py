@@ -443,6 +443,46 @@ async def check_coding_event_recovery(redis):
     print("PASS: coding activity recovered exactly once for each initiating account through scoped daily derive")
 
 
+async def check_scoring_event_recovery(redis):
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.models.session_records import SESSION_FIRST_VALID_ANSWER
+    from app.research import events
+    from app.services.research_survey_service import run_daily_derive
+    from app.services.session_service import score_interview_answer
+
+    user = SimpleNamespace(id="scoring-event-owner", is_admin=False)
+    session_id = "scoring-events-smoke"
+    key = f"session:{session_id}"
+    await set_json(redis, f"user:{user.id}", {
+        "id": user.id, "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00+00:00"},
+    })
+    await set_json(redis, key, {
+        "id": session_id, "user_id": user.id, "status": "in_progress", "created_at": "2026-01-02T00:00:00+00:00",
+        "metadata": {"research_eligible": True},
+        "rounds": [{"type": "structured", "questions": [{"id": "question", "type": "structured",
+                                                         "title": "请说明如何安排相互冲突的任务。"}]}],
+    })
+    with patch.object(events, "persist_stream_event", side_effect=OSError("score event storage unavailable")):
+        result = await score_interview_answer(
+            redis, session_id, user, round_index=0, question_index=0,
+            answer_text="我会先与负责人核对截止时间和影响，再明确优先级及反馈节点。",
+        )
+        assert result["structured_score"]["panel"]
+    first = (await mongo_store.find_by_cache_key(key))[SESSION_FIRST_VALID_ANSWER]
+    assert first["question_index"] == 0 and first["source"] == "score_answer_validity_check"
+
+    await run_daily_derive(redis, user.id)
+    await run_daily_derive(redis, user.id)
+    await score_interview_answer(redis, session_id, user, round_index=0, question_index=0, answer_text="简短")
+    stream = await redis.xrange(f"research:event:{user.id}")
+    assert [row["event"] for _, row in stream] == ["structured.category_score", "question.invalid", "structured.category_score"]
+    stored = await mongo_store.collection("research_events").find_many({"user_id": user.id})
+    assert {row["stream_entry_id"] for row in stored} == {event_id for event_id, _ in stream}
+    assert (await mongo_store.find_by_cache_key(key))[SESSION_FIRST_VALID_ANSWER] == first
+    print("PASS: committed scoring recovered its events and preserved the first valid answer through later attempts")
+
+
 async def check_feedback_survey_confirmation(redis):
     from app.core.mongo_client import mongo_store
     from app.core.redis_client import set_json
@@ -1694,6 +1734,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                 <= datetime.fromisoformat(linked_answer["session_created_at"])
                 <= datetime.fromisoformat(linked_answer["answer_received_at"])), linked_export
         first_valid = session_export["research_export"]["first_valid_answer"]
+        assert "research_first_valid_answer" not in session_export["session"]
         assert first_valid["source"] == "score_answer_validity_check", first_valid
         assert before_first_valid <= datetime.fromisoformat(first_valid["answer_received_at"]) <= after_first_valid, first_valid
         posttest_export = next(row for row in exported if (row.get("session") or {}).get("id") == posttest["session_id"])
@@ -2154,6 +2195,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     )
                     await check_practice_event_recovery(client)
                     await check_coding_event_recovery(client)
+                    await check_scoring_event_recovery(client)
                     await check_feedback_survey_confirmation(client)
                     await check_expired_event_append(client)
                     await check_consent_event_recovery(client)

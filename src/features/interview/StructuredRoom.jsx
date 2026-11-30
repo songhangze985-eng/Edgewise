@@ -313,12 +313,6 @@ export default function StructuredRoom() {
       }
       if (structuredScore?.panel) {
         setPanelView(structuredScore)
-        trackResearchEvent('structured.category_score', {
-          session_id: sessionId,
-          category: structuredScore.category,
-          panel_final: structuredScore.panel_final,
-          question_index: currentQ.questionIndex,
-        })
       } else {
         await advanceAfterPanel(updated)
       }

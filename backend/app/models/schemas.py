@@ -4,7 +4,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.models.session_records import session_without_research_deliveries
+from app.models.session_records import session_without_research_internals
 
 
 class APIModel(BaseModel):
@@ -500,9 +500,9 @@ class SessionResponse(APIModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _hide_research_delivery_records(cls, value: Any) -> Any:
+    def _hide_internal_research_fields(cls, value: Any) -> Any:
         if isinstance(value, dict):
-            return session_without_research_deliveries(value)
+            return session_without_research_internals(value)
         return value
 
 

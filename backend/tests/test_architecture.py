@@ -79,6 +79,7 @@ class TestArchitecture(unittest.TestCase):
         names = {
             "case.step_completed", "negotiation.turn", "negotiation.turns", "reverse_qa.count",
             "coding.run", "coding.submit", "coding.explain_words",
+            "question.invalid", "structured.category_score", "question.type",
         }
         for source in root.rglob("*.py"):
             for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):

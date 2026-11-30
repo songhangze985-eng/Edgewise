@@ -24,7 +24,7 @@ from app.services.hr_scorer import apply_hr_consistency, score_hr_answer
 from app.services.negotiation_engine import load_negotiation_script, process_negotiation_turn
 from app.services.professional_scorer import score_professional_answer
 from app.services.research_service import (
-    merge_client_metadata_for_session, open_day14_followup, record_first_valid_answer, record_session_completion,
+    merge_client_metadata_for_session, open_day14_followup, record_session_completion, stage_first_valid_answer,
 )
 from app.services.reverse_question_scorer import score_reverse_batch
 from app.services.lgd_scorer import score_lgd_discussion
@@ -416,7 +416,7 @@ async def score_interview_answer(
 ) -> dict:
     received_at = datetime.now(timezone.utc)
 
-    def apply(session):
+    async def apply(session):
         rounds = session.get("rounds") or []
         if round_index >= len(rounds):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid round index")
@@ -426,7 +426,6 @@ async def score_interview_answer(
 
         question = questions[question_index]
         qtype = question.get("type") or "professional"
-        scoring_event = None
         if declined_personal and qtype == "hr" and question.get("declinable"):
             question["answer"] = None
             question["declined"] = True
@@ -444,7 +443,7 @@ async def score_interview_answer(
                 "type": qtype,
                 "score": None,
                 "declined": True,
-            }, None, False
+            }, []
 
         question["answer"] = answer_text
         question["declined"] = False
@@ -463,25 +462,40 @@ async def score_interview_answer(
         question["answer_valid"] = validity["answer_valid"]
         question["invalid_reason"] = validity["invalid_reason"]
 
+        events: list[tuple[str, dict[str, Any]]] = []
         if not validity["answer_valid"]:
+            events.append(("question.invalid", {
+                "round_index": round_index,
+                "question_index": question_index,
+                "reason": validity["invalid_reason"],
+                "type": qtype,
+            }))
+        if qtype == "structured" and (validity["answer_valid"] or validity["score"] is not None):
+            structured_cfg = session_meta.get("structured") or {}
+            panel_size = int(structured_cfg.get("panel_size") or 5)
+            structured_result = score_structured_answer(
+                answer_text,
+                structured_category=question.get("structured_category"),
+                question_title=question.get("title") or "",
+                panel_size=panel_size,
+                session_id=session_id,
+                question_index=question_index,
+            )
+            question["structured_score"] = structured_result
+            question["structured_rule_version"] = structured_result["structured_rule_version"]
+            question["score"] = float(structured_result["panel_final"])
+            question["logic_score"] = None
+            question["logic_rule_version"] = None
+            events.append(("structured.category_score", {
+                "round_index": round_index,
+                "question_index": question_index,
+                "category": structured_result.get("category"),
+                "panel_final": structured_result.get("panel_final"),
+                "simulated": True,
+            }))
+        elif not validity["answer_valid"]:
             if validity["score"] is None:
                 question["score"] = None
-                question["logic_score"] = None
-                question["logic_rule_version"] = None
-            elif qtype == "structured":
-                structured_cfg = session_meta.get("structured") or {}
-                panel_size = int(structured_cfg.get("panel_size") or 5)
-                structured_result = score_structured_answer(
-                    answer_text,
-                    structured_category=question.get("structured_category"),
-                    question_title=question.get("title") or "",
-                    panel_size=panel_size,
-                    session_id=session_id,
-                    question_index=question_index,
-                )
-                question["structured_score"] = structured_result
-                question["structured_rule_version"] = structured_result["structured_rule_version"]
-                question["score"] = float(structured_result["panel_final"])
                 question["logic_score"] = None
                 question["logic_rule_version"] = None
             elif qtype in ("general", "resume_specific", "hr"):
@@ -507,13 +521,6 @@ async def score_interview_answer(
                 question["score"] = float(validity["score"])
                 question["logic_score"] = None
                 question["logic_rule_version"] = None
-            scoring_event = ("question.invalid", {
-                "session_id": session_id,
-                "round_index": round_index,
-                "question_index": question_index,
-                "reason": validity["invalid_reason"],
-                "type": qtype,
-            })
         elif qtype == "hr":
             meta = session.setdefault("metadata", {})
             signals = meta.setdefault("hr_consistency_signals", {})
@@ -539,30 +546,6 @@ async def score_interview_answer(
             question["logic_score"] = logic
             question["logic_rule_version"] = logic["logic_rule_version"]
             question["score"] = float(logic["total"])
-        elif qtype == "structured":
-            structured_cfg = session_meta.get("structured") or {}
-            panel_size = int(structured_cfg.get("panel_size") or 5)
-            structured_result = score_structured_answer(
-                answer_text,
-                structured_category=question.get("structured_category"),
-                question_title=question.get("title") or "",
-                panel_size=panel_size,
-                session_id=session_id,
-                question_index=question_index,
-            )
-            question["structured_score"] = structured_result
-            question["structured_rule_version"] = structured_result["structured_rule_version"]
-            question["score"] = float(structured_result["panel_final"])
-            question["logic_score"] = None
-            question["logic_rule_version"] = None
-            scoring_event = ("structured.category_score", {
-                "session_id": session_id,
-                "round_index": round_index,
-                "question_index": question_index,
-                "category": structured_result.get("category"),
-                "panel_final": structured_result.get("panel_final"),
-                "simulated": True,
-            })
         else:
             score, _reason = score_professional_answer(answer_text)
             question["score"] = score
@@ -597,25 +580,11 @@ async def score_interview_answer(
         }
         if qtype == "structured":
             payload["structured_score"] = question.get("structured_score")
-        return payload, scoring_event, validity["answer_valid"]
+        if validity["answer_valid"] and current_user.id == session["user_id"]:
+            await stage_first_valid_answer(redis, session, received_at, round_index, question_index)
+        return payload, events
 
-    session, (response, scoring_event, answer_valid) = await update_accessible_session(
-        redis, session_id, current_user, apply,
-    )
-    if response.get("declined"):
-        return response
-    if scoring_event is not None:
-        event, props = scoring_event
-        await emit_server_event(redis, session["user_id"], event, props)
-    if answer_valid and current_user.id == session["user_id"]:
-        await record_first_valid_answer(redis, session, received_at, round_index, question_index)
-
-    await emit_server_event(
-        redis,
-        session["user_id"],
-        "question.type",
-        {"session_id": session_id, "type": response["type"], "round_index": round_index},
-    )
+    _, response = await update_practice_with_events(redis, session_id, current_user, apply)
     return response
 
 

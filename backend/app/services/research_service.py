@@ -27,6 +27,7 @@ from app.models.schemas import (
     ResearchPosttestStatus,
     UserInDB,
 )
+from app.models.session_records import SESSION_FIRST_VALID_ANSWER, session_without_research_internals
 from app.research.admin_stats.privacy import export_user_pseudonym
 from app.research.blind_review import enqueue_posttest_for_blind_review, get_posttest_review_export
 from app.research.auto_fields import set_auto_fields
@@ -35,7 +36,6 @@ from app.research.keys import SURVEY_STATE_CYCLE_FIELD, survey_storage_id
 from app.research.pipeline import emit_server_event
 from app.research.survey_retirement import clear_survey_on_withdraw
 from app.services.referral_reward_service import apply_experiment_referral_incentive
-from app.models.session_records import session_without_research_deliveries
 from app.services.research_consent_events import deliver_pending_consent_events, stage_consent_event
 from app.services.research_posttest_events import POSTTEST_SUBMISSION_DOC_TYPE, deliver_posttest_open, posttest_submission_key
 from app.services.referral_service import ensure_user_invite_code
@@ -763,17 +763,19 @@ def _transcript_length(metadata: dict[str, Any]) -> int:
     return total
 
 
-async def record_first_valid_answer(
+async def stage_first_valid_answer(
     redis: Redis,
     session: dict[str, Any],
     received_at: datetime,
     round_index: int,
     question_index: int,
 ) -> None:
-    if (session.get("metadata") or {}).get("research_eligible") is not True:
+    if session.get(SESSION_FIRST_VALID_ANSWER) is not None or (
+        session.get("metadata") or {}
+    ).get("research_eligible") is not True:
         return
     user_id = session["user_id"]
-    user = await get_json(redis, f"user:{user_id}") or {}
+    user = await get_durable_json(redis, f"user:{user_id}") or {}
     if not user_research_eligible(user):
         return
     try:
@@ -786,24 +788,24 @@ async def record_first_valid_answer(
     if not consent_at <= created_at <= received_at:
         return
 
-    await mongo_store.collection("system_indexes").insert_if_absent(
-        f"research:first_valid_answer:{session['id']}",
-        {
-            "doc_type": "research_first_valid_answer",
-            "user_id": user_id,
-            "session_created_at": created_at.isoformat(),
-            "answer_received_at": received_at.isoformat(),
-            "round_index": round_index,
-            "question_index": question_index,
-            "source": "score_answer_validity_check",
-        },
-    )
+    previous = await _read_first_valid_answer(session, user_id)
+    session[SESSION_FIRST_VALID_ANSWER] = previous if previous is not None else {
+        "session_created_at": created_at.isoformat(),
+        "answer_received_at": received_at.isoformat(),
+        "round_index": round_index,
+        "question_index": question_index,
+        "source": "score_answer_validity_check",
+    }
 
 
-async def _first_valid_answer_for_export(session_id: str, user_id: str) -> dict[str, Any] | None:
-    doc = await mongo_store.collection("system_indexes").find_one({
-        "_id": f"research:first_valid_answer:{session_id}", "user_id": user_id,
-    })
+async def _read_first_valid_answer(session: dict[str, Any], user_id: str) -> dict[str, Any] | None:
+    if session.get("user_id") != user_id:
+        return None
+    doc = session.get(SESSION_FIRST_VALID_ANSWER)
+    if doc is None:
+        doc = await mongo_store.collection("system_indexes").find_one({
+            "_id": f"research:first_valid_answer:{session['id']}", "user_id": user_id,
+        })
     if not doc:
         return None
     return {key: doc.get(key) for key in (
@@ -896,7 +898,7 @@ async def export_research_jsonl(redis: Redis, *, anonymize: bool) -> str:
         consent = user_data.get("research_consent") or {}
         assignment = user_data.get("experiment_assignment") or {}
         document = {
-            "session": session_without_research_deliveries(session),
+            "session": session_without_research_internals(session),
             "research_export": {
                 "user_id": export_user_pseudonym(user_data["id"]) if anonymize else user_data["id"],
                 "consent_version": consent.get("version"),
@@ -925,7 +927,7 @@ async def export_research_jsonl(redis: Redis, *, anonymize: bool) -> str:
                 "transcript_length": _transcript_length(metadata),
                 "copilot_attribution": metadata.get("copilot_attribution"),
                 "task_entry": await _task_entry_for_export(session, user_data),
-                "first_valid_answer": await _first_valid_answer_for_export(session["id"], user_data["id"]),
+                "first_valid_answer": await _read_first_valid_answer(session, user_data["id"]),
                 "posttest_blind_reviews": await get_posttest_review_export(session["id"]) if metadata.get("posttest") else None,
             },
         }
@@ -1010,7 +1012,7 @@ async def export_research_csv(redis: Redis, *, anonymize: bool) -> str:
             touchpoint = {}
         user_col = export_user_pseudonym(user_data["id"]) if anonymize else user_data["id"]
 
-        first_answer = await _first_valid_answer_for_export(session["id"], user_data["id"])
+        first_answer = await _read_first_valid_answer(session, user_data["id"])
         task_entry = await _task_entry_for_export(session, user_data) or {}
         writer.writerow(
             [
