@@ -270,6 +270,34 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
             await org_service.share_session_with_mentor(self.redis, user, "shared")
         self.assertEqual(rejected.exception.status_code, 400)
 
+    async def test_org_member_consent_is_visible_only_to_the_named_institution(self):
+        prior = await org_service.create_org(self.redis, name="Prior", pilot_period="", service_description="")
+        current = await org_service.create_org(self.redis, name="Current", pilot_period="", service_description="")
+        user_id = self.user["id"]
+        await set_json(self.redis, f"{self.key}:org_consent", {
+            "org_id": current["id"], "cohort": "Current cohort", "share_with_mentor": True, "share_scope": "session",
+        })
+        await set_json(self.redis, "session:shared", {"id": "shared", "user_id": user_id, "status": "completed"})
+        await self.redis.sadd(f"{self.key}:org_mentor_sessions", "shared")
+        for org in (prior, current):
+            await self.redis.sadd(f"org:{org['id']}:members", user_id)
+            await self.redis.sadd(f"org:{org['id']}:mentors", org["name"])
+
+        current_mentor = SimpleNamespace(id=current["name"], org_id=current["id"])
+        prior_mentor = SimpleNamespace(id=prior["name"], org_id=prior["id"])
+        with self.subTest(surface="mentor"):
+            self.assertEqual(
+                [row["session_id"] for row in await org_service.list_mentor_shared_sessions(self.redis, current_mentor)],
+                ["shared"],
+            )
+            self.assertEqual(await org_service.list_mentor_shared_sessions(self.redis, prior_mentor), [])
+        with self.subTest(surface="aggregate"):
+            current_aggregate = await build_org_aggregate(self.redis, current["id"])
+            prior_aggregate = await build_org_aggregate(self.redis, prior["id"])
+            self.assertEqual([row["label"] for row in current_aggregate["groups"]], ["Current cohort"])
+            self.assertEqual([row["label"] for row in prior_aggregate["groups"]], ["未分班"])
+            self.assertEqual(prior_aggregate["totals"]["member_count"], 1)
+
     async def test_org_retry_repairs_an_interrupted_join_instead_of_reporting_duplicate(self):
         await set_json(self.redis, self.key, self.user)
         org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")

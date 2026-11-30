@@ -371,7 +371,7 @@ async def list_mentor_shared_sessions(redis: Redis, mentor: UserInDB) -> list[di
     member_ids = await get_org_member_ids(redis, org_id)
     rows: list[dict[str, Any]] = []
     for mid in member_ids:
-        consent = await get_org_consent(redis, mid)
+        consent = await get_org_consent(redis, mid, org_id=org_id)
         if not consent:
             continue
         session_ids = await _sessions_visible_to_mentor(redis, mid, consent)

@@ -184,9 +184,14 @@ async def replay_pending_org_joins(redis: Redis, user_id: str | None = None) -> 
             logger.exception("Institution join remains pending for %s", membership["_id"])
 
 
-async def get_org_consent(redis: Redis, user_id: str) -> dict[str, Any] | None:
+async def get_org_consent(redis: Redis, user_id: str, *, org_id: str | None = None) -> dict[str, Any] | None:
     consent = await get_durable_json(redis, _consent_key(user_id))
-    if consent and consent.get("org_id") and await org_join_is_pending(consent["org_id"], user_id):
+    if not consent:
+        return None
+    consent_org_id = consent.get("org_id")
+    if org_id is not None and consent_org_id != org_id:
+        return None
+    if consent_org_id and await org_join_is_pending(consent_org_id, user_id):
         return None
     return consent
 

@@ -113,7 +113,7 @@ async def build_org_aggregate(redis: Redis, org_id: str) -> dict[str, Any]:
     unassigned: list[str] = []
 
     for uid in member_ids:
-        consent = await get_org_consent(redis, uid)
+        consent = await get_org_consent(redis, uid, org_id=org_id)
         cohort = (consent or {}).get("cohort") or ""
         cohort = str(cohort).strip()
         if cohort:

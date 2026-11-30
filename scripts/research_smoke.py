@@ -765,6 +765,10 @@ async def check_org_consent_recovery(redis):
     await redis.sadd(f"user:{member_id}:org_mentor_sessions", "consent-org-smoke")
     mentor = SimpleNamespace(id=mentor_id, org_id=org_id)
     assert [row["session_id"] for row in await list_mentor_shared_sessions(redis, mentor)] == ["consent-org-smoke"]
+    prior_org_id = "consent-prior-org-smoke"
+    await redis.sadd(f"org:{prior_org_id}:members", member_id)
+    await redis.sadd(f"org:{prior_org_id}:mentors", mentor_id)
+    assert await list_mentor_shared_sessions(redis, SimpleNamespace(id=mentor_id, org_id=prior_org_id)) == []
     users = mongo_store.collection("users")
     update = users.update_one
     reached, release = asyncio.Event(), asyncio.Event()
@@ -796,7 +800,7 @@ async def check_org_consent_recovery(redis):
             raise AssertionError("Expected cache publication failure")
     assert json.loads(await redis.get(key))["share_with_mentor"] is True
     assert await list_mentor_shared_sessions(redis, mentor) == []
-    print("PASS: concurrent cohort updates preserved sharing revocation and mentor reads used durable consent")
+    print("PASS: mentor reads honored the institution and used durable consent after a concurrent revocation")
 
 
 async def check_org_join_recovery(redis):
