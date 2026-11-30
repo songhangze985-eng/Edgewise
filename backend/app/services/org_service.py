@@ -7,11 +7,8 @@ from typing import Any
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
-from app.core.index_store import get_user_session_ids
 from app.core.redis_client import get_durable_json, get_json
 from app.models.schemas import UserInDB
-from app.research.events import ORG_MENTOR_SHARE_EVENT
-from app.research.pipeline import emit_server_event
 from app.services.org_aggregate import build_org_aggregate
 from app.services.org_directory import get_org, get_org_by_invite_code, list_orgs
 from app.services.org_memberships import (
@@ -22,6 +19,7 @@ from app.services.org_memberships import (
     org_join_is_pending,
     user_org_role,
 )
+from app.services.org_mentor_shares import get_manual_shared_session_ids, get_mentor_visible_sessions
 from app.services.org_workshops import get_org_workshops, get_workshop_completions
 
 
@@ -104,7 +102,7 @@ async def get_membership(redis: Redis, user_id: str) -> dict[str, Any] | None:
     role = user_data.get("org_role") if user_data else None
     if org_id and not role:
         role = await user_org_role(redis, user_id, org_id, account=user_data)
-    shared = await redis.smembers(f"user:{user_id}:org_mentor_sessions")
+    shared = await get_manual_shared_session_ids(user_id, org_id) if org_id else set()
     workshops: list[dict[str, Any]] = []
     if org_id and role == "member":
         catalog = await get_org_workshops(redis, org_id)
@@ -127,29 +125,6 @@ async def get_membership(redis: Redis, user_id: str) -> dict[str, Any] | None:
         "shared_session_ids": sorted(shared),
         "workshops": workshops,
     }
-
-
-async def share_session_with_mentor(redis: Redis, user: UserInDB, session_id: str) -> dict[str, Any]:
-    consent = await get_org_consent(redis, user.id)
-    if not consent:
-        raise HTTPException(status_code=400, detail="尚未加入机构")
-    if not consent.get("share_with_mentor"):
-        raise HTTPException(status_code=400, detail="请先在机构同意中开启与指导者分享")
-
-    session = await get_json(redis, f"session:{session_id}")
-    if not session or session.get("user_id") != user.id:
-        raise HTTPException(status_code=404, detail="会话不存在")
-
-    await redis.sadd(f"user:{user.id}:org_mentor_sessions", session_id)
-
-    await emit_server_event(
-        redis,
-        user.id,
-        ORG_MENTOR_SHARE_EVENT,
-        {"org_id": consent.get("org_id"), "session_id": session_id, "share_scope": consent.get("share_scope")},
-    )
-
-    return {"session_id": session_id, "shared": True}
 
 
 def _mentor_safe_session(session: dict[str, Any]) -> dict[str, Any]:
@@ -177,23 +152,6 @@ def _mentor_safe_session(session: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _sessions_visible_to_mentor(
-    redis: Redis, member_id: str, consent: dict[str, Any]
-) -> list[str]:
-    if not consent.get("share_with_mentor"):
-        return []
-    scope = consent.get("share_scope") or "session"
-    if scope == "all":
-        ids = await get_user_session_ids(redis, member_id, start=0, stop=49)
-        out: list[str] = []
-        for sid in ids:
-            session = await get_json(redis, f"session:{sid}")
-            if session and session.get("status") == "completed":
-                out.append(sid)
-        return out
-    return list(await redis.smembers(f"user:{member_id}:org_mentor_sessions"))
-
-
 async def list_mentor_shared_sessions(redis: Redis, mentor: UserInDB) -> list[dict[str, Any]]:
     user_data = await get_durable_json(redis, f"user:{mentor.id}")
     org_id = getattr(mentor, "org_id", None) or (user_data or {}).get("org_id")
@@ -209,15 +167,12 @@ async def list_mentor_shared_sessions(redis: Redis, mentor: UserInDB) -> list[di
         consent = await get_org_consent(redis, mid, org_id=org_id)
         if not consent:
             continue
-        session_ids = await _sessions_visible_to_mentor(redis, mid, consent)
-        if not session_ids:
+        sessions = await get_mentor_visible_sessions(redis, mid, consent)
+        if not sessions:
             continue
         member_user = await get_json(redis, f"user:{mid}")
         label = (member_user or {}).get("name") or mid[:8]
-        for sid in session_ids:
-            session = await get_json(redis, f"session:{sid}")
-            if not session:
-                continue
+        for session in sessions:
             row = _mentor_safe_session(session)
             row["member_label"] = label
             rows.append(row)

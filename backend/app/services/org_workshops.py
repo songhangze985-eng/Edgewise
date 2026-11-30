@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
@@ -12,14 +11,13 @@ from redis.asyncio import Redis
 
 from app.core.mongo_client import ORG_WORKSHOP_COMPLETION_DOC_TYPE, key_to_collection_and_id, mongo_store
 from app.core.redis_client import get_durable_json, get_json, set_json
-from app.research.event_delivery import deliver_research_event
-from app.research.events import WORKSHOP_COMPLETED_EVENT, user_has_research_consent
+from app.research.events import WORKSHOP_COMPLETED_EVENT
+from app.services.org_activity_events import build_org_activity_event, publish_pending_org_activity
 from app.services.org_directory import get_org
 from app.services.org_memberships import is_org_member
 
 _WORKSHOP_MODES = frozenset({"revision", "pair"})
 _WORKSHOP_PREFIX = "org:workshop:"
-logger = logging.getLogger(__name__)
 
 
 def _legacy_completion_key(workshop_id: str) -> str:
@@ -112,14 +110,9 @@ async def complete_workshop(redis: Redis, user_id: str, workshop_id: str) -> dic
     if completion is None:
         event = None
         if not await redis.sismember(_legacy_completion_key(workshop_id), user_id):
-            account = await get_durable_json(redis, f"user:{user_id}")
-            cycle = account["research_consent"].get("accepted_at") if user_has_research_consent(account) else None
-            event = {
-                "event": WORKSHOP_COMPLETED_EVENT,
-                "ts": datetime.now(timezone.utc).isoformat(),
-                "consent_cycle": cycle,
-                "props": {"org_id": org_id, "workshop_id": workshop_id, "mode": workshop.get("mode")},
-            }
+            event = await build_org_activity_event(redis, user_id, WORKSHOP_COMPLETED_EVENT, {
+                "org_id": org_id, "workshop_id": workshop_id, "mode": workshop.get("mode"),
+            })
         await completions.insert_if_absent(completion_id, {
             "doc_type": ORG_WORKSHOP_COMPLETION_DOC_TYPE, "org_id": org_id, "workshop_id": workshop_id,
             "user_id": user_id, "event": event, "event_pending": event is not None,
@@ -127,29 +120,5 @@ async def complete_workshop(redis: Redis, user_id: str, workshop_id: str) -> dic
         completion = await completions.find_one({"_id": completion_id})
         if completion is None:
             raise HTTPException(status_code=503, detail="工作坊完成状态待确认")
-    if completion["event_pending"]:
-        await _publish_completion(redis, completion)
+    await publish_pending_org_activity(redis, completion)
     return {"workshop_id": workshop_id, "completed": True}
-
-
-async def _publish_completion(redis: Redis, completion: dict[str, Any]) -> None:
-    try:
-        outcome = await deliver_research_event(
-            redis, completion["user_id"], completion["event"],
-            receipt_id=f"research:{completion['_id']}", dispatch=False,
-        )
-        if outcome["status"] in ("accepted", "duplicate"):
-            await mongo_store.collection("system_indexes").update_one(
-                {"_id": completion["_id"], "event_pending": True},
-                {"$set": {"event": None, "event_pending": False}}, upsert=False,
-            )
-    except Exception:
-        logger.exception("Workshop completion event remains pending for %s", completion["_id"])
-
-
-async def replay_pending_workshop_completions(redis: Redis, user_id: str | None = None) -> None:
-    filters: dict[str, Any] = {"doc_type": ORG_WORKSHOP_COMPLETION_DOC_TYPE, "event_pending": True}
-    if user_id is not None:
-        filters["user_id"] = user_id
-    async for completion in mongo_store.collection("system_indexes").iter_documents(filters):
-        await _publish_completion(redis, completion)

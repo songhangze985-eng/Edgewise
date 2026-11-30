@@ -20,6 +20,7 @@ from app.models.schemas import (
 from app.services import org_service
 from app.services.org_directory import create_org
 from app.services.org_memberships import add_org_mentor, update_org_consent
+from app.services.org_mentor_shares import share_session_with_mentor
 from app.services.org_workshops import add_workshop, complete_workshop as mark_workshop_completed
 
 router = APIRouter(prefix="/org", tags=["org"])
@@ -156,7 +157,7 @@ async def post_share_session(
     current_user: UserInDB = Depends(get_current_user),
     redis: Redis = Depends(get_redis),
 ) -> dict[str, object]:
-    return await org_service.share_session_with_mentor(redis, current_user, payload.session_id)
+    return await share_session_with_mentor(redis, current_user.id, payload.session_id)
 
 
 @router.get("/mentor/sessions")

@@ -55,6 +55,10 @@ class TestArchitecture(unittest.TestCase):
                     continue
                 prefix = getattr(parts[0], "value", None)
                 suffix = getattr(parts[-1], "value", None)
+                if prefix == "user:" and suffix == ":org_mentor_sessions":
+                    self.fail(f"{source}:{node.lineno} uses account-wide session sharing")
+                if prefix == "org:mentor-share:":
+                    self.assertEqual(source, root / "services/org_mentor_shares.py", f"{source}:{node.lineno}")
                 if prefix in ("orgs:all", "org:invite_code:", "org:directory:") or (
                     prefix == "org:" and len(parts) == 2 and isinstance(parts[1], ast.FormattedValue)
                 ):

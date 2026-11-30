@@ -680,7 +680,7 @@ async def check_referral_and_membership(port, admin_token, invite_codes):
     assert preview["org_id"] == institution["id"]
     claims = "/api/v1/research/referral/claim"
     join_path = f"{org}/join/{institution['invite_code']}"
-    join_payload = {"org_consent_accepted": True, "cohort": "Concurrent smoke"}
+    join_payload = {"org_consent_accepted": True, "cohort": "Concurrent smoke", "share_with_mentor": True}
     first, second, member, duplicate = await asyncio.gather(
         *(asyncio.to_thread(request, port, claims, {"invite_code": code}, token) for code in invite_codes),
         asyncio.to_thread(request, port, join_path, join_payload, token),
@@ -698,13 +698,22 @@ async def check_referral_and_membership(port, admin_token, invite_codes):
     completion_path = f"{org}/workshops/{workshop['id']}/complete"
     completed = await asyncio.gather(*(asyncio.to_thread(request, port, completion_path, {}, token) for _ in range(2)))
     assert completed == [{"workshop_id": workshop["id"], "completed": True}] * 2, completed
+    practice = request(port, "/api/v1/interview/sessions", {
+        "rounds": [{"name": "Interview", "question_count": 1}],
+    }, token)
+    session_id = practice["id"]
+    shared = await asyncio.gather(*(
+        asyncio.to_thread(request, port, f"{org}/sessions/share", {"session_id": session_id}, token) for _ in range(2)
+    ))
+    assert shared == [{"session_id": session_id, "shared": True}] * 2, shared
     after = request(port, f"{org}/me", token=token)
     assert after["workshops"][0]["id"] == workshop["id"] and after["workshops"][0]["completed"]
+    assert after["shared_session_ids"] == [session_id]
     request(port, f"{org}/admin/orgs/{institution['id']}/mentors", {"user_id": user["id"]}, admin_token)
     profile = request(port, f"{auth}/me", token=token)
     membership = request(port, f"{org}/me", token=token)
     assert membership["role"] == "mentor" and membership["consent"]["cohort"] == join_payload["cohort"], membership
-    assert request(port, f"{org}/mentor/sessions", token=token) == []
+    assert [row["session_id"] for row in request(port, f"{org}/mentor/sessions", token=token)] == [session_id]
 
     with MongoClient(mongo_uri) as mongo:
         db = mongo[mongo_db_name]
@@ -719,7 +728,11 @@ async def check_referral_and_membership(port, admin_token, invite_codes):
         assert db.research_events.count_documents({
             "user_id": user["id"], "event": "workshop.completed", "props.workshop_id": workshop["id"],
         }) == 1
-    print("PASS: concurrent HTTP referral, organisation join and workshop completion each persisted once")
+        assert db.research_events.count_documents({
+            "user_id": user["id"], "event": "org.mentor_share", "props.org_id": institution["id"],
+            "props.session_id": session_id,
+        }) == 1
+    print("PASS: concurrent HTTP referral, organisation join, workshop completion and mentor share each persisted once")
 
 
 async def check_referral_binding_recovery(redis):
@@ -766,6 +779,7 @@ async def check_org_consent_recovery(redis):
     from app.core.mongo_client import mongo_store
     from app.core.redis_client import set_json
     from app.services.org_memberships import update_org_consent
+    from app.services.org_mentor_shares import share_session_with_mentor
     from app.services.org_service import list_mentor_shared_sessions
 
     org_id, member_id, mentor_id = "consent-org-smoke", "consent-member-smoke", "consent-mentor-smoke"
@@ -778,7 +792,7 @@ async def check_org_consent_recovery(redis):
     })
     await redis.sadd(f"org:{org_id}:members", member_id)
     await redis.sadd(f"org:{org_id}:mentors", mentor_id)
-    await redis.sadd(f"user:{member_id}:org_mentor_sessions", "consent-org-smoke")
+    await share_session_with_mentor(redis, member_id, "consent-org-smoke")
     mentor = SimpleNamespace(id=mentor_id, org_id=org_id)
     assert [row["session_id"] for row in await list_mentor_shared_sessions(redis, mentor)] == ["consent-org-smoke"]
     prior_org_id = "consent-prior-org-smoke"
@@ -963,6 +977,52 @@ async def check_org_workshop_completion_recovery(redis):
     })
     assert len(entries) == 1 and [row["stream_entry_id"] for row in saved] == [entries[0][0]]
     print("PASS: workshop completion survived Redis index loss and replay recovered its original event")
+
+
+async def check_org_manual_share_recovery(redis):
+    from app.core.migration import migrate_redis_to_mongo
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.research import events
+    from app.services.org_mentor_shares import share_session_with_mentor
+    from app.services.org_service import list_mentor_shared_sessions
+    from app.services.research_survey_service import run_daily_derive
+
+    user_id = "org-manual-share-smoke"
+    consent_key = f"user:{user_id}:org_consent"
+    stream_key = f"research:event:{user_id}"
+    prior = SimpleNamespace(id="manual-share-mentor-prior", org_id="manual-share-prior")
+    current = SimpleNamespace(id="manual-share-mentor-current", org_id="manual-share-current")
+    for mentor in (prior, current):
+        await redis.sadd(f"org:{mentor.org_id}:members", user_id)
+        await redis.sadd(f"org:{mentor.org_id}:mentors", mentor.id)
+    for session_id in ("legacy-manual", "new-manual"):
+        await set_json(redis, f"session:{session_id}", {"id": session_id, "user_id": user_id, "status": "completed"})
+
+    consent = {"share_with_mentor": True, "share_scope": "session"}
+    await set_json(redis, consent_key, {**consent, "org_id": prior.org_id})
+    await redis.xadd(stream_key, {
+        "event": events.ORG_MENTOR_SHARE_EVENT, "ts": "2026-01-01T00:00:00+00:00",
+        "props": json.dumps({"org_id": prior.org_id, "session_id": "legacy-manual", "share_scope": "session"}),
+    })
+    await migrate_redis_to_mongo(redis, mongo_store)
+    await redis.delete(stream_key)
+    assert [row["session_id"] for row in await list_mentor_shared_sessions(redis, prior)] == ["legacy-manual"]
+
+    with patch.object(events, "persist_stream_event", side_effect=OSError("manual share event storage unavailable")):
+        assert (await share_session_with_mentor(redis, user_id, "new-manual"))["shared"]
+    assert {row["session_id"] for row in await list_mentor_shared_sessions(redis, prior)} == {"new-manual", "legacy-manual"}
+    await set_json(redis, consent_key, {**consent, "org_id": current.org_id})
+    assert await list_mentor_shared_sessions(redis, current) == []
+
+    await run_daily_derive(redis, user_id)
+    entries = await redis.xrange(stream_key)
+    saved = await mongo_store.list_collection_docs("research_events", {
+        "user_id": user_id, "event": events.ORG_MENTOR_SHARE_EVENT, "props.session_id": "new-manual",
+    })
+    assert len(entries) == 1 and [row["stream_entry_id"] for row in saved] == [entries[0][0]]
+    assert saved[0]["props"]["org_id"] == prior.org_id
+    print("PASS: manual shares retained the recipient institution and recovered original event evidence")
 
 
 async def check_interview_answer_concurrency(port, token):
@@ -1951,6 +2011,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     await check_org_directory_recovery(client)
                     await check_org_mentor_grant_recovery(client)
                     await check_org_workshop_completion_recovery(client)
+                    await check_org_manual_share_recovery(client)
                     await check_followup_event_recovery(
                         client, root, {**env, "REDIS_URL": f"redis://127.0.0.1:{redis_port}/1"},
                     )

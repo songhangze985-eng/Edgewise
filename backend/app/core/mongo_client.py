@@ -53,6 +53,7 @@ FALLBACK_DIR = Path(__file__).resolve().parents[2] / ".data" / "mongodb_fallback
 ORG_MEMBERSHIP_DOC_TYPE = "org_membership"
 ORG_WORKSHOP_COMPLETION_DOC_TYPE = "org_workshop_completion"
 ORG_DIRECTORY_DOC_TYPE = "organization"
+ORG_MENTOR_SHARE_DOC_TYPE = "org_mentor_share"
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -552,8 +553,12 @@ class MongoDocumentStore:
                 partialFilterExpression={"doc_type": ORG_WORKSHOP_COMPLETION_DOC_TYPE},
             )
             await db.system_indexes.create_index(
-                [("user_id", 1)], name="org_workshop_completion_replay",
-                partialFilterExpression={"doc_type": ORG_WORKSHOP_COMPLETION_DOC_TYPE, "event_pending": True},
+                [("user_id", 1), ("org_id", 1)], name="org_mentor_shares",
+                partialFilterExpression={"doc_type": ORG_MENTOR_SHARE_DOC_TYPE},
+            )
+            await db.system_indexes.create_index(
+                [("doc_type", 1), ("user_id", 1)], name="org_activity_replay",
+                partialFilterExpression={"event_pending": True},
             )
             self._motor_client = client
             self._collections = {

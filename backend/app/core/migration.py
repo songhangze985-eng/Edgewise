@@ -243,7 +243,10 @@ async def migrate_redis_to_mongo(
                     stats["migrated_indexes"] += 1
                 continue
 
-            if key in ("users:all", "questions:all", "lgd_rooms:all", "series:all") and hasattr(redis, "smembers"):
+            if hasattr(redis, "smembers") and (
+                key in ("users:all", "questions:all", "lgd_rooms:all", "series:all")
+                or (key.startswith("user:") and key.endswith(":org_mentor_sessions"))
+            ):
                 members = await redis.smembers(key)
                 if members:
                     await target_store.update_nested_fields(

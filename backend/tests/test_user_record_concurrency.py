@@ -17,6 +17,7 @@ from app.research import events
 from app.services import auth_service, org_directory, org_memberships, org_service, org_workshops, referral_service, research_service, seed_service
 from app.services.org_aggregate import build_org_aggregate
 from app.services.org_memberships import update_org_consent
+from app.services.org_mentor_shares import share_session_with_mentor
 from app.services.research_survey_service import run_daily_derive
 
 
@@ -323,7 +324,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
         await set_json(self.redis, "session:shared", {"id": "shared", "user_id": user.id, "status": "completed"})
         await self.redis.sadd("org:org:members", user.id)
         await self.redis.sadd("org:org:mentors", mentor.id)
-        await self.redis.sadd(f"{self.key}:org_mentor_sessions", "shared")
+        await share_session_with_mentor(self.redis, user.id, "shared")
         self.assertEqual([row["session_id"] for row in await org_service.list_mentor_shared_sessions(self.redis, mentor)],
                          ["shared"])
 
@@ -335,7 +336,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(json.loads(await self.redis.get(key))["share_with_mentor"])
         self.assertEqual(await org_service.list_mentor_shared_sessions(self.redis, mentor), [])
         with self.assertRaises(HTTPException) as rejected:
-            await org_service.share_session_with_mentor(self.redis, user, "shared")
+            await share_session_with_mentor(self.redis, user.id, "shared")
         self.assertEqual(rejected.exception.status_code, 400)
 
     async def test_org_member_consent_is_visible_only_to_the_named_institution(self):
@@ -346,7 +347,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
             "org_id": current["id"], "cohort": "Current cohort", "share_with_mentor": True, "share_scope": "session",
         })
         await set_json(self.redis, "session:shared", {"id": "shared", "user_id": user_id, "status": "completed"})
-        await self.redis.sadd(f"{self.key}:org_mentor_sessions", "shared")
+        await share_session_with_mentor(self.redis, user_id, "shared")
         for org in (prior, current):
             await self.redis.sadd(f"org:{org['id']}:members", user_id)
             await self.redis.sadd(f"org:{org['id']}:mentors", org["name"])
