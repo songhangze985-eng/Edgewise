@@ -916,6 +916,46 @@ async def check_org_directory_recovery(redis):
     print("PASS: directory recovered new and historical institutions and allocated concurrent invite codes uniquely")
 
 
+async def check_legacy_org_membership_recovery(redis):
+    from app.core.migration import migrate_redis_to_mongo
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.research.events import ORG_JOINED_EVENT
+    from app.services.org_directory import create_org
+    from app.services.org_memberships import get_org_member_ids, user_org_role
+    from app.services.org_workshops import add_workshop, complete_workshop
+    from app.services.research_survey_service import run_daily_derive
+
+    org = await create_org(redis, name="Historical members", pilot_period="", service_description="")
+    org_id = org["id"]
+    event_member, profile_member = "legacy-membership-event", "legacy-membership-profile"
+    joined_at = "2026-01-01T00:00:00+00:00"
+    await set_json(redis, f"user:{event_member}", {"id": event_member})
+    await set_json(redis, f"user:{profile_member}", {
+        "id": profile_member, "org_id": "next-institution", "org_role": "mentor", "org_joined_at": joined_at,
+    })
+    await set_json(redis, f"user:{profile_member}:org_consent", {
+        "org_id": org_id, "accepted_at": joined_at, "share_with_mentor": False,
+    })
+    stream = f"research:event:{event_member}"
+    await redis.xadd(stream, {
+        "event": ORG_JOINED_EVENT, "ts": joined_at, "props": json.dumps({"org_id": org_id}),
+    })
+    await migrate_redis_to_mongo(redis, mongo_store)
+    await redis.delete(stream, f"org:{org_id}:members")
+
+    await run_daily_derive(redis, event_member)
+    assert await get_org_member_ids(redis, org_id) == {event_member}
+    await run_daily_derive(redis)
+    assert await get_org_member_ids(redis, org_id) == {event_member, profile_member}
+    assert await user_org_role(redis, event_member, org_id) == "member"
+    assert (await mongo_store.find_by_cache_key(f"user:{profile_member}"))["org_id"] == "next-institution"
+    workshop = await add_workshop(redis, org_id, title="Legacy eligibility", description="", mode="pair")
+    assert (await complete_workshop(redis, event_member, workshop["id"]))["completed"]
+    assert await mongo_store.collection("research_events").count_documents({"user_id": event_member, "event": ORG_JOINED_EVENT}) == 1
+    print("PASS: historical member evidence restored the same roster and workshop permissions after Redis loss")
+
+
 async def check_org_mentor_grant_recovery(redis):
     from app.core.mongo_client import mongo_store
     from app.core.redis_client import set_json
@@ -2009,6 +2049,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     await check_org_consent_recovery(client)
                     await check_org_join_recovery(client)
                     await check_org_directory_recovery(client)
+                    await check_legacy_org_membership_recovery(client)
                     await check_org_mentor_grant_recovery(client)
                     await check_org_workshop_completion_recovery(client)
                     await check_org_manual_share_recovery(client)

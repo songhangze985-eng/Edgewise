@@ -522,6 +522,14 @@ class MongoDocumentStore:
             db = client[self.db_name]
             await db.research_events.create_index([("user_id", 1), ("event", 1)], name="research_user_event")
             await db.research_events.create_index(
+                [("event", 1), ("user_id", 1)], name="research_institution_event",
+                partialFilterExpression={"props.org_id": {"$exists": True}},
+            )
+            await db.users.create_index(
+                [("org_joined_at", 1)], name="legacy_org_membership_accounts",
+                partialFilterExpression={"org_joined_at": {"$exists": True}},
+            )
+            await db.research_events.create_index(
                 [("user_id", 1), ("_append_receipt", 1)], name="research_append_receipt",
                 partialFilterExpression={"_append_receipt": {"$exists": True}},
             )

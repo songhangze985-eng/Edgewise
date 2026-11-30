@@ -31,7 +31,7 @@ from app.services.research_followup import replay_pending_followups
 from app.services.research_consent_events import replay_pending_consent_events
 from app.services.research_posttest_events import replay_pending_posttest_events
 from app.services.referral_service import replay_pending_referral_bindings
-from app.services.org_memberships import replay_pending_org_joins
+from app.services.org_memberships import replay_pending_org_joins, restore_legacy_org_memberships
 from app.services.org_activity_events import replay_pending_org_activity
 
 
@@ -146,6 +146,7 @@ async def run_daily_derive(redis: Redis, user_id: str | None = None) -> int:
     await replay_pending_consent_events(redis, user_id or None)
     await replay_pending_posttest_events(redis, user_id or None)
     await replay_pending_referral_bindings(redis, user_id or None)
+    await restore_legacy_org_memberships(user_id or None)
     await replay_pending_org_joins(redis, user_id or None)
     await replay_pending_org_activity(redis, user_id or None)
     await replay_pending_followups(redis, user_id or None)

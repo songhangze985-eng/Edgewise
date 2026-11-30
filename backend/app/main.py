@@ -12,6 +12,7 @@ from app.core.migration import migrate_redis_to_mongo
 from app.core.mongo_client import close_mongo, init_mongo
 from app.core.rate_limiter import RateLimitMiddleware
 from app.core.redis_client import close_redis, init_redis
+from app.services.org_memberships import restore_legacy_org_memberships
 from app.services.seed_service import seed_all
 
 logger = logging.getLogger("edgewise")
@@ -35,6 +36,7 @@ async def lifespan(app: FastAPI):
     app.state.mongo = mongo
     app.state.redis = redis
     await migrate_redis_to_mongo(redis, mongo)
+    await restore_legacy_org_memberships()
     await seed_all(redis)
     yield
     await close_redis()

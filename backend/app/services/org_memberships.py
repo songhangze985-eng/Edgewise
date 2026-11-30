@@ -33,6 +33,58 @@ def _legacy_members_key(org_id: str) -> str:
     return f"org:{org_id}:members"
 
 
+async def restore_legacy_org_memberships(user_id: str | None = None, *, org_id: str | None = None) -> None:
+    memberships = mongo_store.collection("system_indexes")
+    restored_count = 0
+
+    async def restore(proven_org: Any, proven_user: Any) -> None:
+        nonlocal restored_count
+        if not isinstance(proven_org, str) or not proven_org or not isinstance(proven_user, str) or not proven_user:
+            return
+        inserted = await memberships.insert_if_absent(_membership_id(proven_org, proven_user), {
+            "doc_type": ORG_MEMBERSHIP_DOC_TYPE, "org_id": proven_org, "user_id": proven_user, "state": "joined",
+        })
+        restored_count += int(inserted)
+
+    event_filters: dict[str, Any] = {
+        "event": ORG_JOINED_EVENT, "_append_receipt": {"$exists": False},
+        "props.org_id": org_id if org_id is not None else {"$exists": True},
+    }
+    account_filters: dict[str, Any] = {"org_joined_at": {"$exists": True}}
+    if user_id is not None:
+        event_filters["user_id"] = user_id
+        account_filters["_id"] = f"user:{user_id}"
+
+    # The historical server emitted this event after saving the account.
+    async for event in mongo_store.collection("research_events").iter_documents(event_filters):
+        props = event.get("props")
+        if isinstance(props, dict):
+            await restore(props.get("org_id"), event.get("user_id"))
+
+    users = mongo_store.collection("users")
+    async for account in users.iter_documents(account_filters):
+        account_id = account.get("id")
+        joined_at = account.get("org_joined_at")
+        if not account_id or account["_id"] != f"user:{account_id}" or joined_at == account.get("org_role_assigned_at"):
+            continue
+        try:
+            if datetime.fromisoformat(joined_at).utcoffset() is None:
+                continue
+        except (ValueError, TypeError):
+            continue
+
+        proven_org = account.get("org_id") if account.get("org_role") == "member" else None
+        if not proven_org:
+            # A later role assignment can replace the profile's institution.
+            consent = await users.find_one({"_id": _consent_key(account_id)})
+            if consent and consent.get("accepted_at") == joined_at:
+                proven_org = consent.get("org_id")
+        if org_id is None or org_id == proven_org:
+            await restore(proven_org, account_id)
+    if restored_count:
+        logger.info("Restored %d institution memberships from historical evidence", restored_count)
+
+
 async def _get_membership(org_id: str, user_id: str) -> dict[str, Any] | None:
     return await mongo_store.collection("system_indexes").find_one({"_id": _membership_id(org_id, user_id)})
 
@@ -118,7 +170,10 @@ async def join_org_membership(
     if membership is None:
         if await redis.sismember(_legacy_members_key(org_id), user_id):
             raise HTTPException(status_code=400, detail="您已加入该机构")
+        await restore_legacy_org_memberships(user_id, org_id=org_id)
+        membership = await _get_membership(org_id, user_id)
 
+    if membership is None:
         user = await get_durable_json(redis, f"user:{user_id}")
         if user is None:
             raise HTTPException(status_code=404, detail="用户不存在")
