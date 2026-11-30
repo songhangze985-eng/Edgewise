@@ -1,13 +1,13 @@
-"""Storage roles for keys sharing the Redis account namespace."""
+"""Key layout shared by service storage and migration."""
 
+EXPERIENCE_KEY_PREFIX = "experience:"
 USER_ASSESSMENTS_SUFFIX = ":assessments"
-USER_EXPERIENCES_SUFFIX = ":experiences"
 USER_REVISION_STATS_SUFFIX = ":revision_stats"
 USER_SCHEDULE_SUFFIX = ":schedule"
 
 _REDIS_ONLY_USER_SUFFIXES = (
     USER_ASSESSMENTS_SUFFIX,
-    USER_EXPERIENCES_SUFFIX,
+    ":experiences",  # Historical author membership set.
     USER_REVISION_STATS_SUFFIX,
     USER_SCHEDULE_SUFFIX,
 )

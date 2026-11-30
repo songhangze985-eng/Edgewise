@@ -124,13 +124,13 @@ def review_ugc_submission(submission: dict[str, Any]) -> dict[str, Any]:
 
 async def _fetch_pending_from_redis() -> tuple[list[dict[str, Any]], str]:
     from redis.asyncio import Redis
-    from app.services.experience_service import list_pending_experiences
+    from app.services.experience_service import list_redis_pending_experiences
 
     redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
     client = Redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=1.5)
     try:
         await client.ping()
-        rows = await list_pending_experiences(client, limit=25)
+        rows = await list_redis_pending_experiences(client, limit=25)
         return rows, "redis_live"
     finally:
         await client.aclose()

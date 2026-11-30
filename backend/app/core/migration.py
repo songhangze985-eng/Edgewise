@@ -21,7 +21,7 @@ from redis.asyncio import Redis
 
 from app.core.mongo_client import MongoDocumentStore, close_mongo, init_mongo, mongo_store
 from app.core.redis_client import NULL_SENTINEL, close_redis, init_redis
-from app.core.storage_keys import is_redis_only_user_key, is_user_mongo_index_key
+from app.core.storage_keys import EXPERIENCE_KEY_PREFIX, is_redis_only_user_key, is_user_mongo_index_key
 from app.research.events import research_event_document
 from app.research.keys import (
     consent_cycle_user_id, survey_answers_key, survey_transient_doc_key, survey_transient_redis_parts,
@@ -47,7 +47,7 @@ _JSON_DOC_PREFIXES = (
     "lgd_report:",
     "resume:",
     "assessment:",
-    "experience:",
+    EXPERIENCE_KEY_PREFIX,
     "series:",
     "org:",
     "research:posttest:",

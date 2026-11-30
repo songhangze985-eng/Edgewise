@@ -125,6 +125,8 @@ def _matches_filter(doc: dict[str, Any], filter_dict: dict[str, Any] | None) -> 
                 return False
             if "$lte" in v and (doc_val is None or doc_val > v["$lte"]):
                 return False
+            if "$lt" in v and (doc_val is None or doc_val >= v["$lt"]):
+                return False
         else:
             if current != v:
                 return False
@@ -182,14 +184,19 @@ class LocalMongoCollection:
         filter_dict: dict[str, Any] | None = None,
         *,
         limit: int = 1000,
+        sort: tuple[tuple[str, int], ...] = (),
     ) -> list[dict[str, Any]]:
         with self._lock:
             results: list[dict[str, Any]] = []
             for doc in self._docs.values():
                 if _matches_filter(doc, filter_dict):
                     results.append(copy.deepcopy(doc))
-                    if len(results) >= limit:
+                    if not sort and len(results) >= limit:
                         break
+            if sort:
+                for field, direction in reversed(sort):
+                    results.sort(key=lambda doc: (doc.get(field) is not None, doc.get(field)), reverse=direction < 0)
+                return results[:limit]
             return results
 
     async def iter_documents(self, filters: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
@@ -303,8 +310,12 @@ class MotorCollectionAdapter:
         filter_dict: dict[str, Any] | None = None,
         *,
         limit: int = 1000,
+        sort: tuple[tuple[str, int], ...] = (),
     ) -> list[dict[str, Any]]:
-        cursor = self._col.find(filter_dict or {}).limit(limit)
+        cursor = self._col.find(filter_dict or {})
+        if sort:
+            cursor = cursor.sort(list(sort))
+        cursor = cursor.limit(limit)
         return await cursor.to_list(length=limit)
 
     async def iter_documents(self, filters: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
@@ -556,6 +567,14 @@ class MongoDocumentStore:
             await db.resumes_jobs.create_index(
                 [("invite_code", 1)], name="org_directory_by_invite_code",
                 partialFilterExpression={"invite_code": {"$exists": True}},
+            )
+            await db.resumes_jobs.create_index(
+                [("status", 1), ("created_at", -1), ("_id", -1)], name="experience_review_order",
+                partialFilterExpression={"status": "pending"},
+            )
+            await db.resumes_jobs.create_index(
+                [("status", 1), ("approved_at", -1), ("_id", -1)], name="experience_public_order",
+                partialFilterExpression={"status": "approved"},
             )
             await db.system_indexes.create_index(
                 [("org_id", 1), ("workshop_id", 1), ("user_id", 1)], name="org_workshop_completions",

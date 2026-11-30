@@ -88,7 +88,7 @@ flowchart TD
   - 读取盲评待处理集合的当前数量；它不代表双评完成率或评分者一致性。
 
 ### 4. 面经与题库 UGC 内容初审流水线 (`scripts/autoloop/ugc-reviewer.py`)
-- **功能**：连接在线 Redis `experiences:pending` 待审队列（支持离线基线回退），对社区用户上传的面经与题目进行全自动治理。
+- 独立脚本继续连接 Redis `experiences:pending` 待审投影，并支持离线样例回退。应用端的公开和待审列表使用持久面经记录。
 - **治理项**：
   - 隐私脱敏：调用 `experience_sanitize` 自动检测并脱敏手机号、邮箱、身份证与微信等私人联系方式。
   - STAR 完整度评分：结构化评估情境（Situation）、任务（Task）、行动（Action）、结果（Result）要素完整率。

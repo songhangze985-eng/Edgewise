@@ -41,10 +41,8 @@ async def list_experiences(
     company: str | None = Query(default=None, max_length=120),
     role: str | None = Query(default=None, max_length=120),
     stage: str | None = Query(default=None, max_length=80),
-    redis: Redis = Depends(get_redis),
 ) -> list[ExperienceView]:
     rows = await experience_service.list_approved_experiences(
-        redis,
         company=company,
         role=role,
         stage=stage,
@@ -55,9 +53,8 @@ async def list_experiences(
 @router.get("/review-queue", response_model=list[ExperienceView])
 async def list_experience_review_queue(
     _admin: UserInDB = Depends(get_current_admin),
-    redis: Redis = Depends(get_redis),
 ) -> list[ExperienceView]:
-    rows = await experience_service.list_pending_experiences(redis)
+    rows = await experience_service.list_pending_experiences()
     return [ExperienceView(**row) for row in rows]
 
 

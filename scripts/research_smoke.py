@@ -56,6 +56,51 @@ async def check_assessment_concurrency(port, token):
     print("PASS: assessment retained concurrent answers and scored both in the report")
 
 
+async def check_experience_publication(port, token, admin_token, env):
+    from redis.asyncio import Redis
+
+    prefix = "/api/v1/experiences"
+    submitted = request(port, prefix, {
+        "company": "面经存储验证公司", "role": "产品经理", "stage": "一面", "date_month": "2026-01",
+        "questions": ["团队如何验证产品优先级？"],
+    }, token)
+    experience_id = submitted["id"]
+    reviewer = Path(__file__).resolve().parent / "autoloop" / "ugc-reviewer.py"
+    cli = await asyncio.to_thread(
+        subprocess.run, [python, str(reviewer), "--json"], env=env, capture_output=True, text=True, check=True,
+    )
+    audit = json.loads(cli.stdout)
+    assert audit["data_source"] == "redis_live"
+    assert {row["experience_id"] for row in audit["batch_reviews"]} == {experience_id}
+
+    async with Redis.from_url(env["REDIS_URL"], decode_responses=True) as redis:
+        await redis.delete("experiences:pending", f"experience:{experience_id}")
+        queue = request(port, prefix + "/review-queue", token=admin_token)
+        assert [row["id"] for row in queue] == [experience_id]
+        try:
+            request(port, f"{prefix}/{experience_id}")
+            raise AssertionError("Pending experience was public")
+        except HTTPError as exc:
+            assert exc.code == 404
+
+        async def approve():
+            try:
+                row = await asyncio.to_thread(
+                    request, port, f"{prefix}/{experience_id}/review", {"decision": "approved"}, admin_token,
+                )
+                assert row["status"] == "approved"
+                return 200
+            except HTTPError as exc:
+                return exc.code
+
+        assert sorted(await asyncio.gather(approve(), approve())) == [200, 409]
+        await redis.delete("experiences:approved", f"experience:{experience_id}")
+        assert request(port, prefix + "/review-queue", token=admin_token) == []
+        [public] = request(port, prefix)
+        assert public["id"] == experience_id and public["author_id"] is None
+    print("PASS: experience HTTP queues survived Redis index loss, concurrent review had one winner, and the CLI read its queue")
+
+
 async def check_coding_concurrency(port):
     auth_path = "/api/v1/auth"
     credentials = {"email": "coding-smoke@example.test", "password": "Testing123!"}
@@ -1800,6 +1845,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
         admin_id = admin["user"]["id"]
         request(api_port, base + "/research/consent", {"accepted": True}, admin_token)
         if mongo_uri:
+            asyncio.run(check_experience_publication(api_port, token, admin_token, env))
             asyncio.run(check_referral_and_membership(
                 api_port, admin_token, [admin["user"]["invite_code"], login["user"]["invite_code"]],
             ))
