@@ -11,7 +11,7 @@ from redis.asyncio import Redis
 
 from app.core.mongo_client import mongo_store
 from app.research import pipeline
-from app.research.derive import REPLAYABLE_DERIVATION_EVENTS, counter_derivation_is_saved
+from app.research.derive import REPLAYABLE_DERIVATION_EVENTS
 from app.research.events import (
     CONSENT_TRANSITION_EVENTS,
     INSTITUTIONAL_EVENTS,
@@ -55,8 +55,7 @@ async def deliver_research_event(
     saved_append = None
     resume_survey = False
     replaying_survey = False
-    verify_derivation = False
-    counter_saved = False
+    repeat_derivation = False
     stream_receipt = None
     receipt_key = None
     retrying_append = False
@@ -109,8 +108,10 @@ async def deliver_research_event(
                         entry_id, receipt["event_timestamp"], receipt.get("event_consent_cycle"),
                     )
                 resume_survey = receipt["phase"] == "derived"
-                verify_derivation = receipt["phase"] == "dispatching"
-                counter_saved = receipt.get("counter_saved") is True
+                if receipt["phase"] == "dispatching":
+                    if event_name not in REPLAYABLE_DERIVATION_EVENTS:
+                        return unconfirmed
+                    repeat_derivation = True
             else:
                 return unconfirmed
         if receipt.get("phase") == "awaiting_stream":
@@ -156,18 +157,6 @@ async def deliver_research_event(
                 saved_append.timestamp, saved_append.consent_cycle, append_receipt=receipt_key,
             )
         if entry_id and dispatch:
-            repeat_derivation = verify_derivation and event_name in REPLAYABLE_DERIVATION_EVENTS
-            if verify_derivation and not repeat_derivation:
-                if not counter_saved and not await counter_derivation_is_saved(redis, user_id, event_name, entry_id):
-                    return unconfirmed
-                checkpoint = await receipts.update_one(
-                    {"_id": receipt_id, "status": "processing", "phase": "dispatching"},
-                    {"$set": {"phase": "derived"}},
-                    upsert=False,
-                )
-                if not checkpoint["matched_count"]:
-                    return unconfirmed
-                resume_survey = True
             if receipt_id and needs_storage_checkpoint:
                 await receipts.update_one(
                     {"_id": receipt_id, "phase": "stream_appended"},

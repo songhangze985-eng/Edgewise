@@ -513,6 +513,54 @@ async def check_feedback_survey_confirmation(redis):
     print("PASS: feedback receipt resumed after confirmation loss without repeating the survey count")
 
 
+async def check_probe_counter_recovery(redis):
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.research.auto_fields import get_auto_fields
+    from app.services.research_survey_service import ingest_events
+
+    user = SimpleNamespace(id="probe-counter-smoke")
+    await set_json(redis, f"user:{user.id}", {"id": user.id, "research_consent": {"accepted": True}})
+    first = {"event": "revision.probe_answered", "props": {"_client_event_id": "first-probe-smoke"}}
+    second = {"event": "interview.followup.answer", "props": {"_client_event_id": "second-probe-smoke"}}
+    counters = mongo_store.collection("surveys")
+    write_counter = counters.update_one
+    receipts = mongo_store.collection("system_indexes")
+    write_receipt = receipts.update_one
+
+    async def lose_increment(query, update, **kwargs):
+        if "fields.variant_followups_done" in update.get("$set", {}):
+            raise OSError("counter write interrupted")
+        return await write_counter(query, update, **kwargs)
+
+    async def lose_checkpoint(query, update, **kwargs):
+        if query.get("phase") == "dispatching" and update.get("$set") == {"phase": "derived"}:
+            raise OSError("derivation checkpoint interrupted")
+        return await write_receipt(query, update, **kwargs)
+
+    with patch.object(counters, "update_one", side_effect=lose_increment):
+        _, _, outcomes = await ingest_events(redis, user, [first])
+    assert outcomes[0]["status"] == "retry"
+    assert "variant_followups_done" not in await get_auto_fields(redis, user.id)
+    with patch.object(receipts, "update_one", side_effect=lose_checkpoint):
+        _, _, outcomes = await ingest_events(redis, user, [first])
+    assert outcomes[0]["status"] == "retry"
+    assert (await get_auto_fields(redis, user.id))["variant_followups_done"] == 1
+
+    _, _, outcomes = await ingest_events(redis, user, [second])
+    assert outcomes[0]["status"] == "accepted"
+    queued = await asyncio.gather(*(ingest_events(redis, user, [first]) for _ in range(2)))
+    assert sum(result[2][0]["status"] == "accepted" for result in queued) == 1
+    _, _, outcomes = await ingest_events(redis, user, [first])
+    assert outcomes[0]["status"] == "duplicate"
+    auto = await get_auto_fields(redis, user.id)
+    assert (auto["variant_followups_done"], auto["F2d"]) == (2, 2)
+    stream = await redis.xrange(f"research:event:{user.id}")
+    assert [row["event"] for _, row in stream] == [first["event"], second["event"]]
+    assert await mongo_store.collection("research_events").count_documents({"user_id": user.id}) == 2
+    print("PASS: probe counter resumed before and after MongoDB commits without duplicating either event")
+
+
 async def check_expired_event_append(redis):
     from app.core.migration import migrate_redis_to_mongo
     from app.core.mongo_client import mongo_store
@@ -2197,6 +2245,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     await check_coding_event_recovery(client)
                     await check_scoring_event_recovery(client)
                     await check_feedback_survey_confirmation(client)
+                    await check_probe_counter_recovery(client)
                     await check_expired_event_append(client)
                     await check_consent_event_recovery(client)
                     await check_survey_cycle_withdrawal(client)

@@ -82,9 +82,11 @@ async def set_auto_fields(
 
 async def increment_auto_counter(
     redis: Redis, user_id: str, field: str, source_event_id: str | None, *,
-    aliases: tuple[str, ...] = (), receipt_id: str | None = None,
+    aliases: tuple[str, ...] = (), receipt_id: str | None = None, consent: dict[str, Any] | None = None,
 ) -> None:
-    storage_id = await _auto_storage_id(redis, user_id)
+    storage_id = (
+        await _auto_storage_id(redis, user_id) if consent is None else _storage_id_for_consent(user_id, consent)
+    )
     key, meta_key = auto_hash_key(storage_id), auto_meta_key(storage_id)
     collection = mongo_store.collection("surveys")
     path = f"fields.{field}"
@@ -97,6 +99,9 @@ async def increment_auto_counter(
             })
             continue
         fields = doc.get("fields") or {}
+        previous = (doc.get("_counter_receipts") or {}).get(field)
+        if receipt_id and await _counter_already_applied(doc, names, previous, receipt_id, source_event_id):
+            return
         if field in fields:
             baseline = fields[field]
             expected = baseline
@@ -104,7 +109,6 @@ async def increment_auto_counter(
             raw = await redis.hget(key, field)
             baseline = json.loads(raw) if raw else 0
             expected = {"$exists": False}
-        previous = (doc.get("_counter_receipts") or {}).get(field)
         if previous:
             await preserve_counter_receipt(previous, phase="dispatching")
         count = int(baseline or 0) + 1
@@ -160,13 +164,29 @@ async def get_auto_snapshot(redis: Redis, user_id: str) -> tuple[dict[str, Any],
     return auto, meta
 
 
-async def counter_fields_match_event(redis: Redis, user_id: str, names: tuple[str, ...], event_id: str) -> bool:
-    key = auto_hash_key(await _auto_storage_id(redis, user_id))
-    doc = await mongo_store.find_by_cache_key(key) or {}
-    fields = doc.get("fields") or {}
-    metadata = doc.get("metadata") or {}
-    count = fields.get(names[0])
-    return type(count) is int and all(
-        fields.get(name) == count and (metadata.get(name) or {}).get("source_event_id") == event_id
-        for name in names
+async def _counter_already_applied(
+    doc: dict[str, Any], names: tuple[str, ...], previous: dict[str, Any] | None,
+    receipt_id: str, event_id: str | None,
+) -> bool:
+    if previous == {"receipt_id": receipt_id, "event_id": event_id}:
+        return True
+    if previous is None and event_id is not None:
+        # Older counters may have provenance without the current receipt marker.
+        fields = doc.get("fields") or {}
+        metadata = doc.get("metadata") or {}
+        count = fields.get(names[0])
+        if type(count) is int and all(
+            fields.get(name) == count and (metadata.get(name) or {}).get("source_event_id") == event_id
+            for name in names
+        ):
+            return True
+    # Read the receipt after the counter snapshot. A newer increment saves the displaced receipt
+    # before replacing the counter evidence. A write racing this snapshot fails the counter CAS.
+    receipt = await mongo_store.collection("system_indexes").find_one({
+        "_id": receipt_id, "doc_type": "research_event_receipt", "event_id": event_id,
+    }) or {}
+    return (
+        receipt.get("counter_saved") is True
+        or receipt.get("phase") in ("derived", "triggering_survey")
+        or receipt.get("status") == "accepted"
     )

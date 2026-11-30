@@ -655,9 +655,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored["user_id"], user.id)
         self.assertIs(restored["fields"]["agent_used"], True)
 
-    async def test_recoverable_counters_write_the_fields_checked_by_replay(self):
-        from app.research.derive import counter_derivation_is_saved
-
+    async def test_recoverable_counters_write_values_and_source_for_each_alias(self):
         for event, props, fields in [
             ("nav.change", {"reselect": True}, ("entry_reselect_count", "C3-auto")),
             ("agent.message.user", {"before_first_practice": True}, ("agent_repeat_explain",)),
@@ -673,9 +671,10 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 before = await get_auto_fields(self.redis, "u1")
                 await derive_event_fields(self.redis, "u1", event, props, event_id=event)
                 after = await get_auto_fields(self.redis, "u1")
+                metadata = await get_auto_metadata(self.redis, "u1")
                 for field in fields:
                     self.assertEqual(after[field], before.get(field, 0) + 1)
-                self.assertTrue(await counter_derivation_is_saved(self.redis, "u1", event, event))
+                    self.assertEqual(metadata[field]["source_event_id"], event)
 
     async def test_new_activation_dispatches_referral_and_records_one_reward(self):
         consent = {"accepted": True}
@@ -1386,7 +1385,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await get_auto_fields(self.redis, "u1"))["entry_reselect_count"], 1)
         self.assertEqual(sum(row["event"] == "nav.change" for _, row in self.redis.streams["research:event:u1"]), 1)
 
-    async def test_retry_recognizes_saved_counter_before_derivation_checkpoint(self):
+    async def test_retry_recognizes_legacy_counter_source_before_derivation_checkpoint(self):
         user = SimpleNamespace(id="u1")
         item = {"event": "nav.change", "props": {"reselect": True, "_client_event_id": "counter-checkpoint"}}
         receipts = mongo_store.collection("system_indexes")
@@ -1402,6 +1401,9 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 _, _, outcomes = await ingest_events(self.redis, user, [item])
             self.assertEqual(outcomes[0]["status"], "retry")
             trigger.assert_not_awaited()
+            await mongo_store.collection("surveys").update_one(
+                {"_id": auto_hash_key(user.id)}, {"$unset": {"_counter_receipts": ""}}, upsert=False,
+            )
             results = await asyncio.gather(
                 ingest_events(self.redis, user, [item]),
                 ingest_events(self.redis, user, [item]),
@@ -1412,15 +1414,81 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(auto["entry_reselect_count"], 1)
         self.assertEqual(auto["C3-auto"], 1)
 
+    async def test_probe_counter_resumes_before_write_and_after_later_event_replaces_its_evidence(self):
+        user = SimpleNamespace(id="u1")
+        first = {"event": "revision.probe_answered", "props": {"_client_event_id": "first-probe"}}
+        second = {"event": "interview.followup.answer", "props": {"_client_event_id": "second-probe"}}
+        records = mongo_store.collection("surveys")
+        write_counter = records.update_one
+
+        async def interrupt_increment(query, update, **kwargs):
+            if "fields.variant_followups_done" in update.get("$set", {}):
+                raise OSError("injected failure before committing counter")
+            return await write_counter(query, update, **kwargs)
+
+        with patch.object(records, "update_one", side_effect=interrupt_increment):
+            _, _, outcomes = await ingest_events(self.redis, user, [first])
+        self.assertEqual(outcomes[0]["status"], "retry")
+        self.assertNotIn("variant_followups_done", await get_auto_fields(self.redis, user.id))
+
+        receipts = mongo_store.collection("system_indexes")
+        write_receipt = receipts.update_one
+
+        async def interrupt_checkpoint(query, update, **kwargs):
+            if query.get("phase") == "dispatching" and update.get("$set") == {"phase": "derived"}:
+                raise OSError("injected failure after committing counter")
+            return await write_receipt(query, update, **kwargs)
+
+        with patch.object(receipts, "update_one", side_effect=interrupt_checkpoint):
+            _, _, outcomes = await ingest_events(self.redis, user, [first])
+        self.assertEqual(outcomes[0]["status"], "retry")
+        self.assertEqual((await get_auto_fields(self.redis, user.id))["variant_followups_done"], 1)
+
+        _, _, outcomes = await ingest_events(self.redis, user, [second])
+        self.assertEqual(outcomes[0]["status"], "accepted")
+        results = await asyncio.gather(*(ingest_events(self.redis, user, [first]) for _ in range(2)))
+        self.assertEqual(sum(result[2][0]["status"] == "accepted" for result in results), 1)
+        auto = await get_auto_fields(self.redis, user.id)
+        self.assertEqual((auto["variant_followups_done"], auto["F2d"]), (2, 2))
+        stream = await read_event_stream(self.redis, user.id)
+        self.assertEqual([row["event"] for row in stream], [first["event"], second["event"]])
+
+    async def test_recoverable_counter_stays_in_admitted_cycle_during_reconsent(self):
+        consent = {"accepted": True, "accepted_at": "2026-01-01T00:00:00+00:00"}
+        await set_json(self.redis, "user:u1", {"id": "u1", "research_consent": consent})
+        new_consent = {"accepted": True, "accepted_at": "2026-02-01T00:00:00+00:00", "had_declined": True}
+
+        async def renew_consent_before_derivation(*args, **kwargs):
+            await set_json(self.redis, "user:u1", {"id": "u1", "research_consent": new_consent})
+            return await derive_event_fields(*args, **kwargs)
+
+        item = {"event": "nav.change", "props": {"reselect": True, "_client_event_id": "old-cycle"}}
+        with patch("app.research.pipeline.derive_event_fields", side_effect=renew_consent_before_derivation):
+            _, _, outcomes = await ingest_events(self.redis, SimpleNamespace(id="u1"), [item])
+        self.assertEqual(outcomes[0]["status"], "accepted")
+        old_scope = await mongo_store.find_by_cache_key(auto_hash_key("u1"))
+        self.assertEqual(old_scope["fields"]["entry_reselect_count"], 1)
+        self.assertNotIn("entry_reselect_count", await get_auto_fields(self.redis, "u1"))
+
+    async def test_counter_event_that_fails_its_predicate_can_complete_replay(self):
+        item = {"event": "nav.change", "props": {"reselect": False, "_client_event_id": "not-a-reselect"}}
+        user = SimpleNamespace(id="u1")
+        with patch("app.research.pipeline.derive_event_fields", side_effect=OSError("derivation interrupted")):
+            _, _, outcomes = await ingest_events(self.redis, user, [item])
+        self.assertEqual(outcomes[0]["status"], "retry")
+        _, _, outcomes = await ingest_events(self.redis, user, [item])
+        self.assertEqual(outcomes[0]["status"], "accepted")
+        self.assertNotIn("entry_reselect_count", await get_auto_fields(self.redis, user.id))
+
     async def test_interrupted_event_stays_unconfirmed_and_batch_continues(self):
-        item = {"event": "nav.change", "props": {"reselect": True, "_client_event_id": "interrupted"}}
+        item = {"event": "task.started", "props": {"slug": "task", "_client_event_id": "interrupted"}}
         user = SimpleNamespace(id="u1")
         with patch("app.research.pipeline.on_research_event", AsyncMock(side_effect=OSError("injected failure"))):
             _, _, outcomes = await ingest_events(self.redis, user, [item])
         self.assertEqual(outcomes[0]["status"], "retry")
         _, _, outcomes = await ingest_events(self.redis, user, [item, {"event": "feedback.view"}])
         self.assertEqual([row["status"] for row in outcomes], ["retry", "accepted"])
-        self.assertEqual(sum(row["event"] == "nav.change" for _, row in self.redis.streams["research:event:u1"]), 1)
+        self.assertEqual(sum(row["event"] == "task.started" for _, row in self.redis.streams["research:event:u1"]), 1)
 
     async def test_session_events_do_not_cross_consent_cycles(self):
         cycle = "2026-01-02T00:00:00+00:00"

@@ -70,6 +70,7 @@ async def on_research_event(
         if not skip_derivation:
             newly_qualified = await derive_event_fields(
                 redis, user_id, event, props, event_id=event_id, receipt_id=receipt_id, occurred_at=occurred_at,
+                consent=(user_data or {}).get("research_consent"),
             )
             if newly_qualified:
                 await _record_referral_activation(redis, user_id, event_id=event_id)

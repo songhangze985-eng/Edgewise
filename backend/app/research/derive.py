@@ -11,7 +11,6 @@ from app.core.redis_client import get_durable_json, get_json
 from app.research.keys import RULE_VERSION
 from app.research.experiment_config import session_counts_toward_activation
 from app.research.auto_fields import (
-    counter_fields_match_event,
     get_auto_fields,
     get_auto_snapshot,
     get_auto_value_raw,
@@ -32,9 +31,6 @@ from app.research.events import (
 )
 from app.research.referral_binding import read_referral_binding
 
-# These events only set fixed consent fields, or have no derived fields.
-REPLAYABLE_DERIVATION_EVENTS = CONSENT_TRANSITION_EVENTS | {POSTTEST_OPEN_EVENT, REFERRAL_BOUND_EVENT}
-
 POSITION_TO_ROLE = {
     "技术": "技术",
     "工程": "技术",
@@ -47,8 +43,8 @@ POSITION_TO_ROLE = {
 }
 
 
-# These events have one counter update and no other derivation side effects.
-_RECOVERABLE_COUNTER_FIELDS = {
+# These events have one receipt-aware counter update and no other derivation side effects.
+_EVENT_COUNTER_FIELDS = {
     "nav.change": ("entry_reselect_count", "C3-auto"),
     "agent.message.user": ("agent_repeat_explain",),
     "interview.followup.answer": ("variant_followups_done", "F2d"),
@@ -60,12 +56,9 @@ _RECOVERABLE_COUNTER_FIELDS = {
     "stt.error": ("H-tech", "tech_error_count"),
 }
 
-
-async def counter_derivation_is_saved(redis: Redis, user_id: str, event: str, event_id: str) -> bool:
-    names = _RECOVERABLE_COUNTER_FIELDS.get(event)
-    if not names:
-        return False
-    return await counter_fields_match_event(redis, user_id, names, event_id)
+REPLAYABLE_DERIVATION_EVENTS = CONSENT_TRANSITION_EVENTS | {
+    POSTTEST_OPEN_EVENT, REFERRAL_BOUND_EVENT, *_EVENT_COUNTER_FIELDS,
+}
 
 
 def _parse_ts(ts: str | None) -> datetime | None:
@@ -197,6 +190,7 @@ async def derive_event_fields(
     event_id: str | None = None,
     receipt_id: str | None = None,
     occurred_at: str | None = None,
+    consent: dict[str, Any] | None = None,
 ) -> bool:
     """Apply event fields and report a new qualified activation to the dispatcher."""
     if event in CONSENT_TRANSITION_EVENTS:
@@ -215,8 +209,7 @@ async def derive_event_fields(
         await set_auto_fields(redis, user_id, fields, source_event_id=event_id, consent=consent)
         return False
 
-    user_data = await get_json(redis, f"user:{user_id}") or {}
-    counter = _RECOVERABLE_COUNTER_FIELDS.get(event)
+    counter = _EVENT_COUNTER_FIELDS.get(event)
     if counter:
         if event == "nav.change" and props.get("reselect") is not True:
             return False
@@ -224,9 +217,12 @@ async def derive_event_fields(
             return False
         if event in ("interview.followup.answer", "revision.probe_answered") and props.get("assigned"):
             return False
-        await increment_auto_counter(redis, user_id, counter[0], event_id, aliases=counter[1:], receipt_id=receipt_id)
+        await increment_auto_counter(
+            redis, user_id, counter[0], event_id, aliases=counter[1:], receipt_id=receipt_id, consent=consent,
+        )
         return False
 
+    user_data = await get_json(redis, f"user:{user_id}") or {}
     if event == "task_page.viewed":
         slug = props.get("slug") or props.get("task_id")
         if slug:
