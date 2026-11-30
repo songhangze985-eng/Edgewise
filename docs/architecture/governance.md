@@ -18,6 +18,7 @@
 | 机构工作坊 | services/org_workshops | 已保存的工作坊文档提供目录。每对工作坊和成员使用一份完成记录，个人视图、机构汇总和事件恢复复用这份状态。 |
 | 机构手动分享 | services/org_mentor_shares、services/org_activity_events | 手动授权由机构、账号和场次共同确定。个人视图与导师列表复用定向授权，分享与工作坊共用事件回执及恢复入口。 |
 | 社区面经 | services/experience_service | 持久文档提供详情、公开列表和管理员待审列表。审核通过版本化写入确认，独立 Autoloop 读取 Redis 待审投影。 |
+| 面试日程 | services/schedule_service、core/schedule_store | 持久文档保存归属、日程内容和排序时间，历史 Redis 哈希可单向导入。版本校验协调编辑和删除。 |
 | 存储与可观测性 | core/mongo_client、redis_client、index_store、storage_keys、rate_limiter | Mongo 文档、Redis 缓存/索引/计数及本地 JSON 恢复各有语义。账号命名空间的键归属由 storage_keys 定义，缓存遥测归 redis_client。 |
 | 配置与构建 | app/config.py、vite.config.js、src/config、content/tasks | 环境变量由后端设置与构建入口读取。静态任务由 scripts/build-tasks.mjs 生成。 |
 | 验证与运维 | package.json、scripts/run_backend_tests.py、.github/workflows/autoloop-ci.yml | Node 单测、分层 E2E、隔离临时目录中的 Python unittest、Autoloop 检查。 |
@@ -46,6 +47,7 @@
 | 历史邀请码冲突 | 重复邀请码有可验证的历史 Redis 映射时沿用原机构。映射缺失时返回无效邀请码，冲突记录保留供确认后重发。 |
 | 结构化面试追问 | 现有页面请求缺少题目索引，结构化题型也不在服务端开放题型内。待确认结构化追问应复用通用追问还是使用独立规则。 |
 | 研究复合资格 | E1、E2、E7 当前按通用 agent 前缀解释。修改会影响投放和样本分母，待研究口径确认。 |
+| 职位资料持久化 | 职位内容仍保存在 Redis 哈希，列表依赖账号集合。需核对招聘准备、日程关联和简历生成的真实调用方，再迁移写入与查询。 |
 
 ## 已实施决策与验证
 
@@ -546,3 +548,11 @@ Redis 索引丢失曾让已保存的面经从列表消失，并发审核也能�
 重建所有 Redis 索引仍会使应用查询依赖另一份状态。改为按持久状态查询后，移除了公开索引和作者集合写入。独立 Autoloop 已有只连接 Redis 的部署约定，继续读取待审投影和原格式缓存，其 JSON 输出来源标签保持兼容。
 
 312 项后端测试、76 项前端单测、174 项分层检查和 Autoloop 环境检查通过。真实 MongoDB、Redis 和 Chrome 冒烟验证了 HTTP 审核竞争、索引丢失后保留待审及公开列表，以及原 CLI 从 Redis 取到待审记录。OpenAPI 对照一致。
+
+### 面试日程的持久记录与历史恢复
+
+旧日程把内容放在 Redis 哈希，另用账号有序集合保存顺序。索引丢失时列表为空，修改时间后遇到结果校验错误也可能单独改变排序。现在日程文档同时保存内容、归属和用于排序的 UTC 时间。编辑通过版本校验，校验失败时整次修改不生效。不同偏移的同一时间仍按日程 ID 排序。
+
+兼容入口按历史哈希的编号和归属恢复有效记录，已存在的持久记录继续拥有写入权。重建 Redis 索引会继续保留两处状态，因此应用列表已直接查询持久记录，停止写入旧哈希与索引。删除在一次版本写入中移除内容并留下标记，同步清理旧 Redis 副本，遇到 Redis 故障由下次迁移补清。移除了事件入口始终拒绝的三个日程上报调用。
+
+317 项后端测试、76 项前端单测、174 项分层检查、生产构建和 OpenAPI 对照通过。真实 MongoDB、Redis 和 Chrome 冒烟验证了 HTTP 账号隔离、无索引历史导入、并发修改、删除内容擦除及旧备份重导。测试均在隔离环境运行。

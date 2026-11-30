@@ -34,7 +34,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.config import settings
-from app.core.storage_keys import is_user_mongo_index_key
+from app.core.storage_keys import SCHEDULE_DOC_TYPE, is_user_mongo_index_key
 from app.models.session_records import SESSION_RESEARCH_ACTORS, SESSION_RESEARCH_DELIVERIES
 
 logger = logging.getLogger("edgewise.mongo")
@@ -95,6 +95,17 @@ def _set_nested_path(target: dict[str, Any], dotted_key: str, value: Any) -> Non
             cur[part] = existing
         cur = existing
     cur[parts[-1]] = copy.deepcopy(value)
+
+
+def _unset_nested_path(target: dict[str, Any], dotted_key: str) -> None:
+    parts = dotted_key.split(".")
+    current = target
+    for part in parts[:-1]:
+        child = current.get(part)
+        if not isinstance(child, dict):
+            return
+        current = child
+    current.pop(parts[-1], None)
 
 
 def _matches_filter(doc: dict[str, Any], filter_dict: dict[str, Any] | None) -> bool:
@@ -225,7 +236,7 @@ class LocalMongoCollection:
         upsert: bool = True,
     ) -> dict[str, Any]:
         with self._lock:
-            set_payload = update_doc.get("$set", update_doc)
+            set_payload = update_doc.get("$set", {} if "$unset" in update_doc else update_doc)
             doc_id = (
                 filter_dict.get("_id")
                 or set_payload.get("_id")
@@ -246,6 +257,8 @@ class LocalMongoCollection:
                     _set_nested_path(merged, k, v)
                 else:
                     merged[k] = copy.deepcopy(v)
+            for field in update_doc.get("$unset", {}):
+                _unset_nested_path(merged, field)
             merged["_id"] = doc_id
             merged["_updated_at"] = datetime.now(timezone.utc).isoformat()
             self._docs[doc_id] = merged
@@ -344,10 +357,13 @@ class MotorCollectionAdapter:
         *,
         upsert: bool = True,
     ) -> dict[str, Any]:
-        set_payload = dict(update_doc.get("$set", update_doc))
+        set_payload = dict(update_doc.get("$set", {} if "$unset" in update_doc else update_doc))
         set_payload.pop("_id", None)
         set_payload["_updated_at"] = datetime.now(timezone.utc).isoformat()
-        res = await self._col.update_one(filter_dict, {"$set": set_payload}, upsert=upsert)
+        changes = {"$set": set_payload}
+        if "$unset" in update_doc:
+            changes["$unset"] = update_doc["$unset"]
+        res = await self._col.update_one(filter_dict, changes, upsert=upsert)
         return {
             "matched_count": res.matched_count,
             "modified_count": res.modified_count,
@@ -575,6 +591,10 @@ class MongoDocumentStore:
             await db.resumes_jobs.create_index(
                 [("status", 1), ("approved_at", -1), ("_id", -1)], name="experience_public_order",
                 partialFilterExpression={"status": "approved"},
+            )
+            await db.resumes_jobs.create_index(
+                [("user_id", 1)], name="interview_schedule_owner",
+                partialFilterExpression={"doc_type": SCHEDULE_DOC_TYPE},
             )
             await db.system_indexes.create_index(
                 [("org_id", 1), ("workshop_id", 1), ("user_id", 1)], name="org_workshop_completions",

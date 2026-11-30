@@ -47,6 +47,7 @@ async def update_document(
             if source is None:
                 return None
         record = {field: value for field, value in source.items() if not field.startswith("_")}
+        original_fields = set(record)
         output = change(record)
         if isawaitable(output):
             output = await output
@@ -61,11 +62,15 @@ async def update_document(
             continue
 
         version = stored.get("_document_version", 0)
+        changes: dict[str, Any] = {"$set": {**record, "_document_version": version + 1}}
+        removed = original_fields - record.keys()
+        if removed:
+            changes["$unset"] = dict.fromkeys(removed, "")
         result = await collection.update_one(
             {"_id": document_id,
              "_document_version": stored.get("_document_version", {"$exists": False}),
              "_updated_at": stored.get("_updated_at", {"$exists": False})},
-            {"$set": {**record, "_document_version": version + 1}},
+            changes,
             upsert=False,
         )
         if result["matched_count"]:

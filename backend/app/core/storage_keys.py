@@ -1,6 +1,8 @@
 """Key layout shared by service storage and migration."""
 
 EXPERIENCE_KEY_PREFIX = "experience:"
+SCHEDULE_KEY_PREFIX = "schedule:"
+SCHEDULE_DOC_TYPE = "schedule"
 USER_ASSESSMENTS_SUFFIX = ":assessments"
 USER_REVISION_STATS_SUFFIX = ":revision_stats"
 USER_SCHEDULE_SUFFIX = ":schedule"

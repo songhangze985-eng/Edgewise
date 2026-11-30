@@ -101,6 +101,60 @@ async def check_experience_publication(port, token, admin_token, env):
     print("PASS: experience HTTP queues survived Redis index loss, concurrent review had one winner, and the CLI read its queue")
 
 
+async def check_schedule_lifecycle(port, token, user_id, admin_token, env):
+    from motor.motor_asyncio import AsyncIOMotorClient
+    from redis.asyncio import Redis
+
+    prefix = "/api/v1/schedule"
+    migrate = "/api/v1/system/migrate-redis-to-mongo"
+    legacy_id = "schedule-smoke-legacy"
+    redis_key = f"schedule:{legacy_id}"
+    legacy = {
+        "id": legacy_id, "user_id": user_id, "company": "旧日程", "stage": "一面", "job_id": "",
+        "at": "2030-01-01T11:00:00+08:00", "result": "待定", "note": "历史备注",
+        "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+    }
+    created = request(port, prefix, {"company": "新日程", "stage": "二面", "at": "2030-01-01T04:00:00Z"}, token)
+    async with Redis.from_url(env["REDIS_URL"], decode_responses=True) as redis:
+        await redis.hset(redis_key, mapping=legacy)
+        report = request(port, migrate, {}, admin_token)
+        assert report["migration"]["errors"] == 0, report
+        assert [row["id"] for row in request(port, prefix, token=token)] == [legacy_id, created["id"]]
+        assert all(row["id"] != legacy_id for row in request(port, prefix, token=admin_token))
+        try:
+            request(port, f"{prefix}/{legacy_id}", {"note": "其他账号的写入"}, admin_token, method="PATCH")
+            raise AssertionError("Another account updated the schedule")
+        except HTTPError as exc:
+            assert exc.code == 403, exc.code
+
+        await asyncio.gather(
+            asyncio.to_thread(request, port, f"{prefix}/{legacy_id}", {"at": "2030-01-01T05:00:00Z"}, token, method="PATCH"),
+            asyncio.to_thread(request, port, f"{prefix}/{legacy_id}", {"note": "两个并发字段"}, token, method="PATCH"),
+        )
+        [first, second] = request(port, prefix, token=token)
+        assert first["id"] == created["id"]
+        assert (second["id"], second["at"], second["note"]) == (legacy_id, "2030-01-01T05:00:00Z", "两个并发字段")
+
+        delete = Request(f"http://127.0.0.1:{port}{prefix}/{legacy_id}",
+                         headers={"Authorization": f"Bearer {token}"}, method="DELETE")
+        with urlopen(delete, timeout=5) as response:
+            assert response.status == 204
+        mongo = AsyncIOMotorClient(env["MONGODB_URI"])
+        try:
+            stored = await mongo[env["MONGODB_DB_NAME"]].resumes_jobs.find_one({"_id": redis_key})
+            assert {key: value for key, value in stored.items() if not key.startswith("_")} == {"deleted": True}
+        finally:
+            mongo.close()
+        assert not await redis.exists(redis_key)
+        await redis.hset(redis_key, mapping={**legacy, "updated_at": "2099-01-01T00:00:00Z"})
+        await redis.zadd(f"user:{user_id}:schedule", {legacy_id: 1})
+        assert request(port, migrate, {}, admin_token)["migration"]["errors"] == 0
+        assert not await redis.exists(redis_key)
+        assert await redis.zrange(f"user:{user_id}:schedule", 0, -1) == []
+        assert request(port, prefix, token=token) == [created]
+    print("PASS: HTTP schedule imports work without legacy indexes, concurrent edits merge, and deleted hashes stay retired")
+
+
 async def check_coding_concurrency(port):
     auth_path = "/api/v1/auth"
     credentials = {"email": "coding-smoke@example.test", "password": "Testing123!"}
@@ -1846,6 +1900,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
         request(api_port, base + "/research/consent", {"accepted": True}, admin_token)
         if mongo_uri:
             asyncio.run(check_experience_publication(api_port, token, admin_token, env))
+            asyncio.run(check_schedule_lifecycle(api_port, token, login["user"]["id"], admin_token, env))
             asyncio.run(check_referral_and_membership(
                 api_port, admin_token, [admin["user"]["invite_code"], login["user"]["invite_code"]],
             ))

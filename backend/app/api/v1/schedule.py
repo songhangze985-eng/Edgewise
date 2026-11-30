@@ -37,9 +37,8 @@ async def post_schedule(
 @router.get("", response_model=list[ScheduleResponse])
 async def get_schedule_list(
     current_user: UserInDB = Depends(get_current_user),
-    redis: Redis = Depends(get_redis),
 ) -> list[ScheduleResponse]:
-    rows = await schedule_service.list_schedules(redis, current_user.id)
+    rows = await schedule_service.list_schedules(current_user.id)
     return [ScheduleResponse.model_validate(r) for r in rows]
 
 

@@ -9,7 +9,6 @@ import {
 } from '../../api/schedule'
 import { listJobs } from '../../api/jobs'
 import { getErrorMessage } from '../../api/client'
-import { trackResearchEvent } from '../../research/track'
 import { exportScheduleToIcs } from '../../utils/ics'
 import {
   SCHEDULE_RESULTS,
@@ -54,15 +53,6 @@ function ScheduleRow({
   const showRec = !countdown.past && isWithinThreeDays(entry.at)
   const rec = showRec ? recommendPracticeForStage(entry.stage, entry.job_id) : null
 
-  const handleRecClick = () => {
-    if (!rec) return
-    trackResearchEvent('schedule.recommendation_clicked', {
-      schedule_id: entry.id,
-      stage: entry.stage,
-      kind: rec.kind,
-    })
-  }
-
   return (
     <div className={styles.row}>
       <div className={styles.row-main}>
@@ -85,7 +75,7 @@ function ScheduleRow({
           <div className={styles['rec-card']}>
             <div className={styles['rec-title']}>面前建议 · {rec.title}</div>
             <div className={styles['rec-desc']}>{rec.desc}</div>
-            <Link to={rec.to} className={styles['rec-link']} onClick={handleRecClick}>
+            <Link to={rec.to} className={styles['rec-link']}>
               去练习 →
             </Link>
           </div>
@@ -155,14 +145,13 @@ function Schedule() {
         setError('请选择有效的日期与时间')
         return
       }
-      const created = await createSchedule({
+      await createSchedule({
         company: form.company.trim(),
         stage: form.stage,
         at,
         job_id: form.job_id || null,
         note: form.note.trim() || null,
       })
-      trackResearchEvent('schedule.added', { schedule_id: created.id, stage: created.stage })
       setForm(emptyForm())
       setFormOpen(false)
       await load()
@@ -188,7 +177,6 @@ function Schedule() {
     setError('')
     try {
       await updateSchedule(id, { result })
-      trackResearchEvent('schedule.result_set', { schedule_id: id, result })
       setItems((prev) => prev.map((row) => (row.id === id ? { ...row, result } : row)))
     } catch (err) {
       setError(getErrorMessage(err))
