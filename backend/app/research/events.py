@@ -295,6 +295,7 @@ async def append_research_event(
     ts: str | None = None,
     skip_consent_check: bool = False,
     recorded_consent_cycle: str | None = None,
+    require_exact_consent_cycle: bool = False,
     source: str | None = None,
     on_stream_append: Callable[[str, str, str | None], Awaitable[None]] | None = None,
     stream_receipt: tuple[str, int] | None = None,
@@ -312,7 +313,7 @@ async def append_research_event(
             consent_cycle = recorded_consent_cycle
     else:
         key = f"user:{user_id}"
-        if "_consent_accepted_at" in props:
+        if require_exact_consent_cycle or "_consent_accepted_at" in props:
             user_data = await get_durable_json(redis, key)
         else:
             user_data = await get_json(redis, key)
@@ -326,6 +327,8 @@ async def append_research_event(
         else:
             consent = user_data["research_consent"]
             consent_cycle = consent.get("accepted_at")
+            if require_exact_consent_cycle and consent_cycle != recorded_consent_cycle:
+                return None
             if not event_matches_consent_cycle(props, consent):
                 return None
             if not await session_matches_consent_cycle(redis, user_id, props, consent):

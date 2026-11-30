@@ -34,6 +34,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.config import settings
+from app.models.session_records import SESSION_RESEARCH_DELIVERIES
 
 logger = logging.getLogger("edgewise.mongo")
 
@@ -521,6 +522,10 @@ class MongoDocumentStore:
             await client.admin.command("ping")
             db = client[self.db_name]
             await db.research_events.create_index([("user_id", 1), ("event", 1)], name="research_user_event")
+            await db.sessions.create_index(
+                [("user_id", 1)], name="session_research_deliveries",
+                partialFilterExpression={SESSION_RESEARCH_DELIVERIES: {"$exists": True}},
+            )
             await db.research_events.create_index(
                 [("event", 1), ("user_id", 1)], name="research_institution_event",
                 partialFilterExpression={"props.org_id": {"$exists": True}},

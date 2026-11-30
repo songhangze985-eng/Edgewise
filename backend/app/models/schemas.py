@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.models.session_records import session_without_research_deliveries
 
 
 class APIModel(BaseModel):
@@ -495,6 +497,13 @@ class SessionResponse(APIModel):
     code_attempts: list[dict[str, Any]] | None = None
     explain_transcript: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _hide_research_delivery_records(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return session_without_research_deliveries(value)
+        return value
 
 
 class QuestionStar(APIModel):

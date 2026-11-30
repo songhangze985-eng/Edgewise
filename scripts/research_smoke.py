@@ -302,9 +302,10 @@ async def check_followup_event_recovery(redis, root, job_env):
     from app.core.mongo_client import mongo_store
     from app.core.redis_client import set_json
     from app.models.schemas import ResearchFollowupUpdate
+    from app.models.session_records import SESSION_RESEARCH_DELIVERIES
     from app.research import events
     from app.research.auto_fields import get_auto_fields
-    from app.services.research_followup import FOLLOWUP_DELIVERIES, apply_research_followup
+    from app.services.research_followup import apply_research_followup
 
     user = SimpleNamespace(id="followup-retry-smoke", is_admin=False)
     await set_json(redis, f"user:{user.id}", {"id": user.id, "research_consent": {"accepted": True}})
@@ -335,7 +336,7 @@ async def check_followup_event_recovery(redis, root, job_env):
     report = json.loads(job.stdout)
     assert report["source"] == "redis_live" and report["processed_users"] > 0, report
     durable = await mongo_store.find_by_cache_key(f"session:{session_id}")
-    assert all("events" not in delivery for delivery in durable[FOLLOWUP_DELIVERIES].values()), durable
+    assert all("events" not in delivery for delivery in durable[SESSION_RESEARCH_DELIVERIES].values()), durable
     recovered = await apply_research_followup(redis, session_id, user, payload)
     assert recovered["metadata"]["research_path"]["revised"] is True
     stream = await redis.xrange(f"research:event:{user.id}")
@@ -345,6 +346,50 @@ async def check_followup_event_recovery(redis, root, job_env):
     })
     assert persisted == (await get_auto_fields(redis, user.id))["revision_count"] == 1
     print("PASS: daily derive recovered an abandoned follow-up without repeating the stream or derived count")
+
+
+async def check_practice_event_recovery(redis):
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.models.session_records import SESSION_RESEARCH_DELIVERIES
+    from app.research import events
+    from app.services.case_service import handle_case_step_complete
+    from app.services.research_survey_service import run_daily_derive
+    from app.services.session_service import post_negotiation_turn, submit_reverse_qa
+
+    user = SimpleNamespace(id="practice-events-smoke", is_admin=False)
+    session_id = "practice-round-events-smoke"
+    key = f"session:{session_id}"
+    await set_json(redis, f"user:{user.id}", {
+        "id": user.id, "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00+00:00"},
+    })
+    await set_json(redis, key, {
+        "id": session_id, "user_id": user.id, "status": "in_progress",
+        "rounds": [
+            {"type": "case", "questions": [{"case_id": "case_market_size"}]},
+            {"type": "negotiation", "reverse_qa": True,
+             "negotiation": {"initial_offer": 20000, "state": "presented"}},
+        ],
+    })
+    with patch.object(events, "persist_stream_event", side_effect=OSError("practice event storage unavailable")):
+        assert (await handle_case_step_complete(
+            redis, session_id, user, round_index=0, step_id="data", answer="按市场规模估算。",
+        ))["step_id"] == "data"
+        assert (await post_negotiation_turn(
+            redis, session_id, user, round_index=1, message="我可以接受",
+        ))["done"]
+        assert (await submit_reverse_qa(redis, session_id, user, round_index=1, questions=[]))["sample_only"]
+
+    await run_daily_derive(redis, user.id)
+    stream = await redis.xrange(f"research:event:{user.id}")
+    names = [row["event"] for _, row in stream]
+    assert sorted(names) == sorted(["case.step_completed", "negotiation.turn", "negotiation.turns", "reverse_qa.count"])
+    assert names.index("negotiation.turn") < names.index("negotiation.turns")
+    stored = await mongo_store.list_collection_docs("research_events", {"user_id": user.id})
+    assert {row["stream_entry_id"] for row in stored} == {event_id for event_id, _ in stream}
+    saved = await mongo_store.find_by_cache_key(key)
+    assert saved["status"] == "in_progress" and not saved[SESSION_RESEARCH_DELIVERIES]
+    print("PASS: round evidence recovered every event from an in-progress practice without duplicates")
 
 
 async def check_feedback_survey_confirmation(redis):
@@ -2056,6 +2101,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     await check_followup_event_recovery(
                         client, root, {**env, "REDIS_URL": f"redis://127.0.0.1:{redis_port}/1"},
                     )
+                    await check_practice_event_recovery(client)
                     await check_feedback_survey_confirmation(client)
                     await check_expired_event_append(client)
                     await check_consent_event_recovery(client)

@@ -13,6 +13,7 @@ from app.models.schemas import InterviewSessionComplete, InterviewSessionCreate,
 from app.research.pipeline import emit_server_event
 from app.services.practice_completion import mark_practice_completed
 from app.services.session_access import require_accessible_session, update_accessible_session
+from app.services.session_research_delivery import update_practice_with_events
 from app.services.answer_validity import assess_answer
 from app.services.copilot_triage import get_copilot_practice_attribution
 from app.services.interview_config import ROUND_WEIGHTS
@@ -643,48 +644,31 @@ async def post_negotiation_turn(
         if result.get("done") and round_data.get("score") is None and result.get("round_score") is not None:
             round_data["score"] = result["round_score"]
         session["updated_at"] = datetime.now(timezone.utc).isoformat()
-        return negotiation, result, round_data.get("score")
-
-    session, (negotiation, result, round_score) = await update_accessible_session(
-        redis, session_id, current_user, apply,
-    )
-
-    await emit_server_event(
-        redis,
-        session["user_id"],
-        "negotiation.turn",
-        {
-            "session_id": session_id,
+        events = [("negotiation.turn", {
             "round_index": round_index,
             "turn_index": len(negotiation.get("turns") or []) - 1,
             "state": result.get("state"),
             "done": result.get("done"),
-        },
-    )
-    if result.get("done"):
-        await emit_server_event(
-            redis,
-            session["user_id"],
-            "negotiation.turns",
-            {
-                "session_id": session_id,
+        })]
+        if result.get("done"):
+            events.append(("negotiation.turns", {
                 "round_index": round_index,
                 "turn_count": len(negotiation.get("turns") or []),
                 "outcome": result.get("outcome"),
-            },
-        )
+            }))
+        return {
+            "round_index": round_index,
+            "negotiation": negotiation,
+            "hr_reply": result.get("hr_reply"),
+            "state": result.get("state"),
+            "offer": result.get("offer"),
+            "done": result.get("done"),
+            "evaluation": result.get("evaluation"),
+            "round_score": round_data.get("score"),
+            "disclaimer": result.get("disclaimer"),
+        }, events
 
-    return {
-        "round_index": round_index,
-        "negotiation": negotiation,
-        "hr_reply": result.get("hr_reply"),
-        "state": result.get("state"),
-        "offer": result.get("offer"),
-        "done": result.get("done"),
-        "evaluation": result.get("evaluation"),
-        "round_score": round_score,
-        "disclaimer": result.get("disclaimer"),
-    }
+    return await update_practice_with_events(redis, session_id, current_user, apply)
 
 
 async def submit_reverse_qa(
@@ -713,28 +697,18 @@ async def submit_reverse_qa(
 
         round_data["reverse_qa_items"] = items
         session["updated_at"] = datetime.now(timezone.utc).isoformat()
-        return cleaned, items
-
-    session, (cleaned, items) = await update_accessible_session(redis, session_id, current_user, apply)
-
-    await emit_server_event(
-        redis,
-        session["user_id"],
-        "reverse_qa.count",
-        {
-            "session_id": session_id,
+        return {
+            "round_index": round_index,
+            "items": items,
+            "skipped": len(cleaned) == 0,
+            "sample_only": len(cleaned) == 0,
+        }, [("reverse_qa.count", {
             "round_index": round_index,
             "count": len(cleaned),
             "skipped": len(cleaned) == 0,
-        },
-    )
+        })]
 
-    return {
-        "round_index": round_index,
-        "items": items,
-        "skipped": len(cleaned) == 0,
-        "sample_only": len(cleaned) == 0,
-    }
+    return await update_practice_with_events(redis, session_id, current_user, apply)
 
 
 def _apply_interview_completion(session: dict[str, Any], payload: InterviewSessionComplete) -> dict | None:

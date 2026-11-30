@@ -7,7 +7,7 @@ from document_update_fixture import overlap_document_writes
 
 from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.models.schemas import InterviewSessionComplete
-from app.services import case_service, revision_service, session_service
+from app.services import case_service, revision_service, session_research_delivery, session_service
 
 
 class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
@@ -32,6 +32,9 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
         }
         self.redis.get.return_value = json.dumps(self.record)
         await mongo_store.upsert_by_cache_key(self.key, self.record)
+        await mongo_store.upsert_by_cache_key("user:learner", {
+            "id": "learner", "research_consent": {"accepted": True},
+        })
 
     async def test_case_clarification_and_step_both_survive(self):
         def clarify():
@@ -45,12 +48,13 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
                 answer="我按人群规模、渗透率和购买频次计算市场容量。",
             )
 
-        async def check_published(_redis, _user_id, event, props):
-            self.assertEqual(event, "case.step_completed")
+        async def check_published(_redis, _user_id, item, *, receipt_id, dispatch):
+            self.assertEqual(item["event"], "case.step_completed")
             record = await mongo_store.find_by_cache_key(self.key)
-            self.assertEqual(record["rounds"][0]["questions"][0]["case_steps"][-1]["score"], props["score"])
+            self.assertEqual(record["rounds"][0]["questions"][0]["case_steps"][-1]["score"], item["props"]["score"])
+            return {"status": "accepted"}
 
-        with patch.object(case_service, "emit_server_event", side_effect=check_published) as emit:
+        with patch.object(session_research_delivery, "deliver_research_event", side_effect=check_published) as emit:
             clarification = await overlap_document_writes(self.collection, clarify, complete_step)
         self.assertTrue(clarification["matched"])
         record = await mongo_store.find_by_cache_key(self.key)
@@ -67,14 +71,14 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
 
         delayed = "我想请教一下职级和薪酬构成。"
         saved_first = "我希望税前月薪 22000 至 25000 元，参考市场水平。"
-        with patch.object(session_service, "emit_server_event", new_callable=AsyncMock) as emit:
+        with patch.object(session_research_delivery, "deliver_research_event", return_value={"status": "accepted"}) as emit:
             result = await overlap_document_writes(
                 self.collection, lambda: turn(delayed), lambda: turn(saved_first),
             )
         turns = result["negotiation"]["turns"]
         self.assertEqual([row["user_message"] for row in turns], [saved_first, delayed])
         self.assertEqual(turns[0]["state_after"], turns[1]["state_before"])
-        self.assertEqual([call.args[3]["turn_index"] for call in emit.await_args_list], [0, 1])
+        self.assertEqual([call.args[2]["props"]["turn_index"] for call in emit.await_args_list], [0, 1])
 
     async def test_reverse_qa_and_negotiation_both_survive(self):
         def reverse():
@@ -87,13 +91,13 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
                 self.redis, "rounds", self.user, round_index=1, message="我想了解总包结构。",
             )
 
-        with patch.object(session_service, "emit_server_event", new_callable=AsyncMock) as emit:
+        with patch.object(session_research_delivery, "deliver_research_event", return_value={"status": "accepted"}) as emit:
             result = await overlap_document_writes(self.collection, reverse, negotiate)
         self.assertTrue(result["sample_only"])
         record = await mongo_store.find_by_cache_key(self.key)
         self.assertEqual(record["rounds"][1]["reverse_qa_items"], result["items"])
         self.assertEqual(len(record["rounds"][1]["negotiation"]["turns"]), 1)
-        self.assertEqual([call.args[2] for call in emit.await_args_list], ["negotiation.turn", "reverse_qa.count"])
+        self.assertEqual([call.args[2]["event"] for call in emit.await_args_list], ["negotiation.turn", "reverse_qa.count"])
 
     async def test_completion_preserves_recently_committed_rounds_and_metadata(self):
         async def complete():
@@ -117,15 +121,25 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
         })
         self.redis.get.return_value = json.dumps(self.record)
         await mongo_store.upsert_by_cache_key(self.key, self.record)
+        published = []
+
+        async def publish_practice(_redis, _user_id, item, *, receipt_id, dispatch):
+            published.append(item["event"])
+            return {"status": "accepted"}
+
+        async def publish_other(_redis, _user_id, event, _props):
+            published.append(event)
+
         with (
             patch.object(session_service, "record_session_completion", new_callable=AsyncMock),
-            patch.object(session_service, "emit_server_event", new_callable=AsyncMock) as emit,
+            patch.object(session_service, "emit_server_event", side_effect=publish_other),
+            patch.object(session_research_delivery, "deliver_research_event", side_effect=publish_practice),
         ):
             saved = await overlap_document_writes(self.collection, complete, write_evidence)
         self.assertEqual(saved.status, "completed")
         self.assertEqual(len(saved.rounds[1]["negotiation"]["turns"]), 1)
         self.assertTrue(saved.metadata["saved_during_completion"])
-        self.assertEqual([call.args[2] for call in emit.await_args_list], ["negotiation.turn", "interview.complete"])
+        self.assertEqual(published, ["negotiation.turn", "interview.complete"])
 
     async def test_failed_lgd_completion_does_not_publish_handoff_or_metrics(self):
         self.record.update({

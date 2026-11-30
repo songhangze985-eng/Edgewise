@@ -13,8 +13,8 @@ from app.services.case_flow import (
     default_case_interviewer,
     step_ids_for_kind,
 )
-from app.research.pipeline import emit_server_event
 from app.services.session_access import update_accessible_session
+from app.services.session_research_delivery import update_practice_with_events
 
 
 def _case_round_types() -> frozenset[str]:
@@ -129,7 +129,7 @@ async def handle_case_step_complete(
         next_prompt = (
             default_case_interviewer.prompt_for_step(case_id, next_step) if next_step and not done else None
         )
-        return case_id, {
+        response = {
             "round_index": round_index,
             "step_id": step_id,
             "evaluation": evaluation,
@@ -142,22 +142,13 @@ async def handle_case_step_complete(
             else [],
         }
 
-    session, (case_id, response) = await update_accessible_session(
-        redis, session_id, current_user, apply,
-    )
-    evaluation = response["evaluation"]
-    await emit_server_event(
-        redis,
-        session["user_id"],
-        "case.step_completed",
-        {
-            "session_id": session_id,
+        return response, [("case.step_completed", {
             "round_index": round_index,
             "step_id": step_id,
             "case_id": case_id,
             "score": evaluation.get("score"),
             "checklist_passed": evaluation.get("passed"),
             "checklist_total": evaluation.get("total"),
-        },
-    )
-    return response
+        })]
+
+    return await update_practice_with_events(redis, session_id, current_user, apply)

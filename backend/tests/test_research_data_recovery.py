@@ -20,6 +20,7 @@ from app.core.migration import migrate_redis_to_mongo
 from app.core.redis_client import set_json
 from app.core.index_store import get_all_user_ids, get_user_session_ids, index_add_user_session, index_user_registration
 from app.models.schemas import ResearchConsentUpdate, ResearchEventsBatch, ResearchFollowupUpdate
+from app.models.session_records import SESSION_RESEARCH_DELIVERIES
 from app.research.auto_fields import get_auto_fields, get_auto_metadata, set_auto_field
 from app.research.derive import derive_daily_aggregates, derive_event_fields
 from app.research.admin_stats.loader import aggregate_trigger_rows, load_cohort, load_user_timeline, summarize_event_identifiers
@@ -38,8 +39,8 @@ from app.research.survey_answers import get_survey_answers
 from app.research.survey_engine import _is_answered_or_declined, enqueue_trigger, get_pending_survey_items, get_survey_state, handle_survey_trigger_event
 from app.research.survey_responses import record_survey_response
 from app.services.research_survey_service import export_research_panel, export_research_panel_csv, pending_survey, run_daily_derive, submit_survey_answers, ingest_events
-from app.services import research_followup, research_service
-from app.services.research_followup import FOLLOWUP_DELIVERIES, apply_research_followup
+from app.services import research_service, session_research_delivery
+from app.services.research_followup import apply_research_followup
 from app.services.session_access import update_accessible_session
 from app.services.research_service import _pick_balanced_arm, get_posttest_status, submit_posttest_answer, _iter_consented_sessions, export_research_jsonl, export_research_csv
 from app.core.index_store import get_referral_invitee_ids
@@ -112,7 +113,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         result = await overlap_document_writes(mongo_store.collection("sessions"), first, write_metadata_and_view)
         self.assertEqual(result["metadata"]["notes"], "saved")
         self.assertFalse(result["metadata"]["research_path"]["revised"])
-        self.assertNotIn(FOLLOWUP_DELIVERIES, result)
+        self.assertNotIn(SESSION_RESEARCH_DELIVERIES, result)
         stream = [row["event"] for _, row in self.redis.streams["research:event:u1"]]
         self.assertEqual(stream.count("feedback.view"), 1)
 
@@ -132,14 +133,14 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pending.exception.status_code, 503)
         saved = await mongo_store.find_by_cache_key("session:followup")
         self.assertTrue(saved["metadata"]["research_path"]["revised"])
-        self.assertTrue(saved[FOLLOWUP_DELIVERIES]["request-stable-id"]["events"])
+        self.assertTrue(saved[SESSION_RESEARCH_DELIVERIES]["request-stable-id"]["events"])
         exported = json.loads(await export_research_jsonl(self.redis, anonymize=False))["session"]
-        self.assertNotIn(FOLLOWUP_DELIVERIES, exported)
+        self.assertNotIn(SESSION_RESEARCH_DELIVERIES, exported)
 
         recovered = await apply_research_followup(self.redis, "followup", user, payload)
         self.assertEqual(recovered["updated_at"], saved["updated_at"])
         settled = await mongo_store.find_by_cache_key("session:followup")
-        self.assertEqual(set(settled[FOLLOWUP_DELIVERIES]["request-stable-id"]), {"fingerprint"})
+        self.assertEqual(set(settled[SESSION_RESEARCH_DELIVERIES]["request-stable-id"]), {"fingerprint"})
         self.assertEqual(await apply_research_followup(self.redis, "followup", user, payload), recovered)
         with self.assertRaises(HTTPException) as reused:
             await apply_research_followup(self.redis, "followup", user, payload.model_copy(update={"revised": False}))
@@ -176,12 +177,12 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(await run_daily_derive(self.redis, user.id), 1)
         saved = await mongo_store.find_by_cache_key("session:followup")
-        self.assertEqual(set(saved[FOLLOWUP_DELIVERIES]["request-abandoned-view"]), {"fingerprint"})
+        self.assertEqual(set(saved[SESSION_RESEARCH_DELIVERIES]["request-abandoned-view"]), {"fingerprint"})
         self.assertFalse(self.redis.streams.get("research:event:u2"))
         self.assertEqual(await run_daily_derive(self.redis), 2)
         for session_id, owner in (("followup", user), ("other", other)):
             saved = await mongo_store.find_by_cache_key(f"session:{session_id}")
-            self.assertEqual(set(saved[FOLLOWUP_DELIVERIES]["request-abandoned-view"]), {"fingerprint"})
+            self.assertEqual(set(saved[SESSION_RESEARCH_DELIVERIES]["request-abandoned-view"]), {"fingerprint"})
             stream = [row["event"] for _, row in self.redis.streams[f"research:event:{owner.id}"]]
             self.assertEqual(stream.count("feedback.view"), 1)
 
@@ -192,7 +193,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException):
                 await apply_research_followup(self.redis, "followup", user, payload)
 
-        deliver = research_followup._deliver_followup
+        deliver = session_research_delivery._deliver_batch
         both = asyncio.Event()
         arrivals = 0
 
@@ -204,7 +205,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
             await both.wait()
             return await deliver(*args)
 
-        with patch.object(research_followup, "_deliver_followup", side_effect=deliver_together):
+        with patch.object(session_research_delivery, "_deliver_batch", side_effect=deliver_together):
             count, session = await asyncio.wait_for(asyncio.gather(
                 run_daily_derive(self.redis, user.id),
                 apply_research_followup(self.redis, "followup", user, payload),
@@ -229,7 +230,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(await run_daily_derive(self.redis, user.id), 1)
         session = await mongo_store.find_by_cache_key("session:followup")
-        self.assertTrue(session[FOLLOWUP_DELIVERIES]["request-expired-append"]["events"])
+        self.assertTrue(session[SESSION_RESEARCH_DELIVERIES]["request-expired-append"]["events"])
         stream = [row["event"] for _, row in self.redis.streams.get("research:event:u1", [])]
         self.assertNotIn("feedback.view", stream)
 
@@ -250,7 +251,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await run_daily_derive(self.redis, user.id), 1)
 
         session = await mongo_store.find_by_cache_key("session:followup")
-        self.assertNotIn("events", session[FOLLOWUP_DELIVERIES]["request-expired-checkpoint"])
+        self.assertNotIn("events", session[SESSION_RESEARCH_DELIVERIES]["request-expired-checkpoint"])
         self.assertEqual((await get_auto_fields(self.redis, user.id))["revision_count"], 1)
         self.assertEqual([fields["event"] for _, fields in self.redis.streams["research:event:u1"]], ["answer.revise"])
 
@@ -267,7 +268,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await run_daily_derive(self.redis, user.id)
         self.assertFalse(self.redis.streams.get("research:event:u1"))
         saved = await mongo_store.find_by_cache_key("session:followup")
-        self.assertNotIn("events", saved[FOLLOWUP_DELIVERIES]["request-old-view"])
+        self.assertNotIn("events", saved[SESSION_RESEARCH_DELIVERIES]["request-old-view"])
 
     async def test_followup_already_stored_in_previous_cycle_skips_derivation_after_reconsent(self):
         user = await self.prepare_followup()

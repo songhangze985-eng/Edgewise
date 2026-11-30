@@ -140,11 +140,13 @@ async def deliver_research_event(
                 entry_id = saved_append.entry_id
                 await record_stream_append(entry_id, saved_append.timestamp, saved_append.consent_cycle)
         if entry_id is None:
-            admitted_org_event = event_name in INSTITUTIONAL_EVENTS and "consent_cycle" in item
+            has_recorded_cycle = "consent_cycle" in item
+            admitted_org_event = event_name in INSTITUTIONAL_EVENTS and has_recorded_cycle
             entry_id = await append_research_event(
                 redis, user_id, event_name, props=props, ts=ts,
                 skip_consent_check=event_name in CONSENT_TRANSITION_EVENTS or admitted_org_event,
-                recorded_consent_cycle=item.get("consent_cycle") if admitted_org_event else None,
+                recorded_consent_cycle=item.get("consent_cycle"),
+                require_exact_consent_cycle=has_recorded_cycle and not admitted_org_event,
                 on_stream_append=record_stream_append,
                 stream_receipt=stream_receipt,
             )

@@ -35,7 +35,7 @@ from app.research.keys import SURVEY_STATE_CYCLE_FIELD, survey_storage_id
 from app.research.pipeline import emit_server_event
 from app.research.survey_retirement import clear_survey_on_withdraw
 from app.services.referral_reward_service import apply_experiment_referral_incentive
-from app.services.research_followup import session_without_followup_deliveries
+from app.models.session_records import session_without_research_deliveries
 from app.services.research_consent_events import deliver_pending_consent_events, stage_consent_event
 from app.services.research_posttest_events import POSTTEST_SUBMISSION_DOC_TYPE, deliver_posttest_open, posttest_submission_key
 from app.services.referral_service import ensure_user_invite_code
@@ -896,7 +896,7 @@ async def export_research_jsonl(redis: Redis, *, anonymize: bool) -> str:
         consent = user_data.get("research_consent") or {}
         assignment = user_data.get("experiment_assignment") or {}
         document = {
-            "session": session_without_followup_deliveries(session),
+            "session": session_without_research_deliveries(session),
             "research_export": {
                 "user_id": export_user_pseudonym(user_data["id"]) if anonymize else user_data["id"],
                 "consent_version": consent.get("version"),
