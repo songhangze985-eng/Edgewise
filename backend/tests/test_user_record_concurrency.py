@@ -13,8 +13,11 @@ from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.core.redis_client import set_json
 from app.core.security import hash_password
 from app.models.schemas import ResearchConsentUpdate, UserLogin
-from app.services import auth_service, org_service, referral_service, research_service, seed_service
-from app.services.org_consent import update_org_consent
+from app.research import events
+from app.services import auth_service, org_memberships, org_service, referral_service, research_service, seed_service
+from app.services.org_aggregate import build_org_aggregate
+from app.services.org_memberships import update_org_consent
+from app.services.research_survey_service import run_daily_derive
 
 
 class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
@@ -36,6 +39,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
             await redis.set(key, json.dumps(record))
 
         self.enterContext(patch.object(document_updates, "refresh_json_cache", side_effect=publish))
+        self.enterContext(patch.object(org_memberships, "refresh_json_cache", side_effect=publish))
 
     async def withdraw(self):
         await research_service.set_research_consent(
@@ -266,37 +270,186 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
             await org_service.share_session_with_mentor(self.redis, user, "shared")
         self.assertEqual(rejected.exception.status_code, 400)
 
+    async def test_org_retry_repairs_an_interrupted_join_instead_of_reporting_duplicate(self):
+        await set_json(self.redis, self.key, self.user)
+        org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        user = SimpleNamespace(id=self.user["id"])
+
+        async def join(cohort="original"):
+            return await org_service.join_org(
+                self.redis, user, org["invite_code"], cohort=cohort, org_consent_accepted=True,
+                share_with_mentor=False, share_scope="session",
+            )
+
+        with patch.object(org_memberships, "update_document", side_effect=OSError("consent unavailable")):
+            with self.assertRaisesRegex(OSError, "consent unavailable"):
+                await join()
+
+        self.assertIsNone(await org_service.user_org_role(self.redis, user.id, org["id"]))
+        self.assertIsNone(await org_service.get_membership(self.redis, user.id))
+        resumed = await join("different retry data")
+        self.assertEqual(resumed["consent"]["cohort"], "original")
+        self.assertEqual((await mongo_store.find_by_cache_key(self.key))["org_id"], org["id"])
+        self.assertEqual(await org_service.user_org_role(self.redis, user.id, org["id"]), "member")
+        self.assertEqual(await self.redis.smembers(f"org:{org['id']}:members"), set())
+
+    async def test_daily_derive_completes_a_join_interrupted_after_consent(self):
+        await set_json(self.redis, self.key, self.user)
+        org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        workshop = await org_service.add_workshop(self.redis, org["id"], title="Review", description="", mode="revision")
+        user = SimpleNamespace(id=self.user["id"])
+        update = self.users.update_one
+
+        async def interrupt_profile(query, *args, **kwargs):
+            if query.get("_id") == self.key:
+                raise OSError("profile unavailable")
+            return await update(query, *args, **kwargs)
+
+        with patch.object(self.users, "update_one", side_effect=interrupt_profile):
+            with self.assertRaisesRegex(OSError, "profile unavailable"):
+                await org_service.join_org(
+                    self.redis, user, org["invite_code"], cohort="original", org_consent_accepted=True,
+                    share_with_mentor=True, share_scope="all",
+                )
+
+        self.assertTrue((await mongo_store.find_by_cache_key(f"{self.key}:org_consent"))["share_with_mentor"])
+        self.assertIsNone(await org_service.get_membership(self.redis, user.id))
+        with self.assertRaises(HTTPException) as denied:
+            await org_service.complete_workshop(self.redis, user, workshop["id"])
+        self.assertEqual(denied.exception.status_code, 403)
+        with self.assertRaises(HTTPException) as denied:
+            await update_org_consent(self.redis, user.id, share_with_mentor=False)
+        self.assertEqual(denied.exception.status_code, 400)
+        self.assertEqual((await build_org_aggregate(self.redis, org["id"]))["totals"]["member_count"], 0)
+
+        await run_daily_derive(self.redis, user.id)
+        self.assertEqual((await org_service.get_membership(self.redis, user.id))["role"], "member")
+        self.assertEqual((await org_service.list_orgs_admin(self.redis))[0]["member_count"], 1)
+        self.assertEqual((await build_org_aggregate(self.redis, org["id"]))["totals"]["member_count"], 1)
+        self.assertTrue((await org_service.complete_workshop(self.redis, user, workshop["id"]))["completed"])
+
+    async def test_daily_derive_recovers_join_event_without_reapplying_initial_consent(self):
+        await set_json(self.redis, self.key, {**self.user, "research_consent": {"accepted": False}})
+        org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        user = SimpleNamespace(id=self.user["id"])
+        with patch.object(events, "persist_stream_event", side_effect=OSError("event storage unavailable")):
+            joined = await org_service.join_org(
+                self.redis, user, org["invite_code"], cohort="original", org_consent_accepted=True,
+                share_with_mentor=True, share_scope="all",
+            )
+
+        await update_org_consent(self.redis, user.id, share_with_mentor=False, cohort="updated")
+        await org_service.add_org_mentor(self.redis, org["id"], user.id)
+        await run_daily_derive(self.redis, user.id)
+        await run_daily_derive(self.redis, user.id)
+        stored = await mongo_store.collection("research_events").find_many({"event": events.ORG_JOINED_EVENT})
+        self.assertEqual([event["props"]["cohort"] for event in stored], ["original"])
+        self.assertEqual(stored[0]["ts"], joined["consent"]["accepted_at"])
+        stream = await self.redis.xrange(f"research:event:{user.id}")
+        self.assertEqual([event_id for event_id, _ in stream], [stored[0]["stream_entry_id"]])
+        current = await org_service.get_membership(self.redis, user.id)
+        self.assertEqual(current["role"], "mentor")
+        self.assertEqual(current["consent"]["cohort"], "updated")
+        self.assertFalse(current["consent"]["share_with_mentor"])
+
+    async def test_org_join_replay_preserves_the_newer_current_org(self):
+        await set_json(self.redis, self.key, self.user)
+        first = await org_service.create_org(self.redis, name="First", pilot_period="", service_description="")
+        second = await org_service.create_org(self.redis, name="Second", pilot_period="", service_description="")
+        user = SimpleNamespace(id=self.user["id"])
+
+        async def join(org):
+            return await org_service.join_org(
+                self.redis, user, org["invite_code"], cohort=org["name"], org_consent_accepted=True,
+                share_with_mentor=True, share_scope="all",
+            )
+
+        with patch.object(org_memberships, "update_document", side_effect=OSError("consent unavailable")):
+            with self.assertRaises(OSError):
+                await join(first)
+        await join(second)
+        await update_org_consent(self.redis, user.id, share_with_mentor=False)
+        await run_daily_derive(self.redis, user.id)
+
+        current = await org_service.get_membership(self.redis, user.id)
+        self.assertEqual(current["org_id"], second["id"])
+        self.assertEqual(current["consent"]["cohort"], "Second")
+        self.assertFalse(current["consent"]["share_with_mentor"])
+        self.assertEqual(await org_service.user_org_role(self.redis, user.id, first["id"]), "member")
+
+    async def test_org_join_replay_records_only_the_original_research_cycle(self):
+        original_cycle = "2026-01-01T10:00:00+00:00"
+        await set_json(self.redis, self.key, {
+            **self.user, "research_consent": {"accepted": True, "accepted_at": original_cycle},
+        })
+        org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        user = SimpleNamespace(id=self.user["id"])
+        with patch.object(org_memberships, "deliver_research_event", return_value={"status": "retry"}):
+            await org_service.join_org(
+                self.redis, user, org["invite_code"], cohort="cohort", org_consent_accepted=True,
+                share_with_mentor=False, share_scope="session",
+            )
+        await self.withdraw()
+
+        await run_daily_derive(self.redis, user.id)
+        stored = await mongo_store.collection("research_events").find_many({"event": events.ORG_JOINED_EVENT})
+        self.assertEqual([event["consent_cycle"] for event in stored], [original_cycle])
+        self.assertNotIn("_consent_accepted_at", stored[0]["props"])
+
+    async def test_org_legacy_membership_is_read_without_a_second_join_event(self):
+        await set_json(self.redis, self.key, self.user)
+        org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        user = SimpleNamespace(id=self.user["id"])
+        await self.redis.sadd(f"org:{org['id']}:members", user.id)
+
+        self.assertEqual(await org_service.user_org_role(self.redis, user.id, org["id"]), "member")
+        self.assertEqual((await org_service.list_orgs_admin(self.redis))[0]["member_count"], 1)
+        with self.assertRaises(HTTPException) as duplicate:
+            await org_service.join_org(
+                self.redis, user, org["invite_code"], cohort="cohort", org_consent_accepted=True,
+                share_with_mentor=False, share_scope="session",
+            )
+        self.assertEqual(duplicate.exception.detail, "您已加入该机构")
+        self.assertEqual(await self.redis.xrange(f"research:event:{user.id}"), [])
+
+    async def test_org_join_replay_preserves_a_later_mentor_assignment(self):
+        await set_json(self.redis, self.key, self.user)
+        org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        user = SimpleNamespace(id=self.user["id"])
+
+        with patch.object(org_memberships, "update_document", side_effect=OSError("consent unavailable")):
+            with self.assertRaisesRegex(OSError, "consent unavailable"):
+                await org_service.join_org(
+                    self.redis, user, org["invite_code"], cohort="cohort", org_consent_accepted=True,
+                    share_with_mentor=False, share_scope="session",
+                )
+        await org_service.add_org_mentor(self.redis, org["id"], user.id)
+        await run_daily_derive(self.redis, user.id)
+
+        self.assertTrue(await org_memberships.is_org_member(self.redis, org["id"], user.id))
+        current = await org_service.get_membership(self.redis, user.id)
+        self.assertEqual(current["role"], "mentor")
+        self.assertEqual(current["consent"]["cohort"], "cohort")
+
     async def test_org_join_claims_membership_once(self):
         await set_json(self.redis, self.key, self.user)
         org = await org_service.create_org(
             self.redis, name="Sample org", pilot_period="", service_description="",
         )
         user = SimpleNamespace(id=self.user["id"])
-        member_key = f"org:{org['id']}:members"
-        sadd = self.redis.sadd
-        started = False
-
         async def join():
             return await org_service.join_org(
                 self.redis, user, org["invite_code"], cohort="cohort", org_consent_accepted=True,
                 share_with_mentor=False, share_scope="session",
             )
 
-        async def interleave_join(key, *members):
-            nonlocal started
-            if key == member_key and not started:
-                started = True
-                await join()
-            return await sadd(key, *members)
-
-        with (
-            patch.object(self.redis, "sadd", side_effect=interleave_join),
-            patch.object(org_service, "emit_server_event", new_callable=AsyncMock) as emit,
-        ):
-            with self.assertRaises(HTTPException) as duplicate:
-                await join()
-        self.assertEqual(duplicate.exception.detail, "您已加入该机构")
-        emit.assert_awaited_once()
+        duplicate = await overlap_document_writes(
+            mongo_store.collection("system_indexes"), join, join, document_id=f"org:membership:{org['id']}:{user.id}",
+        )
+        self.assertIsInstance(duplicate, HTTPException)
+        self.assertEqual(duplicate.detail, "您已加入该机构")
+        stream = await self.redis.xrange(f"research:event:{user.id}")
+        self.assertEqual([row["event"] for _, row in stream], [events.ORG_JOINED_EVENT])
 
     async def test_demo_consent_backfill_preserves_concurrent_withdrawal(self):
         legacy = {key: value for key, value in self.user.items() if key != "research_consent"}

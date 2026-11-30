@@ -12,11 +12,18 @@ from redis.asyncio import Redis
 
 from app.core.document_updates import update_cached_document
 from app.core.index_store import get_user_session_ids
-from app.core.redis_client import get_json, set_json
+from app.core.redis_client import get_durable_json, get_json, set_json
 from app.models.schemas import UserInDB
 from app.research.pipeline import emit_server_event
 from app.services.org_aggregate import build_org_aggregate
-from app.services.org_consent import VALID_SHARE_SCOPES, get_org_consent, org_consent_key
+from app.services.org_memberships import (
+    VALID_SHARE_SCOPES,
+    get_org_consent,
+    get_org_member_ids,
+    is_org_member,
+    join_org_membership,
+    org_join_is_pending,
+)
 
 VALID_WORKSHOP_MODES = frozenset({"revision", "pair"})
 
@@ -42,7 +49,7 @@ async def user_org_role(redis: Redis, user_id: str, org_id: str) -> str | None:
     org = await get_json(redis, f"org:{org_id}")
     if org and user_id in (org.get("admin_user_ids") or []):
         return "admin"
-    if await redis.sismember(f"org:{org_id}:members", user_id):
+    if await is_org_member(redis, org_id, user_id):
         return "member"
     return None
 
@@ -104,7 +111,7 @@ async def list_orgs_admin(redis: Redis) -> list[dict[str, Any]]:
         org = await get_json(redis, f"org:{oid}")
         if not org:
             continue
-        member_count = await redis.scard(f"org:{oid}:members")
+        member_count = len(await get_org_member_ids(redis, oid))
         rows.append(
             {
                 "id": oid,
@@ -190,9 +197,11 @@ async def add_org_mentor(redis: Redis, org_id: str, mentor_user_id: str) -> None
     await redis.sadd(f"org:{org_id}:mentors", mentor_user_id)
 
     def set_role(record: dict[str, Any]) -> None:
+        now = _now_iso()
         record["org_id"] = org_id
         record["org_role"] = "mentor"
-        record["updated_at"] = _now_iso()
+        record["org_role_assigned_at"] = now
+        record["updated_at"] = now
 
     await update_cached_document(redis, f"user:{mentor_user_id}", set_role)
 
@@ -235,57 +244,13 @@ async def join_org(
     if not org:
         raise HTTPException(status_code=404, detail="机构不存在")
 
-    if not await redis.sadd(f"org:{org_id}:members", user.id):
-        raise HTTPException(status_code=400, detail="您已加入该机构")
-
-    now = _now_iso()
-
-    consent = {
-        "org_id": org_id,
-        "share_with_mentor": bool(share_with_mentor),
-        "share_scope": share_scope,
-        "cohort": cohort.strip(),
-        "accepted_at": now,
-        "updated_at": now,
-        "research_distinction": {
-            "fee_paid": bool(org.get("fee_paid")),
-            "invite_method": org.get("invite_method") or "admin_invite",
-            "human_coaching": bool(org.get("human_coaching")),
-        },
-    }
-    await set_json(redis, org_consent_key(user.id), consent)
-
-    def set_membership(record: dict[str, Any]) -> None:
-        record.update({
-            "org_id": org_id,
-            "org_role": "member",
-            "org_joined_at": now,
-            "org_invite_method": org.get("invite_method"),
-            "org_fee_paid": org.get("fee_paid"),
-            "org_human_coaching": org.get("human_coaching"),
-            "updated_at": _now_iso(),
-        })
-
-    await update_cached_document(redis, f"user:{user.id}", set_membership)
-
-    await emit_server_event(
-        redis,
-        user.id,
-        "org.joined",
-        {
-            "org_id": org_id,
-            "invite_method": org.get("invite_method"),
-            "fee_paid": org.get("fee_paid"),
-            "human_coaching": org.get("human_coaching"),
-            "cohort": cohort.strip(),
-        },
+    return await join_org_membership(
+        redis, user.id, org_id, org, cohort=cohort, share_with_mentor=share_with_mentor, share_scope=share_scope,
     )
-
-    return {"org_id": org_id, "consent": consent}
 
 
 async def get_membership(redis: Redis, user_id: str) -> dict[str, Any] | None:
-    user_data = await get_json(redis, f"user:{user_id}")
+    user_data = await get_durable_json(redis, f"user:{user_id}")
     consent = await get_org_consent(redis, user_id)
     if not user_data or not user_data.get("org_id"):
         if not consent:
@@ -293,6 +258,8 @@ async def get_membership(redis: Redis, user_id: str) -> dict[str, Any] | None:
         org_id = consent.get("org_id")
     else:
         org_id = user_data.get("org_id")
+        if user_data.get("org_role") == "member" and await org_join_is_pending(org_id, user_id):
+            return None
     org = await get_json(redis, f"org:{org_id}") if org_id else None
     role = user_data.get("org_role") if user_data else None
     if org_id and not role:
@@ -401,7 +368,7 @@ async def list_mentor_shared_sessions(redis: Redis, mentor: UserInDB) -> list[di
         if role != "admin" and not (user_data and user_data.get("is_admin")):
             raise HTTPException(status_code=403, detail="需要指导者权限")
 
-    member_ids = await redis.smembers(f"org:{org_id}:members")
+    member_ids = await get_org_member_ids(redis, org_id)
     rows: list[dict[str, Any]] = []
     for mid in member_ids:
         consent = await get_org_consent(redis, mid)
@@ -428,7 +395,7 @@ async def complete_workshop(redis: Redis, user: UserInDB, workshop_id: str) -> d
     if not ws:
         raise HTTPException(status_code=404, detail="工作坊不存在")
     org_id = ws.get("org_id")
-    if not org_id or not await redis.sismember(f"org:{org_id}:members", user.id):
+    if not org_id or not await is_org_member(redis, org_id, user.id):
         raise HTTPException(status_code=403, detail="仅机构成员可标记完成")
 
     await redis.sadd(f"org:workshop:{workshop_id}:completed", user.id)

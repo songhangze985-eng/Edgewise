@@ -50,6 +50,7 @@ COLLECTIONS = (
 )
 
 FALLBACK_DIR = Path(__file__).resolve().parents[2] / ".data" / "mongodb_fallback"
+ORG_MEMBERSHIP_DOC_TYPE = "org_membership"
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -523,6 +524,14 @@ class MongoDocumentStore:
             )
             await db.system_indexes.create_index(
                 [("doc_type", 1), ("status", 1), ("started_at", 1)], name="research_receipt_progress",
+            )
+            await db.system_indexes.create_index(
+                [("org_id", 1)], name="org_membership_roster",
+                partialFilterExpression={"doc_type": ORG_MEMBERSHIP_DOC_TYPE},
+            )
+            await db.system_indexes.create_index(
+                [("state", 1), ("user_id", 1)], name="org_membership_replay",
+                partialFilterExpression={"doc_type": ORG_MEMBERSHIP_DOC_TYPE},
             )
             self._motor_client = client
             self._collections = {

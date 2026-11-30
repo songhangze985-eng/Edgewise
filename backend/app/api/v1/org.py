@@ -19,7 +19,7 @@ from app.models.schemas import (
     UserInDB,
 )
 from app.services import org_service
-from app.services.org_consent import update_org_consent
+from app.services.org_memberships import update_org_consent
 
 router = APIRouter(prefix="/org", tags=["org"])
 

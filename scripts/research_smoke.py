@@ -749,7 +749,7 @@ async def check_referral_binding_recovery(redis):
 async def check_org_consent_recovery(redis):
     from app.core.mongo_client import mongo_store
     from app.core.redis_client import set_json
-    from app.services.org_consent import update_org_consent
+    from app.services.org_memberships import update_org_consent
     from app.services.org_service import list_mentor_shared_sessions
 
     org_id, member_id, mentor_id = "consent-org-smoke", "consent-member-smoke", "consent-mentor-smoke"
@@ -797,6 +797,48 @@ async def check_org_consent_recovery(redis):
     assert json.loads(await redis.get(key))["share_with_mentor"] is True
     assert await list_mentor_shared_sessions(redis, mentor) == []
     print("PASS: concurrent cohort updates preserved sharing revocation and mentor reads used durable consent")
+
+
+async def check_org_join_recovery(redis):
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.research import events
+    from app.services import org_service
+    from app.services.research_survey_service import run_daily_derive
+
+    org = await org_service.create_org(redis, name="Join recovery", pilot_period="", service_description="")
+    user = SimpleNamespace(id="org-join-recovery-smoke")
+    await set_json(redis, f"user:{user.id}", {"id": user.id, "research_consent": {"accepted": False}})
+
+    async def join(cohort):
+        return await org_service.join_org(
+            redis, user, org["invite_code"], cohort=cohort, org_consent_accepted=True,
+            share_with_mentor=False, share_scope="session",
+        )
+
+    with patch("app.services.org_memberships.update_document", side_effect=OSError("join storage unavailable")):
+        try:
+            await join("original")
+        except OSError:
+            pass
+        else:
+            raise AssertionError("Expected join storage failure")
+    assert await org_service.user_org_role(redis, user.id, org["id"]) is None
+
+    with patch.object(events, "persist_stream_event", side_effect=OSError("join event storage unavailable")):
+        resumed = await join("retry")
+    assert resumed["consent"]["cohort"] == "original"
+    assert await org_service.user_org_role(redis, user.id, org["id"]) == "member"
+    assert not await redis.exists(f"org:{org['id']}:members")
+    assert next(row for row in await org_service.list_orgs_admin(redis) if row["id"] == org["id"])["member_count"] == 1
+    await run_daily_derive(redis, user.id)
+    stream = await redis.xrange(f"research:event:{user.id}")
+    saved = await mongo_store.list_collection_docs("research_events", {
+        "user_id": user.id, "event": events.ORG_JOINED_EVENT,
+    })
+    assert len(stream) == 1 and [doc["stream_entry_id"] for doc in saved] == [stream[0][0]]
+    assert saved[0]["ts"] == resumed["consent"]["accepted_at"]
+    print("PASS: an interrupted organisation join kept its original consent and recovered one event without a Redis roster")
 
 
 async def check_interview_answer_concurrency(port, token):
@@ -1781,6 +1823,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     await check_posttest_completion_recovery(client)
                     await check_referral_binding_recovery(client)
                     await check_org_consent_recovery(client)
+                    await check_org_join_recovery(client)
                     await check_followup_event_recovery(
                         client, root, {**env, "REDIS_URL": f"redis://127.0.0.1:{redis_port}/1"},
                     )

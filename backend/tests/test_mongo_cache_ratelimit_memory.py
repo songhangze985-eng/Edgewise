@@ -192,6 +192,11 @@ class FakeRedis:
         self.lists.setdefault(key, []).append(value)
         return len(self.lists[key])
 
+    async def lrange(self, key: str, start: int, stop: int):
+        values = self.lists.get(key, [])
+        end = stop if stop >= 0 else len(values) + stop
+        return values[start : end + 1]
+
     async def ltrim(self, key: str, start: int, end: int):
         return True
 

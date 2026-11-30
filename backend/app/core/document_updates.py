@@ -32,7 +32,7 @@ DocumentChange = Callable[
 
 
 async def update_document(
-    redis: Redis, key: str, change: DocumentChange[_ChangeResult]
+    redis: Redis, key: str, change: DocumentChange[_ChangeResult], *, initial: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], _ChangeResult, bool] | None:
     """Apply a replayable change to the durable record without overwriting a newer revision."""
     collection_name, document_id = key_to_collection_and_id(key)
@@ -43,9 +43,9 @@ async def update_document(
         source = stored
         if source is None:
             raw = await redis.get(key)
-            if raw is None or raw == NULL_SENTINEL:
+            source = initial if raw is None or raw == NULL_SENTINEL else json.loads(raw)
+            if source is None:
                 return None
-            source = json.loads(raw)
         record = {field: value for field, value in source.items() if not field.startswith("_")}
         output = change(record)
         if isawaitable(output):

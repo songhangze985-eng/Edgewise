@@ -143,6 +143,7 @@ ALLOWED_CLIENT_EVENTS = frozenset(
 CONSENT_TRANSITION_EVENTS = frozenset({"research.consent.granted", "research.consent.withdrawn"})
 POSTTEST_OPEN_EVENT = "posttest.open"
 REFERRAL_BOUND_EVENT = "referral.bound"
+ORG_JOINED_EVENT = "org.joined"
 
 
 SERVER_EVENTS = CONSENT_TRANSITION_EVENTS | frozenset(
@@ -174,7 +175,7 @@ SERVER_EVENTS = CONSENT_TRANSITION_EVENTS | frozenset(
         "coding.explain_words",
         "assessment.completed",
         "experience.submitted",
-        "org.joined",
+        ORG_JOINED_EVENT,
         "org.mentor_share",
         "workshop.completed",
         "case.step_completed",
@@ -293,6 +294,7 @@ async def append_research_event(
     props: dict[str, Any] | None = None,
     ts: str | None = None,
     skip_consent_check: bool = False,
+    recorded_consent_cycle: str | None = None,
     source: str | None = None,
     on_stream_append: Callable[[str, str, str | None], Awaitable[None]] | None = None,
     stream_receipt: tuple[str, int] | None = None,
@@ -306,6 +308,8 @@ async def append_research_event(
     if skip_consent_check:
         if event in CONSENT_TRANSITION_EVENTS:
             consent_cycle = props.get("_consent_accepted_at")
+        elif event == ORG_JOINED_EVENT:
+            consent_cycle = recorded_consent_cycle
     else:
         key = f"user:{user_id}"
         if "_consent_accepted_at" in props:
@@ -315,7 +319,7 @@ async def append_research_event(
         if not user_has_research_consent(user_data):
             if event not in CONSENT_TRANSITION_EVENTS and event not in (
                 "research.arm.assigned",
-                "org.joined",
+                ORG_JOINED_EVENT,
                 "org.mentor_share",
                 "workshop.completed",
             ):
