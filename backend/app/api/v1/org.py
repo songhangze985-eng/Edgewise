@@ -19,7 +19,7 @@ from app.models.schemas import (
     UserInDB,
 )
 from app.services import org_service
-from app.services.org_memberships import update_org_consent
+from app.services.org_memberships import add_org_mentor, update_org_consent
 
 router = APIRouter(prefix="/org", tags=["org"])
 
@@ -88,7 +88,7 @@ async def admin_add_mentor(
     _admin: UserInDB = Depends(get_current_admin),
     redis: Redis = Depends(get_redis),
 ) -> dict[str, str]:
-    await org_service.add_org_mentor(redis, org_id, payload.user_id)
+    await add_org_mentor(redis, org_id, payload.user_id)
     return {"status": "ok"}
 
 

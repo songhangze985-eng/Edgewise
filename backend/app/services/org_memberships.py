@@ -1,4 +1,4 @@
-"""Institution admission, member rosters and sharing consent."""
+"""Institution admission, roles and sharing consent."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from redis.asyncio import Redis
 
 from app.core.document_updates import DocumentUpdateConflict, Unchanged, update_cached_document, update_document
 from app.core.mongo_client import ORG_MEMBERSHIP_DOC_TYPE, mongo_store
-from app.core.redis_client import get_durable_json, refresh_json_cache
+from app.core.redis_client import get_durable_json, get_json, refresh_json_cache
 from app.research.event_delivery import deliver_research_event
 from app.research.events import ORG_JOINED_EVENT, user_has_research_consent
 
@@ -58,6 +58,47 @@ async def get_org_member_ids(redis: Redis, org_id: str) -> set[str]:
         else:
             members.discard(membership["user_id"])
     return members
+
+
+def _mentor_org_ids(account: dict[str, Any]) -> set[str]:
+    if "org_mentor_org_ids" in account:
+        return set(account["org_mentor_org_ids"])
+    if account.get("org_role") == "mentor" and account.get("org_id"):
+        return {account["org_id"]}
+    return set()
+
+
+async def user_org_role(
+    redis: Redis, user_id: str, org_id: str, *, account: dict[str, Any] | None = None,
+) -> str | None:
+    if account is None:
+        account = await get_durable_json(redis, f"user:{user_id}")
+    if (account and org_id in _mentor_org_ids(account)) or await redis.sismember(f"org:{org_id}:mentors", user_id):
+        return "mentor"
+    org = await get_json(redis, f"org:{org_id}")
+    if org and user_id in (org.get("admin_user_ids") or []):
+        return "admin"
+    if await is_org_member(redis, org_id, user_id):
+        return "member"
+    return None
+
+
+async def add_org_mentor(redis: Redis, org_id: str, mentor_user_id: str) -> None:
+    org = await get_json(redis, f"org:{org_id}")
+    if not org:
+        raise HTTPException(status_code=404, detail="机构不存在")
+
+    def assign(account: dict[str, Any]) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        account.update({
+            "org_mentor_org_ids": sorted(_mentor_org_ids(account) | {org_id}),
+            "org_id": org_id,
+            "org_role": "mentor",
+            "org_role_assigned_at": now,
+            "updated_at": now,
+        })
+
+    await update_cached_document(redis, f"user:{mentor_user_id}", assign)
 
 
 async def join_org_membership(
@@ -136,6 +177,8 @@ async def _finish_join(redis: Redis, membership: dict[str, Any]) -> bool:
             role_assigned_at = current.get("org_role_assigned_at") or current.get("org_joined_at") or ""
             if role_assigned_at >= accepted_at:
                 return Unchanged(None)
+            if "org_mentor_org_ids" not in current and current.get("org_role") == "mentor":
+                current["org_mentor_org_ids"] = sorted(_mentor_org_ids(current))
             current.update({
                 "org_id": membership["org_id"],
                 "org_role": "member",

@@ -693,6 +693,7 @@ async def check_referral_and_membership(port, admin_token, invite_codes):
     profile = request(port, f"{auth}/me", token=token)
     membership = request(port, f"{org}/me", token=token)
     assert membership["role"] == "mentor" and membership["consent"]["cohort"] == join_payload["cohort"], membership
+    assert request(port, f"{org}/mentor/sessions", token=token) == []
 
     with MongoClient(mongo_uri) as mongo:
         db = mongo[mongo_db_name]
@@ -701,6 +702,7 @@ async def check_referral_and_membership(port, admin_token, invite_codes):
         assert len(bindings) == 1 and bindings[0]["inviter_id"] == profile["referred_by"], bindings
         account = db.users.find_one({"_id": f"user:{user['id']}"})
         assert account["org_role"] == "mentor" and account["org_id"] == institution["id"]
+        assert account["org_mentor_org_ids"] == [institution["id"]]
         assert account["referred_by"] == profile["referred_by"]
         assert {key: value for key, value in bindings[0].items() if not key.startswith("_")} == account["referral_binding"]
     print("PASS: competing HTTP referrals and organisation joins persisted one binding and one membership")
@@ -808,6 +810,7 @@ async def check_org_join_recovery(redis):
     from app.core.redis_client import set_json
     from app.research import events
     from app.services import org_service
+    from app.services.org_memberships import user_org_role
     from app.services.research_survey_service import run_daily_derive
 
     org = await org_service.create_org(redis, name="Join recovery", pilot_period="", service_description="")
@@ -827,12 +830,12 @@ async def check_org_join_recovery(redis):
             pass
         else:
             raise AssertionError("Expected join storage failure")
-    assert await org_service.user_org_role(redis, user.id, org["id"]) is None
+    assert await user_org_role(redis, user.id, org["id"]) is None
 
     with patch.object(events, "persist_stream_event", side_effect=OSError("join event storage unavailable")):
         resumed = await join("retry")
     assert resumed["consent"]["cohort"] == "original"
-    assert await org_service.user_org_role(redis, user.id, org["id"]) == "member"
+    assert await user_org_role(redis, user.id, org["id"]) == "member"
     assert not await redis.exists(f"org:{org['id']}:members")
     assert next(row for row in await org_service.list_orgs_admin(redis) if row["id"] == org["id"])["member_count"] == 1
     await run_daily_derive(redis, user.id)
@@ -843,6 +846,38 @@ async def check_org_join_recovery(redis):
     assert len(stream) == 1 and [doc["stream_entry_id"] for doc in saved] == [stream[0][0]]
     assert saved[0]["ts"] == resumed["consent"]["accepted_at"]
     print("PASS: an interrupted organisation join kept its original consent and recovered one event without a Redis roster")
+
+
+async def check_org_mentor_grant_recovery(redis):
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.services.org_memberships import add_org_mentor, user_org_role
+    from app.services.org_service import create_org, list_mentor_shared_sessions
+
+    org = await create_org(redis, name="Mentor recovery", pilot_period="", service_description="")
+    mentor = SimpleNamespace(id="mentor-grant-recovery-smoke")
+    key = f"user:{mentor.id}"
+    await set_json(redis, key, {"id": mentor.id})
+    with patch.object(mongo_store.collection("users"), "update_one", side_effect=OSError("account storage unavailable")):
+        try:
+            await add_org_mentor(redis, org["id"], mentor.id)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("Expected account storage failure")
+    assert await user_org_role(redis, mentor.id, org["id"]) is None
+
+    with patch("app.core.document_updates.refresh_json_cache", side_effect=OSError("account cache unavailable")):
+        try:
+            await add_org_mentor(redis, org["id"], mentor.id)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("Expected account cache failure")
+    assert "org_id" not in json.loads(await redis.get(key))
+    assert not await redis.exists(f"org:{org['id']}:mentors")
+    assert await list_mentor_shared_sessions(redis, mentor) == []
+    print("PASS: mentor grant and affiliation remained consistent through account storage and cache failures")
 
 
 async def check_interview_answer_concurrency(port, token):
@@ -1828,6 +1863,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     await check_referral_binding_recovery(client)
                     await check_org_consent_recovery(client)
                     await check_org_join_recovery(client)
+                    await check_org_mentor_grant_recovery(client)
                     await check_followup_event_recovery(
                         client, root, {**env, "REDIS_URL": f"redis://127.0.0.1:{redis_port}/1"},
                     )

@@ -46,7 +46,7 @@ class TestArchitecture(unittest.TestCase):
             if isinstance(node, ast.Attribute):
                 self.assertNotEqual(node.attr, "set_json", f"{source}:{node.lineno}")
 
-    def test_org_rosters_use_the_membership_service(self):
+    def test_org_rosters_and_mentor_roles_use_the_membership_service(self):
         root = Path(__file__).resolve().parents[1] / "app"
         for source in root.rglob("*.py"):
             if source == root / "services/org_memberships.py":
@@ -58,7 +58,7 @@ class TestArchitecture(unittest.TestCase):
                 prefix = getattr(parts[0], "value", None)
                 suffix = getattr(parts[-1], "value", None)
                 if isinstance(prefix, str) and isinstance(suffix, str):
-                    self.assertFalse(prefix.startswith("org:") and suffix.endswith(":members"),
+                    self.assertFalse(prefix.startswith("org:") and suffix.endswith((":members", ":mentors")),
                                      f"{source}:{node.lineno} bypasses the institution membership service")
 
     def test_account_and_session_updates_use_versioned_documents(self):

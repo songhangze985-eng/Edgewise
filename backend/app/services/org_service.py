@@ -10,7 +10,6 @@ from uuid import uuid4
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
-from app.core.document_updates import update_cached_document
 from app.core.index_store import get_user_session_ids
 from app.core.redis_client import get_durable_json, get_json, set_json
 from app.models.schemas import UserInDB
@@ -23,6 +22,7 @@ from app.services.org_memberships import (
     is_org_member,
     join_org_membership,
     org_join_is_pending,
+    user_org_role,
 )
 
 VALID_WORKSHOP_MODES = frozenset({"revision", "pair"})
@@ -41,17 +41,6 @@ async def _get_org_id_by_code(redis: Redis, code: str) -> str | None:
     if not normalized:
         return None
     return await redis.get(f"org:invite_code:{normalized}")
-
-
-async def user_org_role(redis: Redis, user_id: str, org_id: str) -> str | None:
-    if await redis.sismember(f"org:{org_id}:mentors", user_id):
-        return "mentor"
-    org = await get_json(redis, f"org:{org_id}")
-    if org and user_id in (org.get("admin_user_ids") or []):
-        return "admin"
-    if await is_org_member(redis, org_id, user_id):
-        return "member"
-    return None
 
 
 async def assert_org_admin_or_platform(
@@ -190,22 +179,6 @@ async def add_workshop(
     return ws
 
 
-async def add_org_mentor(redis: Redis, org_id: str, mentor_user_id: str) -> None:
-    org = await get_json(redis, f"org:{org_id}")
-    if not org:
-        raise HTTPException(status_code=404, detail="机构不存在")
-    await redis.sadd(f"org:{org_id}:mentors", mentor_user_id)
-
-    def set_role(record: dict[str, Any]) -> None:
-        now = _now_iso()
-        record["org_id"] = org_id
-        record["org_role"] = "mentor"
-        record["org_role_assigned_at"] = now
-        record["updated_at"] = now
-
-    await update_cached_document(redis, f"user:{mentor_user_id}", set_role)
-
-
 async def preview_join(redis: Redis, code: str) -> dict[str, Any]:
     org_id = await _get_org_id_by_code(redis, code)
     if not org_id:
@@ -263,7 +236,7 @@ async def get_membership(redis: Redis, user_id: str) -> dict[str, Any] | None:
     org = await get_json(redis, f"org:{org_id}") if org_id else None
     role = user_data.get("org_role") if user_data else None
     if org_id and not role:
-        role = await user_org_role(redis, user_id, org_id)
+        role = await user_org_role(redis, user_id, org_id, account=user_data)
     shared = await redis.smembers(f"user:{user_id}:org_mentor_sessions")
     workshops: list[dict[str, Any]] = []
     if org_id and role == "member":
@@ -358,15 +331,13 @@ async def _sessions_visible_to_mentor(
 
 
 async def list_mentor_shared_sessions(redis: Redis, mentor: UserInDB) -> list[dict[str, Any]]:
-    org_id = mentor.org_id if hasattr(mentor, "org_id") else None
-    user_data = await get_json(redis, f"user:{mentor.id}")
-    org_id = org_id or (user_data or {}).get("org_id")
+    user_data = await get_durable_json(redis, f"user:{mentor.id}")
+    org_id = getattr(mentor, "org_id", None) or (user_data or {}).get("org_id")
     if not org_id:
         raise HTTPException(status_code=400, detail="未关联机构")
-    if not await redis.sismember(f"org:{org_id}:mentors", mentor.id):
-        role = await user_org_role(redis, mentor.id, org_id)
-        if role != "admin" and not (user_data and user_data.get("is_admin")):
-            raise HTTPException(status_code=403, detail="需要指导者权限")
+    role = await user_org_role(redis, mentor.id, org_id, account=user_data)
+    if role not in ("mentor", "admin") and not (user_data and user_data.get("is_admin")):
+        raise HTTPException(status_code=403, detail="需要指导者权限")
 
     member_ids = await get_org_member_ids(redis, org_id)
     rows: list[dict[str, Any]] = []
