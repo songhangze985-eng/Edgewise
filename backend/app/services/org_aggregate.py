@@ -10,6 +10,7 @@ from app.core.index_store import get_user_session_ids
 from app.core.redis_client import get_json
 from app.research.experiment_config import session_counts_toward_activation
 from app.research.auto_fields import get_auto_value_raw
+from app.services.org_consent import get_org_consent
 
 # Fixed threshold — not configurable per org or via API.
 AGGREGATE_MIN_GROUP_SIZE = 5
@@ -112,7 +113,7 @@ async def build_org_aggregate(redis: Redis, org_id: str) -> dict[str, Any]:
     unassigned: list[str] = []
 
     for uid in member_ids:
-        consent = await get_json(redis, f"user:{uid}:org_consent")
+        consent = await get_org_consent(redis, uid)
         cohort = (consent or {}).get("cohort") or ""
         cohort = str(cohort).strip()
         if cohort:

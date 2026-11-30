@@ -16,8 +16,8 @@ from app.core.redis_client import get_json, set_json
 from app.models.schemas import UserInDB
 from app.research.pipeline import emit_server_event
 from app.services.org_aggregate import build_org_aggregate
+from app.services.org_consent import VALID_SHARE_SCOPES, get_org_consent, org_consent_key
 
-VALID_SHARE_SCOPES = frozenset({"session", "all"})
 VALID_WORKSHOP_MODES = frozenset({"revision", "pair"})
 
 
@@ -253,7 +253,7 @@ async def join_org(
             "human_coaching": bool(org.get("human_coaching")),
         },
     }
-    await set_json(redis, f"user:{user.id}:org_consent", consent)
+    await set_json(redis, org_consent_key(user.id), consent)
 
     def set_membership(record: dict[str, Any]) -> None:
         record.update({
@@ -286,15 +286,14 @@ async def join_org(
 
 async def get_membership(redis: Redis, user_id: str) -> dict[str, Any] | None:
     user_data = await get_json(redis, f"user:{user_id}")
+    consent = await get_org_consent(redis, user_id)
     if not user_data or not user_data.get("org_id"):
-        consent = await get_json(redis, f"user:{user_id}:org_consent")
         if not consent:
             return None
         org_id = consent.get("org_id")
     else:
         org_id = user_data.get("org_id")
     org = await get_json(redis, f"org:{org_id}") if org_id else None
-    consent = await get_json(redis, f"user:{user_id}:org_consent")
     role = user_data.get("org_role") if user_data else None
     if org_id and not role:
         role = await user_org_role(redis, user_id, org_id)
@@ -326,32 +325,8 @@ async def get_membership(redis: Redis, user_id: str) -> dict[str, Any] | None:
     }
 
 
-async def update_org_consent(
-    redis: Redis,
-    user: UserInDB,
-    *,
-    share_with_mentor: bool | None = None,
-    share_scope: str | None = None,
-    cohort: str | None = None,
-) -> dict[str, Any]:
-    consent = await get_json(redis, f"user:{user.id}:org_consent")
-    if not consent:
-        raise HTTPException(status_code=400, detail="尚未加入机构")
-    if share_scope is not None and share_scope not in VALID_SHARE_SCOPES:
-        raise HTTPException(status_code=400, detail="无效的分享范围")
-    if share_with_mentor is not None:
-        consent["share_with_mentor"] = bool(share_with_mentor)
-    if share_scope is not None:
-        consent["share_scope"] = share_scope
-    if cohort is not None:
-        consent["cohort"] = cohort.strip()
-    consent["updated_at"] = _now_iso()
-    await set_json(redis, f"user:{user.id}:org_consent", consent)
-    return consent
-
-
 async def share_session_with_mentor(redis: Redis, user: UserInDB, session_id: str) -> dict[str, Any]:
-    consent = await get_json(redis, f"user:{user.id}:org_consent")
+    consent = await get_org_consent(redis, user.id)
     if not consent:
         raise HTTPException(status_code=400, detail="尚未加入机构")
     if not consent.get("share_with_mentor"):
@@ -429,7 +404,7 @@ async def list_mentor_shared_sessions(redis: Redis, mentor: UserInDB) -> list[di
     member_ids = await redis.smembers(f"org:{org_id}:members")
     rows: list[dict[str, Any]] = []
     for mid in member_ids:
-        consent = await get_json(redis, f"user:{mid}:org_consent")
+        consent = await get_org_consent(redis, mid)
         if not consent:
             continue
         session_ids = await _sessions_visible_to_mentor(redis, mid, consent)

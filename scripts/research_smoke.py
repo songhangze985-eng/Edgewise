@@ -746,6 +746,59 @@ async def check_referral_binding_recovery(redis):
     print("PASS: referral evidence survived projection failure and daily derive recovered the original event once")
 
 
+async def check_org_consent_recovery(redis):
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.services.org_consent import update_org_consent
+    from app.services.org_service import list_mentor_shared_sessions
+
+    org_id, member_id, mentor_id = "consent-org-smoke", "consent-member-smoke", "consent-mentor-smoke"
+    key = f"user:{member_id}:org_consent"
+    await set_json(redis, key, {
+        "org_id": org_id, "cohort": "original", "share_with_mentor": True, "share_scope": "session",
+    })
+    await set_json(redis, "session:consent-org-smoke", {
+        "id": "consent-org-smoke", "user_id": member_id, "status": "completed",
+    })
+    await redis.sadd(f"org:{org_id}:members", member_id)
+    await redis.sadd(f"org:{org_id}:mentors", mentor_id)
+    await redis.sadd(f"user:{member_id}:org_mentor_sessions", "consent-org-smoke")
+    mentor = SimpleNamespace(id=mentor_id, org_id=org_id)
+    assert [row["session_id"] for row in await list_mentor_shared_sessions(redis, mentor)] == ["consent-org-smoke"]
+    users = mongo_store.collection("users")
+    update = users.update_one
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def pause_cohort(query, mutation, **kwargs):
+        if query.get("_id") == key and mutation["$set"].get("cohort") == "renamed" and not reached.is_set():
+            reached.set()
+            await release.wait()
+        return await update(query, mutation, **kwargs)
+
+    with patch.object(users, "update_one", side_effect=pause_cohort):
+        rename = asyncio.create_task(update_org_consent(redis, member_id, cohort="renamed"))
+        try:
+            await asyncio.wait_for(reached.wait(), 5)
+            await update_org_consent(redis, member_id, share_with_mentor=False)
+        finally:
+            release.set()
+            await rename
+    consent = await mongo_store.find_by_cache_key(key)
+    assert consent["cohort"] == "renamed" and consent["share_with_mentor"] is False
+
+    await update_org_consent(redis, member_id, share_with_mentor=True)
+    with patch("app.core.document_updates.refresh_json_cache", side_effect=OSError("consent cache unavailable")):
+        try:
+            await update_org_consent(redis, member_id, share_with_mentor=False)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("Expected cache publication failure")
+    assert json.loads(await redis.get(key))["share_with_mentor"] is True
+    assert await list_mentor_shared_sessions(redis, mentor) == []
+    print("PASS: concurrent cohort updates preserved sharing revocation and mentor reads used durable consent")
+
+
 async def check_interview_answer_concurrency(port, token):
     root = "/api/v1/interview/sessions"
     started = request(port, root, {"rounds": [{"name": "Interview", "question_count": 2}]}, token)
@@ -1727,6 +1780,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                         assert (await target.find_one({"_id": "user:new"}))["name"] == "new"
                     await check_posttest_completion_recovery(client)
                     await check_referral_binding_recovery(client)
+                    await check_org_consent_recovery(client)
                     await check_followup_event_recovery(
                         client, root, {**env, "REDIS_URL": f"redis://127.0.0.1:{redis_port}/1"},
                     )

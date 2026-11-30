@@ -14,6 +14,7 @@ from app.core.redis_client import set_json
 from app.core.security import hash_password
 from app.models.schemas import ResearchConsentUpdate, UserLogin
 from app.services import auth_service, org_service, referral_service, research_service, seed_service
+from app.services.org_consent import update_org_consent
 
 
 class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
@@ -220,6 +221,50 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(saved["org_role"], role)
                 self.assertEqual(saved["org_id"], org["id"])
                 self.assertEqual(json.loads(await self.redis.get(self.key)), saved)
+
+    async def test_org_cohort_update_preserves_concurrent_sharing_revocation(self):
+        user = SimpleNamespace(id=self.user["id"])
+        key = f"{self.key}:org_consent"
+        await set_json(self.redis, key, {
+            "org_id": "org", "cohort": "original", "share_with_mentor": True, "share_scope": "session",
+        })
+
+        def rename_cohort():
+            return update_org_consent(self.redis, user.id, cohort="new cohort")
+
+        def revoke_sharing():
+            return update_org_consent(self.redis, user.id, share_with_mentor=False)
+
+        saved = await overlap_document_writes(self.users, rename_cohort, revoke_sharing, document_id=key)
+
+        self.assertFalse(saved["share_with_mentor"])
+        self.assertEqual(saved["cohort"], "new cohort")
+        self.assertEqual(await mongo_store.find_by_cache_key(key), saved)
+        self.assertEqual(json.loads(await self.redis.get(key)), saved)
+
+    async def test_mentor_sharing_uses_the_committed_revocation_when_cache_publication_fails(self):
+        user = SimpleNamespace(id=self.user["id"])
+        mentor = SimpleNamespace(id="mentor", org_id="org")
+        key = f"{self.key}:org_consent"
+        await set_json(self.redis, self.key, self.user)
+        await set_json(self.redis, key, {"org_id": "org", "share_with_mentor": True, "share_scope": "session"})
+        await set_json(self.redis, "session:shared", {"id": "shared", "user_id": user.id, "status": "completed"})
+        await self.redis.sadd("org:org:members", user.id)
+        await self.redis.sadd("org:org:mentors", mentor.id)
+        await self.redis.sadd(f"{self.key}:org_mentor_sessions", "shared")
+        self.assertEqual([row["session_id"] for row in await org_service.list_mentor_shared_sessions(self.redis, mentor)],
+                         ["shared"])
+
+        with patch.object(document_updates, "refresh_json_cache", side_effect=OSError("cache unavailable")):
+            with self.assertRaisesRegex(OSError, "cache unavailable"):
+                await update_org_consent(self.redis, user.id, share_with_mentor=False)
+
+        self.assertFalse((await mongo_store.find_by_cache_key(key))["share_with_mentor"])
+        self.assertTrue(json.loads(await self.redis.get(key))["share_with_mentor"])
+        self.assertEqual(await org_service.list_mentor_shared_sessions(self.redis, mentor), [])
+        with self.assertRaises(HTTPException) as rejected:
+            await org_service.share_session_with_mentor(self.redis, user, "shared")
+        self.assertEqual(rejected.exception.status_code, 400)
 
     async def test_org_join_claims_membership_once(self):
         await set_json(self.redis, self.key, self.user)

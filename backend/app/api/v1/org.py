@@ -19,6 +19,7 @@ from app.models.schemas import (
     UserInDB,
 )
 from app.services import org_service
+from app.services.org_consent import update_org_consent
 
 router = APIRouter(prefix="/org", tags=["org"])
 
@@ -137,9 +138,9 @@ async def patch_my_org_consent(
     current_user: UserInDB = Depends(get_current_user),
     redis: Redis = Depends(get_redis),
 ) -> OrgMembershipView:
-    await org_service.update_org_consent(
+    await update_org_consent(
         redis,
-        current_user,
+        current_user.id,
         share_with_mentor=payload.share_with_mentor,
         share_scope=payload.share_scope,
         cohort=payload.cohort,
