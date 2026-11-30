@@ -561,6 +561,63 @@ async def check_probe_counter_recovery(redis):
     print("PASS: probe counter resumed before and after MongoDB commits without duplicating either event")
 
 
+async def check_qualified_activation_recovery(redis):
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.research.auto_fields import get_auto_fields, get_auto_metadata, pending_qualified_activations
+    from app.research.events import read_event_stream
+    from app.research.keys import auto_hash_key
+    from app.research.pipeline import emit_server_event
+    from app.services.research_survey_service import run_daily_derive
+    from app.services.task_stats_service import get_task_stats
+
+    invitee, inviter = "activation-smoke-invitee", "activation-smoke-inviter"
+    consent = {"accepted": True, "accepted_at": "2026-01-01T00:00:00+00:00"}
+    await set_json(redis, f"user:{invitee}", {"id": invitee, "research_consent": consent, "referred_by": inviter})
+    await set_json(redis, f"user:{inviter}", {"id": inviter, "research_consent": consent, "referral_incentive": "cash"})
+    await emit_server_event(redis, invitee, "task_page.viewed", {"slug": "activation-smoke-task"})
+    await emit_server_event(redis, invitee, "interview.answer.submit", {"text_length": 42})
+    await emit_server_event(redis, invitee, "answer.revise")
+
+    records = mongo_store.collection("surveys")
+    write = records.update_one
+
+    async def fail_before_inviter_counter(query, update, **kwargs):
+        if "fields.referral_qualified_invitees" in update.get("$set", {}):
+            raise OSError("inviter counter unavailable")
+        return await write(query, update, **kwargs)
+
+    with patch.object(records, "update_one", side_effect=fail_before_inviter_counter):
+        await asyncio.gather(*(emit_server_event(redis, invitee, "feedback.view") for _ in range(2)))
+    assert (await get_auto_fields(redis, invitee))["qualified_activation"] == 1
+    assert await redis.hget(auto_hash_key(invitee), "qualified_activation") == "1"
+    assert (await get_task_stats(redis, "activation-smoke-task"))["qualified_activation"] == 1
+    assert "referral_qualified_invitees" not in await get_auto_fields(redis, inviter)
+
+    evaluate = redis.eval
+
+    async def lose_reward_confirmation(script, *args):
+        result = await evaluate(script, *args)
+        if "RPUSH" in script:
+            raise OSError("connection lost after recording reward")
+        return result
+
+    with patch.object(redis, "eval", side_effect=lose_reward_confirmation):
+        await run_daily_derive(redis, inviter)
+    assert len([row async for row in pending_qualified_activations(inviter)]) == 1
+    await asyncio.gather(run_daily_derive(redis, invitee), run_daily_derive(redis, inviter))
+    assert [row async for row in pending_qualified_activations(invitee)] == []
+    assert (await get_task_stats(redis, "activation-smoke-task"))["qualified_activation"] == 1
+    assert (await get_auto_fields(redis, inviter))["referral_qualified_invitees"] == 1
+    [raw] = await redis.lrange(f"research:reward:{inviter}", 0, -1)
+    reward = json.loads(raw)
+    assert reward["incentive_type"] == "cash" and reward["props"] == {"invitee_id": invitee}
+    [event] = await read_event_stream(redis, inviter)
+    assert event["event"] == "referral.qualified_activation"
+    assert event["props"]["source_event_id"] == (await get_auto_metadata(redis, invitee))["qualified_activation"]["source_event_id"]
+    print("PASS: one qualified activation survived concurrent views, counter interruption and a lost reward reply")
+
+
 async def check_expired_event_append(redis):
     from app.core.migration import migrate_redis_to_mongo
     from app.core.mongo_client import mongo_store
@@ -2246,6 +2303,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     await check_scoring_event_recovery(client)
                     await check_feedback_survey_confirmation(client)
                     await check_probe_counter_recovery(client)
+                    await check_qualified_activation_recovery(client)
                     await check_expired_event_append(client)
                     await check_consent_event_recovery(client)
                     await check_survey_cycle_withdrawal(client)

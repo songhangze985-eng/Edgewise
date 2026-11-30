@@ -1,22 +1,29 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from redis.asyncio import Redis
 
 from app.core.redis_client import get_durable_json, get_json
+from app.research.auto_fields import acknowledge_qualified_activation, pending_qualified_activations
 from app.research.derive import derive_event_fields
-from app.services.referral_reward_service import append_reward_entry
+from app.research.event_delivery import deliver_event_with_receipt
 from app.research.events import (
     CONSENT_TRANSITION_EVENTS,
     INSTITUTIONAL_EVENTS,
     POSTTEST_OPEN_EVENT,
+    REFERRAL_QUALIFIED_ACTIVATION_EVENT,
     append_research_event,
     event_matches_consent_cycle,
     user_has_research_consent,
 )
 from app.research.survey_engine import handle_survey_trigger_event
+from app.services.referral_reward_service import record_qualified_referral_reward
+from app.services.task_stats_service import record_qualified_task_activation
+
+logger = logging.getLogger(__name__)
 
 
 async def on_research_event(
@@ -68,12 +75,12 @@ async def on_research_event(
         or event in ("research.arm.assigned", POSTTEST_OPEN_EVENT)
     ):
         if not skip_derivation:
-            newly_qualified = await derive_event_fields(
+            activation = await derive_event_fields(
                 redis, user_id, event, props, event_id=event_id, receipt_id=receipt_id, occurred_at=occurred_at,
-                consent=(user_data or {}).get("research_consent"),
+                consent=(user_data or {}).get("research_consent"), inviter_id=(user_data or {}).get("referred_by"),
             )
-            if newly_qualified:
-                await _record_referral_activation(redis, user_id, event_id=event_id)
+            if activation:
+                await _deliver_qualified_activation(redis, activation)
         if before_survey is not None and not await before_survey():
             return None
         await handle_survey_trigger_event(redis, user_id, event, props, event_id=event_id, receipt_id=receipt_id)
@@ -90,35 +97,44 @@ async def emit_server_event(
     await on_research_event(redis, user_id, event, props=props or {})
 
 
-async def _record_referral_activation(
-    redis: Redis,
-    invitee_id: str,
-    *,
-    event_id: str | None = None,
-) -> None:
-    invitee = await get_json(redis, f"user:{invitee_id}") or {}
-    inviter_id = invitee.get("referred_by")
-    if not inviter_id:
-        return
-
-    inviter = await get_json(redis, f"user:{inviter_id}") or {}
-    incentive = inviter.get("referral_incentive") or "none"
-
-    await emit_server_event(
-        redis,
-        inviter_id,
-        "referral.qualified_activation",
-        {
-            "invitee_id": invitee_id,
-            "referral_incentive": incentive,
-            "source_event_id": event_id,
-        },
+async def deliver_research_event(
+    redis: Redis, user_id: str, item: dict[str, Any], *, receipt_id: str | None, dispatch: bool = True,
+) -> dict[str, Any]:
+    return await deliver_event_with_receipt(
+        redis, user_id, item, receipt_id=receipt_id, dispatch=on_research_event if dispatch else None,
     )
-    await append_reward_entry(
-        redis,
-        inviter_id,
-        incentive_type=incentive,
-        trigger_event="referral.qualified_activation",
-        status="recorded",
-        props={"invitee_id": invitee_id},
-    )
+
+
+async def replay_pending_qualified_activations(redis: Redis, user_id: str | None = None) -> None:
+    async for activation in pending_qualified_activations(user_id):
+        await _deliver_qualified_activation(redis, activation)
+
+
+async def _deliver_qualified_activation(redis: Redis, activation: dict[str, Any]) -> None:
+    key, invitee_id = activation["key"], activation["user_id"]
+    try:
+        if activation["task_slug"]:
+            await record_qualified_task_activation(redis, activation["task_slug"], key)
+        referral = activation.get("referral")
+        if referral:
+            inviter_id, incentive = referral["inviter_id"], referral["incentive"]
+            if "cycles" in referral:
+                item = {
+                    "event": REFERRAL_QUALIFIED_ACTIVATION_EVENT,
+                    "ts": activation["occurred_at"],
+                    "consent_cycle": referral["cycles"]["_consent_accepted_at"],
+                    "props": {
+                        "invitee_id": invitee_id, "referral_incentive": incentive,
+                        "source_event_id": activation["source_event_id"], **referral["cycles"],
+                    },
+                }
+                outcome = await deliver_research_event(redis, inviter_id, item, receipt_id=f"research:activation:{key}")
+                if outcome["status"] not in ("accepted", "duplicate") and outcome.get("reason") != "consent_required":
+                    return
+            await record_qualified_referral_reward(
+                redis, inviter_id, invitee_id, activation_key=key, incentive=incentive,
+                occurred_at=activation["occurred_at"],
+            )
+        await acknowledge_qualified_activation(key)
+    except Exception:
+        logger.exception("Qualified activation remains pending for %s", key)

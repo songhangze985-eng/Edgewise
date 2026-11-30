@@ -11,7 +11,7 @@ from redis.asyncio import Redis
 
 from app.core.document_updates import Unchanged, update_cached_document
 from app.core.mongo_client import mongo_store
-from app.research.event_delivery import deliver_research_event
+from app.research.pipeline import deliver_research_event
 
 PENDING_CONSENT_EVENTS = "research_consent_pending_events"
 logger = logging.getLogger(__name__)

@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from redis.asyncio import Redis
 
 from app.core.redis_client import get_durable_json
-from app.research.event_delivery import deliver_research_event
+from app.research.pipeline import deliver_research_event
 from app.research.events import user_has_research_consent
 from app.research.keys import SURVEY_ITEMS_VERSION, survey_storage_id
 from app.research.survey_answers import (

@@ -143,6 +143,7 @@ ALLOWED_CLIENT_EVENTS = frozenset(
 CONSENT_TRANSITION_EVENTS = frozenset({"research.consent.granted", "research.consent.withdrawn"})
 POSTTEST_OPEN_EVENT = "posttest.open"
 REFERRAL_BOUND_EVENT = "referral.bound"
+REFERRAL_QUALIFIED_ACTIVATION_EVENT = "referral.qualified_activation"
 ORG_JOINED_EVENT = "org.joined"
 ORG_MENTOR_SHARE_EVENT = "org.mentor_share"
 WORKSHOP_COMPLETED_EVENT = "workshop.completed"
@@ -171,7 +172,7 @@ SERVER_EVENTS = CONSENT_TRANSITION_EVENTS | INSTITUTIONAL_EVENTS | frozenset(
         "reverse_qa.count",
         "share.card_created",
         "share.card_revoked",
-        "referral.qualified_activation",
+        REFERRAL_QUALIFIED_ACTIVATION_EVENT,
         "structured.category_score",
         "coding.run",
         "coding.submit",
@@ -334,7 +335,7 @@ async def append_research_event(
             if not await session_matches_consent_cycle(redis, user_id, props, consent):
                 return None
 
-    if event in (REFERRAL_BOUND_EVENT, "referral.qualified_activation"):
+    if event in (REFERRAL_BOUND_EVENT, REFERRAL_QUALIFIED_ACTIVATION_EVENT):
         invitee_id = props.get("invitee_id")
         if not isinstance(invitee_id, str) or not invitee_id:
             return None

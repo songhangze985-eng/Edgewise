@@ -4,13 +4,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from redis.asyncio import Redis
 
 from app.core.mongo_client import mongo_store
-from app.research import pipeline
 from app.research.derive import REPLAYABLE_DERIVATION_EVENTS
 from app.research.events import (
     CONSENT_TRANSITION_EVENTS,
@@ -45,8 +45,9 @@ async def get_stalled_event_receipt_counts() -> dict[str, int]:
     }
 
 
-async def deliver_research_event(
-    redis: Redis, user_id: str, item: dict[str, Any], *, receipt_id: str | None, dispatch: bool = True,
+async def deliver_event_with_receipt(
+    redis: Redis, user_id: str, item: dict[str, Any], *, receipt_id: str | None,
+    dispatch: Callable[..., Awaitable[str | None]] | None,
 ) -> dict[str, Any]:
     event_name, ts, props = item["event"], item["ts"], item["props"]
     dispatch_props = props
@@ -156,7 +157,7 @@ async def deliver_research_event(
                 user_id, event_name, props, entry_id,
                 saved_append.timestamp, saved_append.consent_cycle, append_receipt=receipt_key,
             )
-        if entry_id and dispatch:
+        if entry_id and dispatch is not None:
             if receipt_id and needs_storage_checkpoint:
                 await receipts.update_one(
                     {"_id": receipt_id, "phase": "stream_appended"},
@@ -188,7 +189,7 @@ async def deliver_research_event(
                 )
                 return bool(claim["matched_count"])
 
-            dispatched_id = await pipeline.on_research_event(
+            dispatched_id = await dispatch(
                 redis, user_id, event_name, props=dispatch_props, event_id=entry_id, skip_append=True,
                 occurred_at=ts,
                 skip_derivation=resume_survey, receipt_id=receipt_id,

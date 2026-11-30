@@ -15,6 +15,7 @@ from app.research.auto_fields import (
     get_auto_snapshot,
     get_auto_value_raw,
     increment_auto_counter,
+    record_qualified_activation,
     set_auto_field,
     set_auto_fields,
 )
@@ -22,6 +23,7 @@ from app.research.events import (
     CONSENT_TRANSITION_EVENTS,
     POSTTEST_OPEN_EVENT,
     REFERRAL_BOUND_EVENT,
+    REFERRAL_QUALIFIED_ACTIVATION_EVENT,
     completed_research_practice_at,
     current_cycle_posttest_dates,
     event_matches_consent_cycle,
@@ -53,6 +55,7 @@ _EVENT_COUNTER_FIELDS = {
     "share.card_opened": ("share_card_opens",),
     "referral.link.create": ("G7", "invites_sent"),
     "referral.link.send": ("G7", "invites_sent"),
+    REFERRAL_QUALIFIED_ACTIVATION_EVENT: ("referral_qualified_invitees",),
     "stt.error": ("H-tech", "tech_error_count"),
 }
 
@@ -156,31 +159,6 @@ def _position_to_role(position: str | None) -> str:
     return "其他"
 
 
-async def _recompute_qualified_activation(redis: Redis, user_id: str, event_id: str | None) -> bool:
-    auto = await get_auto_fields(redis, user_id)
-    answered = auto.get("F2a") == 1 or auto.get("answered_before_feedback") == 1
-    revision = auto.get("revision_action") in ("revised", "rejected_with_reason")
-    viewed = auto.get("feedback_viewed") == 1
-    prev = auto.get("qualified_activation")
-    if answered and viewed and revision and prev != 1:
-        await set_auto_field(redis, user_id, "qualified_activation", 1, source_event_id=event_id)
-        from app.services.task_stats_service import increment_task_stat
-
-        entry_tag_raw = await get_auto_value_raw(redis, user_id, "entry_task_tag")
-        if entry_tag_raw:
-            try:
-                entry_tag = json.loads(entry_tag_raw)
-            except (json.JSONDecodeError, TypeError):
-                entry_tag = entry_tag_raw
-            if isinstance(entry_tag, str) and entry_tag.strip():
-                await increment_task_stat(redis, entry_tag.strip(), "qualified_activation")
-
-        return True
-    elif "qualified_activation" not in auto:
-        await set_auto_field(redis, user_id, "qualified_activation", 0, source_event_id=event_id)
-    return False
-
-
 async def derive_event_fields(
     redis: Redis,
     user_id: str,
@@ -191,45 +169,45 @@ async def derive_event_fields(
     receipt_id: str | None = None,
     occurred_at: str | None = None,
     consent: dict[str, Any] | None = None,
-) -> bool:
-    """Apply event fields and report a new qualified activation to the dispatcher."""
+    inviter_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Apply event fields and return any newly committed qualified activation delivery."""
     if event in CONSENT_TRANSITION_EVENTS:
         user_data = await get_durable_json(redis, f"user:{user_id}") or {}
         consent = user_data.get("research_consent") or {}
         if not event_matches_consent_cycle(props, consent):
-            return False
+            return None
         if event == "research.consent.withdrawn":
             fields = {"consent_withdrawn": 1}
         else:
             created_at = _parse_ts(user_data.get("created_at"))
             recorded_at = _parse_ts(occurred_at) or datetime.now(timezone.utc)
             if not created_at or recorded_at - created_at > timedelta(hours=24):
-                return False
+                return None
             fields = {"A5-auto": 1, "is_first_use": 1}
         await set_auto_fields(redis, user_id, fields, source_event_id=event_id, consent=consent)
-        return False
+        return None
 
     counter = _EVENT_COUNTER_FIELDS.get(event)
     if counter:
         if event == "nav.change" and props.get("reselect") is not True:
-            return False
+            return None
         if event == "agent.message.user" and props.get("before_first_practice") is not True:
-            return False
+            return None
         if event in ("interview.followup.answer", "revision.probe_answered") and props.get("assigned"):
-            return False
+            return None
         await increment_auto_counter(
             redis, user_id, counter[0], event_id, aliases=counter[1:], receipt_id=receipt_id, consent=consent,
         )
-        return False
+        return None
 
     user_data = await get_json(redis, f"user:{user_id}") or {}
     if event == "task_page.viewed":
         slug = props.get("slug") or props.get("task_id")
+        fields = {"B1": props.get("entry_channel") or "search"}
         if slug:
-            await set_auto_field(redis, user_id, "B2", str(slug), source_event_id=event_id)
-            await set_auto_field(redis, user_id, "entry_task_tag", str(slug), source_event_id=event_id)
-        channel = props.get("entry_channel") or "search"
-        await set_auto_field(redis, user_id, "B1", channel, source_event_id=event_id)
+            fields.update(B2=str(slug), entry_task_tag=str(slug))
+        await set_auto_fields(redis, user_id, fields, source_event_id=event_id, consent=consent)
 
     elif event == "task.started":
         slug = props.get("slug") or props.get("task_id")
@@ -258,21 +236,16 @@ async def derive_event_fields(
 
     elif event == "landing.visit":
         channel, creator_id, content_id, task_tag = _match_entry_channel(props)
-        await set_auto_field(redis, user_id, "B1", channel, source_event_id=event_id)
+        fields = {"B1": channel}
         if creator_id:
-            await set_auto_field(redis, user_id, "creator_id", creator_id, source_event_id=event_id)
+            fields["creator_id"] = creator_id
         if content_id:
-            await set_auto_field(redis, user_id, "content_id", content_id, source_event_id=event_id)
+            fields["content_id"] = content_id
         if task_tag:
-            await set_auto_field(redis, user_id, "B2", task_tag, source_event_id=event_id)
-            await set_auto_field(redis, user_id, "entry_task_tag", task_tag, source_event_id=event_id)
+            fields.update(B2=task_tag, entry_task_tag=task_tag)
         if props.get("institution_id"):
-            await set_auto_field(
-                redis, user_id, "I5-auto", props["institution_id"], source_event_id=event_id
-            )
-            await set_auto_field(
-                redis, user_id, "institution_id", props["institution_id"], source_event_id=event_id
-            )
+            fields.update({"I5-auto": props["institution_id"], "institution_id": props["institution_id"]})
+        await set_auto_fields(redis, user_id, fields, source_event_id=event_id, consent=consent)
 
     elif event == "auth.register":
         await set_auto_field(redis, user_id, "A5-auto", 1, source_event_id=event_id)
@@ -379,18 +352,19 @@ async def derive_event_fields(
         text_len = int(props.get("text_length") or props.get("char_count") or 0)
         voice_sec = float(props.get("voice_duration_sec") or 0)
         if text_len >= 20 or voice_sec >= 15:
-            await set_auto_field(redis, user_id, "F2a", 1, source_event_id=event_id)
-            await set_auto_field(redis, user_id, "answered_before_feedback", 1, source_event_id=event_id)
+            await set_auto_fields(
+                redis, user_id, {"F2a": 1, "answered_before_feedback": 1}, source_event_id=event_id, consent=consent,
+            )
 
     elif event in ("feedback.view", "revision.feedback_shown"):
         if props.get("assigned"):
-            return False
-        await set_auto_field(redis, user_id, "feedback_viewed", 1, source_event_id=event_id)
-        return await _recompute_qualified_activation(redis, user_id, event_id)
+            return None
+        await set_auto_fields(redis, user_id, {"feedback_viewed": 1}, source_event_id=event_id, consent=consent)
+        return await record_qualified_activation(redis, user_id, event_id, consent=consent, inviter_id=inviter_id)
 
     elif event in ("answer.revise", "feedback.reject", "revision.submitted", "revision.decision"):
         if props.get("assigned"):
-            return False
+            return None
         if event in ("answer.revise", "revision.submitted"):
             action = "revised"
         elif event == "feedback.reject":
@@ -405,10 +379,11 @@ async def derive_event_fields(
                 action = "none"
         else:
             action = "none"
-        await set_auto_field(redis, user_id, "revision_action", action, source_event_id=event_id)
-        await set_auto_field(redis, user_id, "F2c", action, source_event_id=event_id)
-        await increment_auto_counter(redis, user_id, "revision_count", event_id)
-        return await _recompute_qualified_activation(redis, user_id, event_id)
+        await set_auto_fields(
+            redis, user_id, {"revision_action": action, "F2c": action}, source_event_id=event_id, consent=consent,
+        )
+        await increment_auto_counter(redis, user_id, "revision_count", event_id, consent=consent)
+        return await record_qualified_activation(redis, user_id, event_id, consent=consent, inviter_id=inviter_id)
 
     elif event in ("demo.viewed", "demo.view.start", "demo.view.stop"):
         if props.get("passive_time_ratio") is not None:
@@ -445,9 +420,6 @@ async def derive_event_fields(
     elif event == "pair.answered":
         await set_auto_field(redis, user_id, "pair_answer_submitted", 1, source_event_id=event_id)
 
-    elif event == "referral.qualified_activation":
-        await increment_auto_counter(redis, user_id, "referral_qualified_invitees", event_id)
-
     elif event == "interview.complete":
         session_id = props.get("session_id")
         if isinstance(session_id, str) and session_id and user_has_research_consent(user_data):
@@ -465,7 +437,7 @@ async def derive_event_fields(
     elif event == "payment.refunded":
         await set_auto_field(redis, user_id, "refunded", 1, source_event_id=event_id)
 
-    return False
+    return None
 
 
 async def derive_daily_aggregates(redis: Redis, user_id: str) -> None:

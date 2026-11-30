@@ -10,7 +10,7 @@ from redis.asyncio import Redis
 
 from app.core.mongo_client import ORG_MENTOR_SHARE_DOC_TYPE, ORG_WORKSHOP_COMPLETION_DOC_TYPE, mongo_store
 from app.core.redis_client import get_durable_json
-from app.research.event_delivery import deliver_research_event
+from app.research.pipeline import deliver_research_event
 from app.research.events import user_has_research_consent
 
 logger = logging.getLogger(__name__)

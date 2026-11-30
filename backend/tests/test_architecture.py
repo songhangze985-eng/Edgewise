@@ -46,6 +46,14 @@ class TestArchitecture(unittest.TestCase):
             if isinstance(node, ast.Attribute):
                 self.assertNotEqual(node.attr, "set_json", f"{source}:{node.lineno}")
 
+    def test_research_pipeline_owns_receipted_event_dispatch(self):
+        root = Path(__file__).resolve().parents[1] / "app"
+        for source in root.rglob("*.py"):
+            for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.ImportFrom) and node.module == "app.research.event_delivery":
+                    if any(alias.name == "deliver_event_with_receipt" for alias in node.names):
+                        self.assertEqual(source, root / "research/pipeline.py", f"{source}:{node.lineno}")
+
     def test_org_storage_keys_belong_to_their_domain_services(self):
         root = Path(__file__).resolve().parents[1] / "app"
         for source in root.rglob("*.py"):

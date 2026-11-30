@@ -21,7 +21,7 @@ from app.core.index_store import (
 )
 from app.core.mongo_client import mongo_store
 from app.core.redis_client import get_durable_json, get_json, set_json
-from app.research.event_delivery import deliver_research_event
+from app.research.pipeline import deliver_research_event
 from app.research.events import REFERRAL_BOUND_EVENT, user_has_research_consent
 from app.research.experiment_config import session_counts_toward_activation
 from app.research.referral_binding import REFERRAL_BINDING, referral_binding_key

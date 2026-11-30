@@ -10,7 +10,7 @@ from redis.asyncio import Redis
 
 from app.core.redis_client import get_json
 from app.models.schemas import ResearchClientEvent
-from app.research.event_delivery import deliver_research_event
+from app.research.pipeline import deliver_research_event
 from app.research.events import (
     ALLOWED_CLIENT_EVENTS,
     get_survey_offer,

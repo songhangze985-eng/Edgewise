@@ -15,7 +15,7 @@ from app.core.mongo_client import mongo_store
 from app.core.redis_client import get_durable_json
 from app.models.schemas import UserInDB
 from app.models.session_records import SESSION_RESEARCH_ACTORS, SESSION_RESEARCH_DELIVERIES
-from app.research.event_delivery import deliver_research_event
+from app.research.pipeline import deliver_research_event
 from app.research.events import user_has_research_consent
 from app.services.session_access import update_accessible_session
 

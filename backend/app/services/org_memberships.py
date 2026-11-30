@@ -12,7 +12,7 @@ from redis.asyncio import Redis
 from app.core.document_updates import DocumentUpdateConflict, Unchanged, update_cached_document, update_document
 from app.core.mongo_client import ORG_MEMBERSHIP_DOC_TYPE, mongo_store
 from app.core.redis_client import get_durable_json, refresh_json_cache
-from app.research.event_delivery import deliver_research_event
+from app.research.pipeline import deliver_research_event
 from app.research.events import ORG_JOINED_EVENT, user_has_research_consent
 from app.services.org_directory import get_org
 

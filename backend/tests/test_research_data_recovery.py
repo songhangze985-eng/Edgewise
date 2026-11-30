@@ -21,7 +21,7 @@ from app.core.redis_client import set_json
 from app.core.index_store import get_all_user_ids, get_user_session_ids, index_add_user_session, index_user_registration
 from app.models.schemas import ResearchConsentUpdate, ResearchEventsBatch, ResearchFollowupUpdate
 from app.models.session_records import SESSION_RESEARCH_DELIVERIES
-from app.research.auto_fields import get_auto_fields, get_auto_metadata, set_auto_field
+from app.research.auto_fields import get_auto_fields, get_auto_metadata, pending_qualified_activations, set_auto_field
 from app.research.derive import derive_daily_aggregates, derive_event_fields
 from app.research.admin_stats.loader import aggregate_trigger_rows, load_cohort, load_user_timeline, summarize_event_identifiers
 from app.research.admin_stats.metrics import compute_overview, compute_passive
@@ -45,6 +45,7 @@ from app.services.session_access import update_accessible_session
 from app.services.research_service import _pick_balanced_arm, get_posttest_status, submit_posttest_answer, _iter_consented_sessions, export_research_jsonl, export_research_csv
 from app.core.index_store import get_referral_invitee_ids
 from app.services.series_service import list_series, upsert_series
+from app.services.task_stats_service import get_task_stats
 from test_mongo_cache_ratelimit_memory import FakeRedis
 
 
@@ -695,6 +696,137 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         referral = next(event for event in events if event["event"] == "referral.qualified_activation")
         meta = await get_auto_metadata(self.redis, "u1")
         self.assertEqual(referral["props"]["source_event_id"], meta["qualified_activation"]["source_event_id"])
+
+    async def test_concurrent_feedback_claims_only_one_qualified_activation(self):
+        consent = {"accepted": True}
+        await set_json(self.redis, "user:u1", {"id": "u1", "research_consent": consent, "referred_by": "inviter"})
+        await set_json(self.redis, "user:inviter", {"id": "inviter", "research_consent": consent})
+        await set_auto_field(self.redis, "u1", "F2a", 1)
+        await set_auto_field(self.redis, "u1", "revision_action", "revised")
+        records = mongo_store.collection("surveys")
+        write = records.update_one
+        first_waiting, second_finished = asyncio.Event(), asyncio.Event()
+
+        async def delay_first_claim(query, update, **kwargs):
+            if update.get("$set", {}).get("fields.qualified_activation") == 1 and not first_waiting.is_set():
+                first_waiting.set()
+                await second_finished.wait()
+            return await write(query, update, **kwargs)
+
+        async def second_view():
+            await first_waiting.wait()
+            try:
+                await emit_server_event(self.redis, "u1", "feedback.view")
+            finally:
+                second_finished.set()
+
+        with patch.object(records, "update_one", side_effect=delay_first_claim):
+            await asyncio.wait_for(asyncio.gather(
+                emit_server_event(self.redis, "u1", "feedback.view"), second_view(),
+            ), timeout=2)
+
+        self.assertEqual((await get_auto_fields(self.redis, "u1"))["qualified_activation"], 1)
+        self.assertEqual((await get_auto_fields(self.redis, "inviter"))["referral_qualified_invitees"], 1)
+        self.assertEqual(len(self.redis.lists["research:reward:inviter"]), 1)
+        events = await read_event_stream(self.redis, "u1")
+        views = [event for event in events if event["event"] == "feedback.view"]
+        self.assertEqual(len(views), 2)
+        self.assertEqual((await get_auto_metadata(self.redis, "u1"))["qualified_activation"]["source_event_id"],
+                         views[1]["id"])
+
+    async def test_delayed_unqualified_cache_write_cannot_replace_qualified_activation(self):
+        await set_auto_field(self.redis, "u1", "F2a", 1)
+        key = auto_hash_key("u1")
+        zero_waiting, one_finished = asyncio.Event(), asyncio.Event()
+
+        def delay_zero(write):
+            async def write_after_qualification(hash_key, field, value):
+                if hash_key == key and field == "qualified_activation" and value == "0":
+                    zero_waiting.set()
+                    await one_finished.wait()
+                return await write(hash_key, field, value)
+            return write_after_qualification
+
+        async def qualify():
+            await zero_waiting.wait()
+            try:
+                await emit_server_event(self.redis, "u1", "answer.revise")
+            finally:
+                one_finished.set()
+
+        with (
+            patch.object(self.redis, "hset", side_effect=delay_zero(self.redis.hset)),
+            patch.object(self.redis, "hsetnx", side_effect=delay_zero(self.redis.hsetnx)),
+        ):
+            await asyncio.wait_for(asyncio.gather(emit_server_event(self.redis, "u1", "feedback.view"), qualify()), 2)
+        self.assertEqual(await self.redis.hget(key, "qualified_activation"), "1")
+        metadata = await self.redis.hget(auto_meta_key("u1"), "qualified_activation")
+        self.assertEqual(json.loads(metadata), (await get_auto_metadata(self.redis, "u1"))["qualified_activation"])
+
+    async def test_daily_derive_resumes_qualified_activation_after_counter_and_reward_faults(self):
+        consent = {"accepted": True}
+        await set_json(self.redis, "user:u1", {"id": "u1", "research_consent": consent, "referred_by": "inviter"})
+        await set_json(self.redis, "user:inviter", {"id": "inviter", "research_consent": consent, "referral_incentive": "cash"})
+        for field, value in {"F2a": 1, "revision_action": "revised", "entry_task_tag": "activation-task"}.items():
+            await set_auto_field(self.redis, "u1", field, value)
+        await self.redis.hset("task:activation-task:stats", "qualified_activation", "4")
+        records = mongo_store.collection("surveys")
+        write = records.update_one
+
+        async def interrupt_counter(query, update, **kwargs):
+            if "fields.referral_qualified_invitees" in update.get("$set", {}):
+                raise OSError("counter failed before write")
+            return await write(query, update, **kwargs)
+
+        with patch.object(records, "update_one", side_effect=interrupt_counter):
+            await emit_server_event(self.redis, "u1", "feedback.view")
+        self.assertEqual((await get_auto_fields(self.redis, "u1"))["qualified_activation"], 1)
+        self.assertNotIn("referral_qualified_invitees", await get_auto_fields(self.redis, "inviter"))
+        self.assertEqual((await get_task_stats(self.redis, "activation-task"))["qualified_activation"], 5)
+        await set_auto_field(self.redis, "u1", "entry_task_tag", "later-task")
+        await run_daily_derive(self.redis, "unrelated")
+        self.assertNotIn("research:reward:inviter", self.redis.lists)
+
+        evaluate = self.redis.eval
+
+        async def lose_reward_confirmation(script, *args):
+            result = await evaluate(script, *args)
+            if "RPUSH" in script:
+                raise OSError("connection lost after recording reward")
+            return result
+
+        with patch.object(self.redis, "eval", side_effect=lose_reward_confirmation):
+            await run_daily_derive(self.redis, "inviter")
+        self.assertEqual(len([row async for row in pending_qualified_activations("inviter")]), 1)
+        self.assertEqual(len(self.redis.lists["research:reward:inviter"]), 1)
+        await asyncio.gather(run_daily_derive(self.redis, "inviter"), run_daily_derive(self.redis, "u1"))
+
+        self.assertEqual([row async for row in pending_qualified_activations(None)], [])
+        self.assertEqual((await get_task_stats(self.redis, "activation-task"))["qualified_activation"], 5)
+        self.assertEqual((await get_task_stats(self.redis, "later-task"))["qualified_activation"], 0)
+        self.assertEqual((await get_auto_fields(self.redis, "inviter"))["referral_qualified_invitees"], 1)
+        self.assertEqual(len(self.redis.lists["research:reward:inviter"]), 1)
+        self.assertEqual([event["event"] for event in await read_event_stream(self.redis, "inviter")],
+                         ["referral.qualified_activation"])
+
+    async def test_pending_activation_does_not_publish_referral_into_a_new_consent_cycle(self):
+        consent = {"accepted": True, "accepted_at": "2026-01-01T00:00:00+00:00"}
+        await set_json(self.redis, "user:u1", {"id": "u1", "research_consent": consent, "referred_by": "inviter"})
+        await set_json(self.redis, "user:inviter", {"id": "inviter", "research_consent": consent, "referral_incentive": "cash"})
+        for field, value in {"F2a": 1, "revision_action": "revised", "entry_task_tag": "task"}.items():
+            await set_auto_field(self.redis, "u1", field, value)
+        with patch("app.research.pipeline.record_qualified_task_activation", side_effect=OSError("redis unavailable")):
+            await emit_server_event(self.redis, "u1", "feedback.view")
+        new_consent = {"accepted": True, "accepted_at": "2026-02-01T00:00:00+00:00", "had_declined": True}
+        await set_json(self.redis, "user:inviter", {
+            "id": "inviter", "research_consent": new_consent, "referral_incentive": "task_equity",
+        })
+        await run_daily_derive(self.redis, "inviter")
+        self.assertEqual(await read_event_stream(self.redis, "inviter"), [])
+        self.assertNotIn("referral_qualified_invitees", await get_auto_fields(self.redis, "inviter"))
+        self.assertEqual([row async for row in pending_qualified_activations(None)], [])
+        [reward] = self.redis.lists["research:reward:inviter"]
+        self.assertEqual(json.loads(reward)["incentive_type"], "cash")
 
     async def test_stats_recalculation_after_generation_changes_mid_request(self):
         from app.research.admin_stats.cache import invalidate_stats_cache
@@ -1402,7 +1534,7 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcomes[0]["status"], "retry")
             trigger.assert_not_awaited()
             await mongo_store.collection("surveys").update_one(
-                {"_id": auto_hash_key(user.id)}, {"$unset": {"_counter_receipts": ""}}, upsert=False,
+                {"_id": auto_hash_key(user.id)}, {"$set": {"_counter_receipts": {}}}, upsert=False,
             )
             results = await asyncio.gather(
                 ingest_events(self.redis, user, [item]),

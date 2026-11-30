@@ -8,7 +8,7 @@ from typing import Any
 from redis.asyncio import Redis
 
 from app.core.mongo_client import mongo_store
-from app.research.event_delivery import deliver_research_event
+from app.research.pipeline import deliver_research_event
 
 POSTTEST_SUBMISSION_DOC_TYPE = "posttest_submission_receipt"
 logger = logging.getLogger(__name__)

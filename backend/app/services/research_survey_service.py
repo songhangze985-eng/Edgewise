@@ -22,6 +22,7 @@ from app.research.derive import derive_daily_aggregates, get_report_auto_fields
 from app.research.client_events import ingest_client_events
 from app.research.events import current_cycle_posttest_dates, event_times_in_consent_cycle, get_survey_offer, user_has_research_consent
 from app.research.keys import RULE_VERSION, SURVEY_ITEMS_VERSION
+from app.research.pipeline import replay_pending_qualified_activations
 from app.research.survey_answers import get_survey_answers
 from app.research.survey_engine import get_pending_survey_items, load_survey_items
 from app.research.survey_responses import record_survey_response
@@ -150,6 +151,7 @@ async def run_daily_derive(redis: Redis, user_id: str | None = None) -> int:
     await replay_pending_org_joins(redis, user_id or None)
     await replay_pending_org_activity(redis, user_id or None)
     await replay_pending_session_events(redis, user_id or None)
+    await replay_pending_qualified_activations(redis, user_id or None)
     if user_id:
         await derive_daily_aggregates(redis, user_id)
         return 1

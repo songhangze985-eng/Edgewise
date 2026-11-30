@@ -19,6 +19,7 @@ from app.research.events import (
     CONSENT_TRANSITION_EVENTS,
     POSTTEST_OPEN_EVENT,
     REFERRAL_BOUND_EVENT,
+    REFERRAL_QUALIFIED_ACTIVATION_EVENT,
     append_research_event,
     completed_research_practice_at,
     current_cycle_posttest_dates,
@@ -42,7 +43,7 @@ MAX_POPUPS_PER_24H = 2
 
 BLOCKED_CONTEXTS = frozenset({"interview_room", "lgd_room"})
 SURVEY_COUNTER_RECEIPT_EVENTS = frozenset({"feedback.view"})
-_SURVEY_NOOP_EVENTS = frozenset({"answer.revise", "feedback.reject", REFERRAL_BOUND_EVENT})
+_SURVEY_NOOP_EVENTS = frozenset({"answer.revise", "feedback.reject", REFERRAL_BOUND_EVENT, REFERRAL_QUALIFIED_ACTIVATION_EVENT})
 
 TRIGGER_EVENT_MAP = {
     "research.consent.granted": "consent_granted",

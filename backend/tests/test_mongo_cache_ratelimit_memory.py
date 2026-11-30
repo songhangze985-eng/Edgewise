@@ -143,6 +143,13 @@ class FakeRedis:
         self.hashes.setdefault(key, {})[field] = value
         return 1
 
+    async def hsetnx(self, key: str, field: str, value: str):
+        fields = self.hashes.setdefault(key, {})
+        if field in fields:
+            return 0
+        fields[field] = value
+        return 1
+
     async def zadd(self, key: str, mapping: dict[str, float], *, lt: bool = False, ch: bool = False):
         items = self.zsets.setdefault(key, {})
         count = 0
@@ -207,8 +214,20 @@ class FakeRedis:
         return entry_id
 
 
-    async def eval(self, script, key_count, stream, receipt, event, ts, props, cycle, deadline):
-        assert key_count == 2 and "XADD" in script
+    async def eval(self, script, key_count, stream, receipt, *args):
+        assert key_count == 2
+        if "HINCRBY" in script or "RPUSH" in script:
+            activation_key = args[0]
+            if not await self.sismember(receipt, activation_key):
+                if "HINCRBY" in script:
+                    stats = self.hashes.setdefault(stream, {})
+                    stats["qualified_activation"] = str(int(stats.get("qualified_activation", 0)) + 1)
+                else:
+                    await self.rpush(stream, args[1])
+                await self.sadd(receipt, activation_key)
+            return None
+        assert "XADD" in script
+        event, ts, props, cycle, deadline = args
         saved = await self.get(receipt)
         if saved is not None:
             return saved

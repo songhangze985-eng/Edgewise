@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
 from typing import Any
 
 from redis.asyncio import Redis
 
+from app.research.events import REFERRAL_QUALIFIED_ACTIVATION_EVENT
 from app.research.experiment_config import FORCED_BY_ARM
 
 REFERRAL_INCENTIVE_OPTIONS = ("task_equity", "cash", "none")
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+_APPEND_QUALIFIED_REWARD = """
+if redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 0 then
+    redis.call('RPUSH', KEYS[1], ARGV[2])
+    redis.call('SADD', KEYS[2], ARGV[1])
+end
+"""
 
 
 def pick_referral_incentive_for_user(user_id: str) -> str:
@@ -38,20 +42,18 @@ def apply_experiment_referral_incentive(user_data: dict[str, Any], assigned_at: 
     return True
 
 
-async def append_reward_entry(
-    redis: Redis,
-    user_id: str,
-    *,
-    incentive_type: str,
-    trigger_event: str,
-    status: str = "pending",
-    props: dict[str, Any] | None = None,
+async def record_qualified_referral_reward(
+    redis: Redis, inviter_id: str, invitee_id: str, *, activation_key: str, incentive: str, occurred_at: str,
 ) -> None:
     entry = {
-        "incentive_type": incentive_type,
-        "trigger_event": trigger_event,
-        "status": status,
-        "ts": _now_iso(),
-        "props": props or {},
+        "incentive_type": incentive,
+        "trigger_event": REFERRAL_QUALIFIED_ACTIVATION_EVENT,
+        "status": "recorded",
+        "ts": occurred_at,
+        "props": {"invitee_id": invitee_id},
     }
-    await redis.rpush(f"research:reward:{user_id}", json.dumps(entry, ensure_ascii=False))
+    key = f"research:reward:{inviter_id}"
+    await redis.eval(
+        _APPEND_QUALIFIED_REWARD, 2, key, f"{key}:activation_receipts", activation_key,
+        json.dumps(entry, ensure_ascii=False),
+    )
