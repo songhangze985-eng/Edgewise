@@ -14,6 +14,7 @@ from app.core.mongo_client import ORG_WORKSHOP_COMPLETION_DOC_TYPE, key_to_colle
 from app.core.redis_client import get_durable_json, get_json, set_json
 from app.research.event_delivery import deliver_research_event
 from app.research.events import WORKSHOP_COMPLETED_EVENT, user_has_research_consent
+from app.services.org_directory import get_org
 from app.services.org_memberships import is_org_member
 
 _WORKSHOP_MODES = frozenset({"revision", "pair"})
@@ -34,7 +35,7 @@ async def add_workshop(
     mode: str,
     task_slug: str = "",
 ) -> dict[str, Any]:
-    if not await get_json(redis, f"org:{org_id}"):
+    if not await get_org(redis, org_id):
         raise HTTPException(status_code=404, detail="机构不存在")
     if mode not in _WORKSHOP_MODES:
         raise HTTPException(status_code=400, detail="无效的工作坊模式")

@@ -11,9 +11,10 @@ from redis.asyncio import Redis
 
 from app.core.document_updates import DocumentUpdateConflict, Unchanged, update_cached_document, update_document
 from app.core.mongo_client import ORG_MEMBERSHIP_DOC_TYPE, mongo_store
-from app.core.redis_client import get_durable_json, get_json, refresh_json_cache
+from app.core.redis_client import get_durable_json, refresh_json_cache
 from app.research.event_delivery import deliver_research_event
 from app.research.events import ORG_JOINED_EVENT, user_has_research_consent
+from app.services.org_directory import get_org
 
 VALID_SHARE_SCOPES = frozenset({"session", "all"})
 _JOINED_STATES = ("publishing", "joined")
@@ -75,7 +76,7 @@ async def user_org_role(
         account = await get_durable_json(redis, f"user:{user_id}")
     if (account and org_id in _mentor_org_ids(account)) or await redis.sismember(f"org:{org_id}:mentors", user_id):
         return "mentor"
-    org = await get_json(redis, f"org:{org_id}")
+    org = await get_org(redis, org_id)
     if org and user_id in (org.get("admin_user_ids") or []):
         return "admin"
     if await is_org_member(redis, org_id, user_id):
@@ -84,7 +85,7 @@ async def user_org_role(
 
 
 async def add_org_mentor(redis: Redis, org_id: str, mentor_user_id: str) -> None:
-    org = await get_json(redis, f"org:{org_id}")
+    org = await get_org(redis, org_id)
     if not org:
         raise HTTPException(status_code=404, detail="机构不存在")
 

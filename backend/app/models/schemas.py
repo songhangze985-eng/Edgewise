@@ -886,12 +886,3 @@ class OrgMentorAdd(APIModel):
 
 class OrgShareSession(APIModel):
     session_id: str = Field(min_length=8, max_length=64)
-
-
-class OrgUpdate(APIModel):
-    name: str | None = Field(default=None, max_length=200)
-    pilot_period: str | None = Field(default=None, max_length=120)
-    service_description: str | None = Field(default=None, max_length=2000)
-    fee_paid: bool | None = None
-    invite_method: str | None = Field(default=None, max_length=64)
-    human_coaching: bool | None = None

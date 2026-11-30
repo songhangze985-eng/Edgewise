@@ -2,20 +2,18 @@
 
 from __future__ import annotations
 
-import secrets
-from datetime import datetime, timezone
 from typing import Any
-from uuid import uuid4
 
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
 from app.core.index_store import get_user_session_ids
-from app.core.redis_client import get_durable_json, get_json, set_json
+from app.core.redis_client import get_durable_json, get_json
 from app.models.schemas import UserInDB
 from app.research.events import ORG_MENTOR_SHARE_EVENT
 from app.research.pipeline import emit_server_event
 from app.services.org_aggregate import build_org_aggregate
+from app.services.org_directory import get_org, get_org_by_invite_code, list_orgs
 from app.services.org_memberships import (
     VALID_SHARE_SCOPES,
     get_org_consent,
@@ -25,21 +23,6 @@ from app.services.org_memberships import (
     user_org_role,
 )
 from app.services.org_workshops import get_org_workshops, get_workshop_completions
-
-
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _invite_code() -> str:
-    return secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:8].upper()
-
-
-async def _get_org_id_by_code(redis: Redis, code: str) -> str | None:
-    normalized = code.strip().upper()
-    if not normalized:
-        return None
-    return await redis.get(f"org:invite_code:{normalized}")
 
 
 async def assert_org_admin_or_platform(
@@ -52,57 +35,14 @@ async def assert_org_admin_or_platform(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="需要机构管理员权限")
 
 
-async def create_org(
-    redis: Redis,
-    *,
-    name: str,
-    pilot_period: str,
-    service_description: str,
-    fee_paid: bool = False,
-    invite_method: str = "admin_invite",
-    human_coaching: bool = False,
-    admin_user_ids: list[str] | None = None,
-) -> dict[str, Any]:
-    org_id = uuid4().hex[:16]
-    code = _invite_code()
-    for _ in range(10):
-        if not await redis.exists(f"org:invite_code:{code}"):
-            break
-        code = _invite_code()
-    else:
-        raise HTTPException(status_code=500, detail="Could not allocate org invite code")
-
-    now = _now_iso()
-    record = {
-        "id": org_id,
-        "name": name.strip(),
-        "pilot_period": pilot_period.strip(),
-        "service_description": service_description.strip(),
-        "invite_code": code,
-        "fee_paid": bool(fee_paid),
-        "invite_method": invite_method.strip() or "admin_invite",
-        "human_coaching": bool(human_coaching),
-        "admin_user_ids": list(admin_user_ids or []),
-        "created_at": now,
-        "updated_at": now,
-    }
-    await set_json(redis, f"org:{org_id}", record)
-    await redis.set(f"org:invite_code:{code}", org_id)
-    await redis.sadd("orgs:all", org_id)
-    return record
-
-
 async def list_orgs_admin(redis: Redis) -> list[dict[str, Any]]:
-    org_ids = await redis.smembers("orgs:all")
     rows: list[dict[str, Any]] = []
-    for oid in sorted(org_ids):
-        org = await get_json(redis, f"org:{oid}")
-        if not org:
-            continue
-        member_count = len(await get_org_member_ids(redis, oid))
+    for org in await list_orgs(redis):
+        org_id = org["id"]
+        member_count = len(await get_org_member_ids(redis, org_id))
         rows.append(
             {
-                "id": oid,
+                "id": org_id,
                 "name": org.get("name"),
                 "pilot_period": org.get("pilot_period"),
                 "invite_code": org.get("invite_code"),
@@ -117,46 +57,10 @@ async def list_orgs_admin(redis: Redis) -> list[dict[str, Any]]:
     return rows
 
 
-async def update_org_admin(
-    redis: Redis,
-    org_id: str,
-    *,
-    name: str | None = None,
-    pilot_period: str | None = None,
-    service_description: str | None = None,
-    fee_paid: bool | None = None,
-    invite_method: str | None = None,
-    human_coaching: bool | None = None,
-) -> dict[str, Any]:
-    org = await get_json(redis, f"org:{org_id}")
-    if not org:
-        raise HTTPException(status_code=404, detail="机构不存在")
-    if name is not None:
-        org["name"] = name.strip()
-    if pilot_period is not None:
-        org["pilot_period"] = pilot_period.strip()
-    if service_description is not None:
-        org["service_description"] = service_description.strip()
-    if fee_paid is not None:
-        org["fee_paid"] = bool(fee_paid)
-    if invite_method is not None:
-        org["invite_method"] = invite_method.strip()
-    if human_coaching is not None:
-        org["human_coaching"] = bool(human_coaching)
-    org["updated_at"] = _now_iso()
-    await set_json(redis, f"org:{org_id}", org)
-    return org
-
-
 async def preview_join(redis: Redis, code: str) -> dict[str, Any]:
-    org_id = await _get_org_id_by_code(redis, code)
-    if not org_id:
-        raise HTTPException(status_code=404, detail="邀请码无效")
-    org = await get_json(redis, f"org:{org_id}")
-    if not org:
-        raise HTTPException(status_code=404, detail="机构不存在")
+    org = await get_org_by_invite_code(redis, code)
     return {
-        "org_id": org_id,
+        "org_id": org["id"],
         "name": org.get("name") or "",
         "pilot_period": org.get("pilot_period") or "",
         "service_description": org.get("service_description") or "",
@@ -179,15 +83,9 @@ async def join_org(
     if share_scope not in VALID_SHARE_SCOPES:
         raise HTTPException(status_code=400, detail="无效的分享范围")
 
-    org_id = await _get_org_id_by_code(redis, code)
-    if not org_id:
-        raise HTTPException(status_code=404, detail="邀请码无效")
-    org = await get_json(redis, f"org:{org_id}")
-    if not org:
-        raise HTTPException(status_code=404, detail="机构不存在")
-
+    org = await get_org_by_invite_code(redis, code)
     return await join_org_membership(
-        redis, user.id, org_id, org, cohort=cohort, share_with_mentor=share_with_mentor, share_scope=share_scope,
+        redis, user.id, org["id"], org, cohort=cohort, share_with_mentor=share_with_mentor, share_scope=share_scope,
     )
 
 
@@ -202,7 +100,7 @@ async def get_membership(redis: Redis, user_id: str) -> dict[str, Any] | None:
         org_id = user_data.get("org_id")
         if user_data.get("org_role") == "member" and await org_join_is_pending(org_id, user_id):
             return None
-    org = await get_json(redis, f"org:{org_id}") if org_id else None
+    org = await get_org(redis, org_id) if org_id else None
     role = user_data.get("org_role") if user_data else None
     if org_id and not role:
         role = await user_org_role(redis, user_id, org_id, account=user_data)

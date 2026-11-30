@@ -13,12 +13,12 @@ from app.models.schemas import (
     OrgMembershipView,
     OrgMentorAdd,
     OrgShareSession,
-    OrgUpdate,
     OrgWorkshopCreate,
     OrgWorkshopView,
     UserInDB,
 )
 from app.services import org_service
+from app.services.org_directory import create_org
 from app.services.org_memberships import add_org_mentor, update_org_consent
 from app.services.org_workshops import add_workshop, complete_workshop as mark_workshop_completed
 
@@ -32,7 +32,7 @@ async def admin_create_org(
     redis: Redis = Depends(get_redis),
 ) -> OrgAdminListItem:
     admin_ids = [payload.admin_user_id] if payload.admin_user_id else []
-    org = await org_service.create_org(
+    org = await create_org(
         redis,
         name=payload.name,
         pilot_period=payload.pilot_period,

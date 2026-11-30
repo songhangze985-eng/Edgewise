@@ -675,6 +675,9 @@ async def check_referral_and_membership(port, admin_token, invite_codes):
     institution = request(port, f"{org}/admin/orgs", {
         "name": "Smoke institution", "pilot_period": "test period", "service_description": "test service",
     }, admin_token)
+    assert institution["id"] in {row["id"] for row in request(port, f"{org}/admin/orgs", token=admin_token)}
+    preview = request(port, f"{org}/join/{institution['invite_code'].lower()}/preview")
+    assert preview["org_id"] == institution["id"]
     claims = "/api/v1/research/referral/claim"
     join_path = f"{org}/join/{institution['invite_code']}"
     join_payload = {"org_consent_accepted": True, "cohort": "Concurrent smoke"}
@@ -821,10 +824,11 @@ async def check_org_join_recovery(redis):
     from app.core.redis_client import set_json
     from app.research import events
     from app.services import org_service
+    from app.services.org_directory import create_org
     from app.services.org_memberships import user_org_role
     from app.services.research_survey_service import run_daily_derive
 
-    org = await org_service.create_org(redis, name="Join recovery", pilot_period="", service_description="")
+    org = await create_org(redis, name="Join recovery", pilot_period="", service_description="")
     user = SimpleNamespace(id="org-join-recovery-smoke")
     await set_json(redis, f"user:{user.id}", {"id": user.id, "research_consent": {"accepted": False}})
 
@@ -859,11 +863,51 @@ async def check_org_join_recovery(redis):
     print("PASS: an interrupted organisation join kept its original consent and recovered one event without a Redis roster")
 
 
+async def check_org_directory_recovery(redis):
+    from app.core.redis_client import set_json
+    from app.services import org_directory, org_service
+
+    exists = redis.exists
+    checked = 0
+    both_checked = asyncio.Event()
+
+    async def check_at_the_same_time(key):
+        nonlocal checked
+        result = await exists(key)
+        if key == "org:invite_code:DUALCODE":
+            checked += 1
+            if checked == 2:
+                both_checked.set()
+            await asyncio.wait_for(both_checked.wait(), timeout=5)
+        return result
+
+    async def create(name):
+        return await org_directory.create_org(redis, name=name, pilot_period="", service_description="")
+
+    with (
+        patch.object(org_directory, "_invite_code", side_effect=["DUALCODE", "DUALCODE", "OTHERORG"]),
+        patch.object(redis, "exists", side_effect=check_at_the_same_time),
+    ):
+        first, second = await asyncio.gather(create("First"), create("Second"))
+    assert {first["invite_code"], second["invite_code"]} == {"DUALCODE", "OTHERORG"}
+    await set_json(redis, "org:legacy-org-directory-smoke", {
+        "id": "legacy-org-directory-smoke", "name": "Historical", "invite_code": "LEGACYORG",
+    })
+    await redis.delete("orgs:all", "org:invite_code:DUALCODE", "org:invite_code:OTHERORG", "org:legacy-org-directory-smoke")
+    visible = {row["id"] for row in await org_service.list_orgs_admin(redis)}
+    assert {first["id"], second["id"], "legacy-org-directory-smoke"} <= visible
+    for org in (first, second):
+        assert (await org_service.preview_join(redis, org["invite_code"]))["org_id"] == org["id"]
+    assert (await org_service.preview_join(redis, "LEGACYORG"))["org_id"] == "legacy-org-directory-smoke"
+    print("PASS: directory recovered new and historical institutions and allocated concurrent invite codes uniquely")
+
+
 async def check_org_mentor_grant_recovery(redis):
     from app.core.mongo_client import mongo_store
     from app.core.redis_client import set_json
     from app.services.org_memberships import add_org_mentor, user_org_role
-    from app.services.org_service import create_org, list_mentor_shared_sessions
+    from app.services.org_directory import create_org
+    from app.services.org_service import list_mentor_shared_sessions
 
     org = await create_org(redis, name="Mentor recovery", pilot_period="", service_description="")
     mentor = SimpleNamespace(id="mentor-grant-recovery-smoke")
@@ -895,7 +939,8 @@ async def check_org_workshop_completion_recovery(redis):
     from app.core.mongo_client import mongo_store
     from app.core.redis_client import set_json
     from app.research import events
-    from app.services.org_service import create_org, get_membership
+    from app.services.org_directory import create_org
+    from app.services.org_service import get_membership
     from app.services.org_workshops import add_workshop, complete_workshop
     from app.services.research_survey_service import run_daily_derive
 
@@ -1903,6 +1948,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     await check_referral_binding_recovery(client)
                     await check_org_consent_recovery(client)
                     await check_org_join_recovery(client)
+                    await check_org_directory_recovery(client)
                     await check_org_mentor_grant_recovery(client)
                     await check_org_workshop_completion_recovery(client)
                     await check_followup_event_recovery(

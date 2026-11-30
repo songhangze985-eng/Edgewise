@@ -10,6 +10,7 @@ from app.core.index_store import get_user_session_ids
 from app.core.redis_client import get_json
 from app.research.experiment_config import session_counts_toward_activation
 from app.research.auto_fields import get_auto_value_raw
+from app.services.org_directory import get_org
 from app.services.org_memberships import get_org_consent, get_org_member_ids
 from app.services.org_workshops import get_org_workshops, get_workshop_completions
 
@@ -93,7 +94,7 @@ async def _group_metrics(
 
 
 async def build_org_aggregate(redis: Redis, org_id: str) -> dict[str, Any]:
-    org = await get_json(redis, f"org:{org_id}")
+    org = await get_org(redis, org_id)
     if not org:
         raise ValueError("org_not_found")
 

@@ -55,6 +55,14 @@ class TestArchitecture(unittest.TestCase):
                     continue
                 prefix = getattr(parts[0], "value", None)
                 suffix = getattr(parts[-1], "value", None)
+                if prefix in ("orgs:all", "org:invite_code:", "org:directory:") or (
+                    prefix == "org:" and len(parts) == 2 and isinstance(parts[1], ast.FormattedValue)
+                ):
+                    self.assertIn(
+                        source.relative_to(root).as_posix(),
+                        {"services/org_directory.py", "core/migration.py", "core/mongo_client.py"},
+                        f"{source}:{node.lineno}",
+                    )
                 if not isinstance(prefix, str) or not isinstance(suffix, str) or not prefix.startswith("org:"):
                     continue
                 if suffix.endswith((":members", ":mentors")):

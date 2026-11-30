@@ -14,7 +14,7 @@ from app.core.redis_client import set_json
 from app.core.security import hash_password
 from app.models.schemas import ResearchConsentUpdate, UserLogin
 from app.research import events
-from app.services import auth_service, org_memberships, org_service, org_workshops, referral_service, research_service, seed_service
+from app.services import auth_service, org_directory, org_memberships, org_service, org_workshops, referral_service, research_service, seed_service
 from app.services.org_aggregate import build_org_aggregate
 from app.services.org_memberships import update_org_consent
 from app.services.research_survey_service import run_daily_derive
@@ -202,7 +202,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.redis.xrange("research:event:early"), [])
 
     async def test_org_membership_writes_preserve_concurrent_research_withdrawal(self):
-        org = await org_service.create_org(
+        org = await org_directory.create_org(
             self.redis, name="Sample org", pilot_period="", service_description="",
         )
         user = SimpleNamespace(id=self.user["id"])
@@ -248,7 +248,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_org_mentor_failed_account_write_grants_no_role(self):
         await set_json(self.redis, self.key, self.user)
-        org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        org = await org_directory.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
         user_id = self.user["id"]
         with patch.object(self.users, "update_one", side_effect=OSError("profile unavailable")):
             with self.assertRaisesRegex(OSError, "profile unavailable"):
@@ -264,8 +264,8 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_org_mentor_grants_survive_concurrent_assignments_and_cache_loss(self):
         await set_json(self.redis, self.key, self.user)
-        first = await org_service.create_org(self.redis, name="First", pilot_period="", service_description="")
-        second = await org_service.create_org(self.redis, name="Second", pilot_period="", service_description="")
+        first = await org_directory.create_org(self.redis, name="First", pilot_period="", service_description="")
+        second = await org_directory.create_org(self.redis, name="Second", pilot_period="", service_description="")
         user_id = self.user["id"]
 
         def assign(org):
@@ -282,7 +282,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_org_mentor_uses_durable_affiliation_when_cache_publication_fails(self):
         await set_json(self.redis, self.key, self.user)
-        org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        org = await org_directory.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
         user_id = self.user["id"]
 
         with patch.object(document_updates, "refresh_json_cache", side_effect=OSError("cache unavailable")):
@@ -293,7 +293,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await org_service.list_mentor_shared_sessions(self.redis, SimpleNamespace(id=user_id)), [])
 
     async def test_org_mentor_request_without_a_registered_account_leaves_no_grant(self):
-        org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        org = await org_directory.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
         user_id = "unregistered"
 
         self.assertIsNone(await org_memberships.add_org_mentor(self.redis, org["id"], user_id))
@@ -301,8 +301,8 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await mongo_store.find_by_cache_key(f"user:{user_id}"))
 
     async def test_org_join_preserves_a_legacy_mentor_role_without_the_redis_roster(self):
-        prior = await org_service.create_org(self.redis, name="Prior", pilot_period="", service_description="")
-        current = await org_service.create_org(self.redis, name="Current", pilot_period="", service_description="")
+        prior = await org_directory.create_org(self.redis, name="Prior", pilot_period="", service_description="")
+        current = await org_directory.create_org(self.redis, name="Current", pilot_period="", service_description="")
         user_id = self.user["id"]
         await set_json(self.redis, self.key, {**self.user, "org_id": prior["id"], "org_role": "mentor"})
 
@@ -339,8 +339,8 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rejected.exception.status_code, 400)
 
     async def test_org_member_consent_is_visible_only_to_the_named_institution(self):
-        prior = await org_service.create_org(self.redis, name="Prior", pilot_period="", service_description="")
-        current = await org_service.create_org(self.redis, name="Current", pilot_period="", service_description="")
+        prior = await org_directory.create_org(self.redis, name="Prior", pilot_period="", service_description="")
+        current = await org_directory.create_org(self.redis, name="Current", pilot_period="", service_description="")
         user_id = self.user["id"]
         await set_json(self.redis, f"{self.key}:org_consent", {
             "org_id": current["id"], "cohort": "Current cohort", "share_with_mentor": True, "share_scope": "session",
@@ -368,7 +368,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_org_retry_repairs_an_interrupted_join_instead_of_reporting_duplicate(self):
         await set_json(self.redis, self.key, self.user)
-        org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        org = await org_directory.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
         user = SimpleNamespace(id=self.user["id"])
 
         async def join(cohort="original"):
@@ -391,7 +391,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_daily_derive_completes_a_join_interrupted_after_consent(self):
         await set_json(self.redis, self.key, self.user)
-        org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        org = await org_directory.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
         workshop = await org_workshops.add_workshop(self.redis, org["id"], title="Review", description="", mode="revision")
         user = SimpleNamespace(id=self.user["id"])
         update = self.users.update_one
@@ -426,7 +426,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_daily_derive_recovers_join_event_without_reapplying_initial_consent(self):
         await set_json(self.redis, self.key, {**self.user, "research_consent": {"accepted": False}})
-        org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        org = await org_directory.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
         user = SimpleNamespace(id=self.user["id"])
         with patch.object(events, "persist_stream_event", side_effect=OSError("event storage unavailable")):
             joined = await org_service.join_org(
@@ -450,8 +450,8 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_org_join_replay_preserves_the_newer_current_org(self):
         await set_json(self.redis, self.key, self.user)
-        first = await org_service.create_org(self.redis, name="First", pilot_period="", service_description="")
-        second = await org_service.create_org(self.redis, name="Second", pilot_period="", service_description="")
+        first = await org_directory.create_org(self.redis, name="First", pilot_period="", service_description="")
+        second = await org_directory.create_org(self.redis, name="Second", pilot_period="", service_description="")
         user = SimpleNamespace(id=self.user["id"])
 
         async def join(org):
@@ -478,7 +478,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
         await set_json(self.redis, self.key, {
             **self.user, "research_consent": {"accepted": True, "accepted_at": original_cycle},
         })
-        org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        org = await org_directory.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
         user = SimpleNamespace(id=self.user["id"])
         with patch.object(org_memberships, "deliver_research_event", return_value={"status": "retry"}):
             await org_service.join_org(
@@ -494,7 +494,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_org_legacy_membership_is_read_without_a_second_join_event(self):
         await set_json(self.redis, self.key, self.user)
-        org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        org = await org_directory.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
         user = SimpleNamespace(id=self.user["id"])
         await self.redis.sadd(f"org:{org['id']}:members", user.id)
 
@@ -510,7 +510,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_org_join_replay_preserves_a_later_mentor_assignment(self):
         await set_json(self.redis, self.key, self.user)
-        org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        org = await org_directory.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
         user = SimpleNamespace(id=self.user["id"])
 
         with patch.object(org_memberships, "update_document", side_effect=OSError("consent unavailable")):
@@ -529,7 +529,7 @@ class TestUserRecordConcurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_org_join_claims_membership_once(self):
         await set_json(self.redis, self.key, self.user)
-        org = await org_service.create_org(
+        org = await org_directory.create_org(
             self.redis, name="Sample org", pilot_period="", service_description="",
         )
         user = SimpleNamespace(id=self.user["id"])

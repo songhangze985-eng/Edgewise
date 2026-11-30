@@ -8,7 +8,7 @@ from test_mongo_cache_ratelimit_memory import FakeRedis
 from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.core.redis_client import set_json
 from app.research import events
-from app.services import org_service, org_workshops
+from app.services import org_directory, org_service, org_workshops
 from app.services.org_aggregate import build_org_aggregate
 from app.services.research_survey_service import run_daily_derive
 
@@ -19,7 +19,7 @@ class TestOrgWorkshops(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(mongo_store, "_collections", collections))
         self.redis = FakeRedis()
         self.user = SimpleNamespace(id="learner")
-        self.org = await org_service.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
+        self.org = await org_directory.create_org(self.redis, name="Sample org", pilot_period="", service_description="")
         await set_json(self.redis, "user:learner", {
             "id": self.user.id, "org_id": self.org["id"], "org_role": "member",
             "research_consent": {"accepted": False},

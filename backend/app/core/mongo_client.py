@@ -52,6 +52,7 @@ COLLECTIONS = (
 FALLBACK_DIR = Path(__file__).resolve().parents[2] / ".data" / "mongodb_fallback"
 ORG_MEMBERSHIP_DOC_TYPE = "org_membership"
 ORG_WORKSHOP_COMPLETION_DOC_TYPE = "org_workshop_completion"
+ORG_DIRECTORY_DOC_TYPE = "organization"
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -537,6 +538,14 @@ class MongoDocumentStore:
             await db.resumes_jobs.create_index(
                 [("org_id", 1)], name="org_workshop_catalog",
                 partialFilterExpression={"org_id": {"$exists": True}},
+            )
+            await db.resumes_jobs.create_index(
+                [("id", 1)], name="org_directory_by_id",
+                partialFilterExpression={"_doc_type": ORG_DIRECTORY_DOC_TYPE},
+            )
+            await db.resumes_jobs.create_index(
+                [("invite_code", 1)], name="org_directory_by_invite_code",
+                partialFilterExpression={"invite_code": {"$exists": True}},
             )
             await db.system_indexes.create_index(
                 [("org_id", 1), ("workshop_id", 1), ("user_id", 1)], name="org_workshop_completions",
