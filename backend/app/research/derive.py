@@ -15,15 +15,19 @@ from app.research.auto_fields import (
     get_auto_snapshot,
     get_auto_value_raw,
     increment_auto_counter,
+    record_feedback_view,
     record_qualified_activation,
     set_auto_field,
     set_auto_fields,
 )
 from app.research.events import (
     CONSENT_TRANSITION_EVENTS,
+    FEEDBACK_VIEW_EVENTS,
     POSTTEST_OPEN_EVENT,
     REFERRAL_BOUND_EVENT,
     REFERRAL_QUALIFIED_ACTIVATION_EVENT,
+    REVISION_ACTION_EVENTS,
+    REVISION_PROBE_EVENTS,
     completed_research_practice_at,
     current_cycle_posttest_dates,
     event_matches_consent_cycle,
@@ -49,8 +53,7 @@ POSITION_TO_ROLE = {
 _EVENT_COUNTER_FIELDS = {
     "nav.change": ("entry_reselect_count", "C3-auto"),
     "agent.message.user": ("agent_repeat_explain",),
-    "interview.followup.answer": ("variant_followups_done", "F2d"),
-    "revision.probe_answered": ("variant_followups_done", "F2d"),
+    **dict.fromkeys(REVISION_PROBE_EVENTS, ("variant_followups_done", "F2d")),
     "form.field.refill": ("F4c", "redundant_steps"),
     "share.card_opened": ("share_card_opens",),
     "referral.link.create": ("G7", "invites_sent"),
@@ -59,7 +62,7 @@ _EVENT_COUNTER_FIELDS = {
     "stt.error": ("H-tech", "tech_error_count"),
 }
 
-REPLAYABLE_DERIVATION_EVENTS = CONSENT_TRANSITION_EVENTS | {
+REPLAYABLE_DERIVATION_EVENTS = CONSENT_TRANSITION_EVENTS | FEEDBACK_VIEW_EVENTS | {
     POSTTEST_OPEN_EVENT, REFERRAL_BOUND_EVENT, *_EVENT_COUNTER_FIELDS,
 }
 
@@ -194,7 +197,7 @@ async def derive_event_fields(
             return None
         if event == "agent.message.user" and props.get("before_first_practice") is not True:
             return None
-        if event in ("interview.followup.answer", "revision.probe_answered") and props.get("assigned"):
+        if event in REVISION_PROBE_EVENTS and props.get("assigned"):
             return None
         await increment_auto_counter(
             redis, user_id, counter[0], event_id, aliases=counter[1:], receipt_id=receipt_id, consent=consent,
@@ -356,20 +359,22 @@ async def derive_event_fields(
                 redis, user_id, {"F2a": 1, "answered_before_feedback": 1}, source_event_id=event_id, consent=consent,
             )
 
-    elif event in ("feedback.view", "revision.feedback_shown"):
+    elif event in FEEDBACK_VIEW_EVENTS:
         if props.get("assigned"):
             return None
-        await set_auto_fields(redis, user_id, {"feedback_viewed": 1}, source_event_id=event_id, consent=consent)
-        return await record_qualified_activation(redis, user_id, event_id, consent=consent, inviter_id=inviter_id)
+        await record_feedback_view(redis, user_id, event_id, consent=consent)
+        return await record_qualified_activation(
+            redis, user_id, event_id, consent=consent, inviter_id=inviter_id, trigger_field="feedback_viewed",
+        )
 
-    elif event in ("answer.revise", "feedback.reject", "revision.submitted", "revision.decision"):
+    elif event in REVISION_ACTION_EVENTS:
         if props.get("assigned"):
             return None
         if event in ("answer.revise", "revision.submitted"):
             action = "revised"
         elif event == "feedback.reject":
             action = "rejected_with_reason" if props.get("reason") else "none"
-        elif event == "revision.decision":
+        else:
             decision = props.get("decision")
             if decision == "revise":
                 action = "revised"
@@ -377,13 +382,13 @@ async def derive_event_fields(
                 action = "rejected_with_reason"
             else:
                 action = "none"
-        else:
-            action = "none"
-        await set_auto_fields(
-            redis, user_id, {"revision_action": action, "F2c": action}, source_event_id=event_id, consent=consent,
+        await increment_auto_counter(
+            redis, user_id, "revision_count", event_id, receipt_id=receipt_id, consent=consent,
+            latest_fields={"revision_action": action, "F2c": action},
         )
-        await increment_auto_counter(redis, user_id, "revision_count", event_id, consent=consent)
-        return await record_qualified_activation(redis, user_id, event_id, consent=consent, inviter_id=inviter_id)
+        return await record_qualified_activation(
+            redis, user_id, event_id, consent=consent, inviter_id=inviter_id, trigger_field="revision_action",
+        )
 
     elif event in ("demo.viewed", "demo.view.start", "demo.view.stop"):
         if props.get("passive_time_ratio") is not None:

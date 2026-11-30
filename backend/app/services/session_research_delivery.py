@@ -45,7 +45,8 @@ async def prepare_session_events(
 async def update_practice_with_events(
     redis: Redis, session_id: str, user: UserInDB,
     change: Callable[[dict[str, Any]], tuple[_Result, SessionEvents] | Awaitable[tuple[_Result, SessionEvents]]],
-    *, attribute_to_actor: bool = False, forbidden_detail: str = "You do not have access to this session",
+    *, dispatch: bool = False, attribute_to_actor: bool = False,
+    forbidden_detail: str = "You do not have access to this session",
 ) -> tuple[dict[str, Any], _Result]:
     key = f"practice-{uuid4().hex}"
 
@@ -54,7 +55,7 @@ async def update_practice_with_events(
         response, events = await result if isawaitable(result) else result
         actor_id = user.id if attribute_to_actor else session["user_id"]
         delivery = await prepare_session_events(
-            redis, actor_id, session["updated_at"], events, dispatch=False,
+            redis, actor_id, session["updated_at"], events, dispatch=dispatch,
         )
         if delivery is not None:
             if actor_id != session["user_id"]:
@@ -134,18 +135,19 @@ async def _deliver_batch(redis: Redis, session: dict[str, Any], key: str, delive
     user_id, session_id = delivery.get("user_id", session["user_id"]), session["id"]
     cycle = delivery["consent_cycle"]
     dispatch = delivery.get("dispatch", True)
-    if dispatch:
+    practice = key.startswith("practice-")
+    if not practice:
         owner = await get_durable_json(redis, f"user:{user_id}")
         if not user_has_research_consent(owner) or owner["research_consent"].get("accepted_at") != cycle:
             return True
 
-    receipt_kind = "followup-event" if dispatch else "practice-event"
+    receipt_kind = "practice-event" if practice else "followup-event"
     for event, details in delivery["events"]:
         item = {"event": event, "ts": delivery["ts"], "props": {**details, "session_id": session_id}}
-        if dispatch:
-            item["props"]["_consent_accepted_at"] = cycle
-        else:
+        if practice:
             item["consent_cycle"] = cycle
+        else:
+            item["props"]["_consent_accepted_at"] = cycle
         outcome = await deliver_research_event(
             redis, user_id, item, receipt_id=f"research:{receipt_kind}:{session_id}:{key}:{event}", dispatch=dispatch,
         )

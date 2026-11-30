@@ -15,6 +15,7 @@ from app.research.derive import REPLAYABLE_DERIVATION_EVENTS
 from app.research.events import (
     CONSENT_TRANSITION_EVENTS,
     INSTITUTIONAL_EVENTS,
+    REVISION_ACTION_EVENTS,
     RecordedStreamAppend,
     StreamAppendWindowElapsed,
     append_research_event,
@@ -110,7 +111,10 @@ async def deliver_event_with_receipt(
                     )
                 resume_survey = receipt["phase"] == "derived"
                 if receipt["phase"] == "dispatching":
-                    if event_name not in REPLAYABLE_DERIVATION_EVENTS:
+                    restartable_revision = (
+                        event_name in REVISION_ACTION_EVENTS and receipt.get("revision_counter_receipt") is True
+                    )
+                    if event_name not in REPLAYABLE_DERIVATION_EVENTS and not restartable_revision:
                         return unconfirmed
                     repeat_derivation = True
             else:
@@ -165,9 +169,12 @@ async def deliver_event_with_receipt(
                     upsert=False,
                 )
             if receipt_id and not resume_survey and not repeat_derivation:
+                derivation_checkpoint: dict[str, Any] = {"phase": "dispatching"}
+                if event_name in REVISION_ACTION_EVENTS:
+                    derivation_checkpoint["revision_counter_receipt"] = True
                 claim = await receipts.update_one(
                     {"_id": receipt_id, "status": "processing", "phase": "event_stored"},
-                    {"$set": {"phase": "dispatching"}}, upsert=False,
+                    {"$set": derivation_checkpoint}, upsert=False,
                 )
                 if not claim["matched_count"]:
                     return unconfirmed

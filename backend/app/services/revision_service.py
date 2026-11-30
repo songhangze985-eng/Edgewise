@@ -10,13 +10,13 @@ from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
 from app.models.schemas import UserInDB
-from app.research.pipeline import emit_server_event
 from app.services.session_access import update_accessible_session
 from app.services.session_questions import find_session_question, is_assigned_practice
 from app.services.answer_validity import assess_answer
 from app.services.logic_scorer import score_logic_answer
 from app.services.professional_scorer import score_professional_answer
 from app.services.revision_feedback import OPEN_TYPES, default_feedback_provider
+from app.services.session_research_delivery import update_practice_with_events
 
 
 def _now_iso() -> str:
@@ -225,7 +225,8 @@ async def apply_revision_decision(
         session["updated_at"] = ts
         if skip or not revision:
             question["revision"] = None
-            return {"session_id": session_id, "question_id": qid, "revision": None, "assigned": assigned}, None, []
+            response = {"session_id": session_id, "question_id": qid, "revision": None, "assigned": assigned}
+            return (response, None), []
 
         if feedback_viewed and not revision.get("feedback_shown_at"):
             revision["feedback_shown_at"] = ts
@@ -278,7 +279,7 @@ async def apply_revision_decision(
                 ])
             if feedback_viewed:
                 events.extend([("revision.feedback_shown", props), ("feedback.view", props)])
-        return {
+        response = {
             "session_id": session_id,
             "question_id": qid,
             "round_index": ri,
@@ -287,13 +288,12 @@ async def apply_revision_decision(
             "score": question.get("score"),
             "logic_score": question.get("logic_score"),
             "assigned": assigned,
-        }, counter, events
+        }
+        return (response, counter), events
 
-    session, (response, counter, events) = await update_accessible_session(
-        redis, session_id, current_user, apply,
+    session, (response, counter) = await update_practice_with_events(
+        redis, session_id, current_user, apply, dispatch=True,
     )
     if counter is not None:
         await _bump_revision_stats(redis, session["user_id"], field=counter)
-    for event, props in events:
-        await emit_server_event(redis, session["user_id"], event, props)
     return response

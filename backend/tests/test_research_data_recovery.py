@@ -1612,6 +1612,79 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcomes[0]["status"], "accepted")
         self.assertNotIn("entry_reselect_count", await get_auto_fields(self.redis, user.id))
 
+    async def test_replayed_revision_counts_once_without_replacing_a_newer_action(self):
+        user = SimpleNamespace(id="u1")
+        first = {"event": "revision.decision", "props": {"decision": "revise", "_client_event_id": "first-decision"}}
+        latest = {"event": "revision.decision", "props": {"decision": "decline", "_client_event_id": "next-decision"}}
+        records = mongo_store.collection("surveys")
+        write = records.update_one
+
+        async def interrupt_atomic_write(query, update, **kwargs):
+            if "fields.revision_count" in update.get("$set", {}):
+                raise OSError("revision counter unavailable")
+            return await write(query, update, **kwargs)
+
+        with patch.object(records, "update_one", side_effect=interrupt_atomic_write):
+            _, _, outcomes = await ingest_events(self.redis, user, [first])
+        self.assertEqual(outcomes[0]["status"], "retry")
+        self.assertNotIn("revision_action", await get_auto_fields(self.redis, user.id))
+        _, ids, outcomes = await ingest_events(self.redis, user, [latest])
+        self.assertEqual(outcomes[0]["status"], "accepted")
+
+        results = await asyncio.gather(*(ingest_events(self.redis, user, [first]) for _ in range(2)))
+        self.assertEqual(sum(result[2][0]["status"] == "accepted" for result in results), 1)
+        auto = await get_auto_fields(self.redis, user.id)
+        self.assertEqual((auto["revision_count"], auto["revision_action"], auto["F2c"]), (2, "rejected_with_reason", "rejected_with_reason"))
+        meta = await get_auto_metadata(self.redis, user.id)
+        self.assertEqual(meta["revision_action"]["source_event_id"], ids[0])
+        self.assertEqual(meta["F2c"]["source_event_id"], ids[0])
+
+    async def test_legacy_revision_without_a_replay_checkpoint_stays_unconfirmed(self):
+        user = SimpleNamespace(id="u1")
+        legacy = {"event": "answer.revise", "props": {"_client_event_id": "legacy-revision"}}
+        receipts = mongo_store.collection("system_indexes")
+        write = receipts.update_one
+
+        async def interrupt_checkpoint(query, update, **kwargs):
+            if query.get("phase") == "dispatching" and update.get("$set") == {"phase": "derived"}:
+                raise OSError("lost legacy confirmation")
+            return await write(query, update, **kwargs)
+
+        with patch.object(receipts, "update_one", side_effect=interrupt_checkpoint):
+            _, _, outcomes = await ingest_events(self.redis, user, [legacy])
+        self.assertEqual(outcomes[0]["status"], "retry")
+        [(_, row)] = await self.redis.xrange("research:event:u1")
+        await receipts.update_one(
+            {"_id": row["append_receipt"].removesuffix(":stream")}, {"$set": {"revision_counter_receipt": False}},
+            upsert=False,
+        )
+        await mongo_store.collection("surveys").update_one(
+            {"_id": auto_hash_key(user.id)}, {"$set": {"_counter_receipts.revision_count": None}}, upsert=False,
+        )
+        await emit_server_event(self.redis, user.id, "feedback.reject", {"reason": "后续动作"})
+        _, _, outcomes = await ingest_events(self.redis, user, [legacy])
+        self.assertEqual(outcomes[0]["status"], "retry")
+        self.assertEqual((await get_auto_fields(self.redis, user.id))["revision_count"], 2)
+
+    async def test_replayed_feedback_still_counts_its_survey_view_and_preserves_newer_evidence(self):
+        user = SimpleNamespace(id="u1")
+        first = {"event": "feedback.view", "props": {"_client_event_id": "first-view"}}
+        latest = {"event": "feedback.view", "props": {"_client_event_id": "later-view"}}
+        await set_auto_field(self.redis, user.id, "F2a", 1)
+        await set_auto_field(self.redis, user.id, "revision_action", "revised")
+        with patch("app.research.derive.record_feedback_view", side_effect=OSError("feedback evidence unavailable")):
+            _, _, outcomes = await ingest_events(self.redis, user, [first])
+        self.assertEqual(outcomes[0]["status"], "retry")
+        _, ids, outcomes = await ingest_events(self.redis, user, [latest])
+        self.assertEqual(outcomes[0]["status"], "accepted")
+        _, _, outcomes = await ingest_events(self.redis, user, [first])
+        self.assertEqual(outcomes[0]["status"], "accepted")
+        meta = await get_auto_metadata(self.redis, user.id)
+        self.assertEqual(meta["feedback_viewed"]["source_event_id"], ids[0])
+        self.assertEqual(meta["qualified_activation"]["source_event_id"], ids[0])
+        state = await mongo_store.find_by_cache_key("survey:state:u1")
+        self.assertEqual(state["trigger_counts"]["feedback_view_count"], 2)
+
     async def test_interrupted_event_stays_unconfirmed_and_batch_continues(self):
         item = {"event": "task.started", "props": {"slug": "task", "_client_event_id": "interrupted"}}
         user = SimpleNamespace(id="u1")

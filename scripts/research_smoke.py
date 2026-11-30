@@ -618,6 +618,67 @@ async def check_qualified_activation_recovery(redis):
     print("PASS: one qualified activation survived concurrent views, counter interruption and a lost reward reply")
 
 
+async def check_revision_event_recovery(redis):
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.models.session_records import SESSION_RESEARCH_DELIVERIES
+    from app.research import events
+    from app.research.auto_fields import get_auto_fields, set_auto_field
+    from app.services.research_survey_service import run_daily_derive
+    from app.services.revision_service import apply_revision_decision
+
+    user = SimpleNamespace(id="revision-event-smoke", is_admin=False)
+    session_id = "revision-event-smoke"
+    cycle = "2026-01-01T00:00:00+00:00"
+    await set_json(redis, f"user:{user.id}", {
+        "id": user.id, "research_consent": {"accepted": True, "accepted_at": cycle},
+    })
+    await set_json(redis, f"session:{session_id}", {
+        "id": session_id, "user_id": user.id, "status": "in_progress", "created_at": cycle,
+        "rounds": [{"type": "standard", "questions": [{
+            "id": "q1", "type": "general", "revision": {"status": "feedback_ready"},
+        }]}],
+    })
+    await set_auto_field(redis, user.id, "F2a", 1)
+    with patch.object(events, "persist_stream_event", side_effect=OSError("event storage interrupted")):
+        response = await apply_revision_decision(
+            redis, session_id, "q1", user, round_index=0, question_index=0, decision="revise",
+            revised_text="通过转化率对比和用户访谈验证改进。", probe_answer="对照各渠道的数据。", feedback_viewed=True,
+        )
+    assert response["revision"]["status"] == "revised"
+    [(original_event_id, _)] = await redis.xrange(f"research:event:{user.id}")
+
+    receipts = mongo_store.collection("system_indexes")
+    write_receipt = receipts.update_one
+
+    async def lose_revision_checkpoint(query, update, **kwargs):
+        if query["_id"].endswith(":revision.submitted") and update.get("$set") == {"phase": "derived"}:
+            raise OSError("confirmation lost after committing revision fields")
+        return await write_receipt(query, update, **kwargs)
+
+    with patch.object(receipts, "update_one", side_effect=lose_revision_checkpoint):
+        await run_daily_derive(redis, user.id)
+    assert (await get_auto_fields(redis, user.id))["revision_count"] == 2
+    await asyncio.gather(run_daily_derive(redis, user.id), run_daily_derive(redis, user.id))
+    await run_daily_derive(redis, user.id)
+
+    stream = await redis.xrange(f"research:event:{user.id}")
+    assert stream[0][0] == original_event_id
+    assert [row["event"] for _, row in stream] == [
+        "revision.decision", "revision.submitted", "answer.revise", "revision.probe_answered",
+        "interview.followup.answer", "revision.feedback_shown", "feedback.view", "survey.enqueued",
+    ]
+    stored = await mongo_store.collection("research_events").find_many({"user_id": user.id})
+    assert {row["stream_entry_id"] for row in stored} == {event_id for event_id, _ in stream}
+    auto = await get_auto_fields(redis, user.id)
+    assert (auto["revision_count"], auto["variant_followups_done"], auto["qualified_activation"]) == (3, 2, 1)
+    state = await mongo_store.find_by_cache_key(f"survey:state:{user.id}")
+    assert state["trigger_counts"]["feedback_view_count"] == 1
+    saved = await mongo_store.find_by_cache_key(f"session:{session_id}")
+    assert len(saved["rounds"][0]["questions"][0]["attempts"]) == 1 and saved[SESSION_RESEARCH_DELIVERIES] == {}
+    print("PASS: a committed revision recovered its ordered events, auto counters and survey without repeating effects")
+
+
 async def check_expired_event_append(redis):
     from app.core.migration import migrate_redis_to_mongo
     from app.core.mongo_client import mongo_store
@@ -2304,6 +2365,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     await check_feedback_survey_confirmation(client)
                     await check_probe_counter_recovery(client)
                     await check_qualified_activation_recovery(client)
+                    await check_revision_event_recovery(client)
                     await check_expired_event_append(client)
                     await check_consent_event_recovery(client)
                     await check_survey_cycle_withdrawal(client)

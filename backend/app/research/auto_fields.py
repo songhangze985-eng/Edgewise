@@ -11,7 +11,7 @@ from redis.asyncio import Redis
 from app.core.mongo_client import mongo_store
 from app.core.redis_client import get_durable_json, get_json
 from app.research.counter_receipts import preserve_counter_receipt
-from app.research.events import user_has_research_consent
+from app.research.events import stream_position, user_has_research_consent
 from app.research.keys import RULE_VERSION, auto_hash_key, auto_meta_key, consent_cycle_storage_id
 
 _PENDING_ACTIVATION = "_pending_qualified_activation"
@@ -37,6 +37,15 @@ def _storage_id_for_consent(user_id: str, consent: dict[str, Any]) -> str:
 async def _auto_storage_id(redis: Redis, user_id: str) -> str:
     user = await get_json(redis, f"user:{user_id}") or {}
     return _storage_id_for_consent(user_id, user.get("research_consent") or {})
+
+
+async def _get_or_create_auto_document(key: str, user_id: str) -> dict[str, Any]:
+    records = mongo_store.collection("surveys")
+    while (doc := await records.find_one({"_id": key})) is None:
+        await records.insert_if_absent(key, {
+            "_cache_key": key, "_collection": "surveys", "user_id": user_id, "doc_type": "research_auto",
+        })
+    return doc
 
 
 async def get_auto_value_raw(redis: Redis, user_id: str, field: str) -> str | None:
@@ -91,9 +100,39 @@ async def _cache_fields(redis: Redis, key: str, meta_key: str, fields: dict[str,
         await redis.hset(meta_key, field, serialized_meta)
 
 
+def _already_newer(current_id: str | None, event_id: str | None) -> bool:
+    if event_id is None:
+        return False
+    current, incoming = stream_position(current_id), stream_position(event_id)
+    return current_id == event_id or (current is not None and incoming is not None and current > incoming)
+
+
+async def record_feedback_view(
+    redis: Redis, user_id: str, event_id: str | None, *, consent: dict[str, Any] | None,
+) -> None:
+    storage_id = (
+        await _auto_storage_id(redis, user_id) if consent is None else _storage_id_for_consent(user_id, consent)
+    )
+    key, meta_key = auto_hash_key(storage_id), auto_meta_key(storage_id)
+    records = mongo_store.collection("surveys")
+    while True:
+        doc = await _get_or_create_auto_document(key, user_id)
+        previous = ((doc.get("metadata") or {}).get("feedback_viewed") or {}).get("source_event_id")
+        if _already_newer(previous, event_id):
+            return
+        meta = _source_metadata(event_id)
+        result = await records.update_one(
+            {"_id": key, "metadata.feedback_viewed.source_event_id": previous},
+            {"$set": {"fields.feedback_viewed": 1, "metadata.feedback_viewed": meta}}, upsert=False,
+        )
+        if result["matched_count"]:
+            await _cache_fields(redis, key, meta_key, {"feedback_viewed": 1}, meta)
+            return
+
+
 async def record_qualified_activation(
     redis: Redis, user_id: str, event_id: str | None, *,
-    consent: dict[str, Any] | None, inviter_id: str | None,
+    consent: dict[str, Any] | None, inviter_id: str | None, trigger_field: str,
 ) -> dict[str, Any] | None:
     """Commit qualification, its source, and any pending delivery in one consent-scoped update."""
     if consent is None:
@@ -103,12 +142,9 @@ async def record_qualified_activation(
     key, meta_key = auto_hash_key(storage_id), auto_meta_key(storage_id)
     records = mongo_store.collection("surveys")
     while True:
-        doc = await records.find_one({"_id": key})
-        if doc is None:
-            await records.insert_if_absent(key, {
-                "_cache_key": key, "_collection": "surveys", "user_id": user_id, "doc_type": "research_auto",
-            })
-            continue
+        doc = await _get_or_create_auto_document(key, user_id)
+        if event_id is not None and ((doc.get("metadata") or {}).get(trigger_field) or {}).get("source_event_id") != event_id:
+            return None
         fields = doc.get("fields") or {}
         auto = {**await _legacy_auto_cache(redis, key), **fields}
         if auto.get("qualified_activation") == 1:
@@ -146,6 +182,8 @@ async def record_qualified_activation(
                 updates[_PENDING_ACTIVATION] = pending
 
         expected = {f"fields.{name}": fields.get(name, {"$exists": False}) for name in _ACTIVATION_INPUTS}
+        if event_id is not None:
+            expected[f"metadata.{trigger_field}.source_event_id"] = event_id
         result = await records.update_one({"_id": key, **expected}, {"$set": updates}, upsert=False)
         if result["matched_count"]:
             if qualified:
@@ -176,6 +214,7 @@ async def acknowledge_qualified_activation(activation_key: str) -> None:
 async def increment_auto_counter(
     redis: Redis, user_id: str, field: str, source_event_id: str | None, *,
     aliases: tuple[str, ...] = (), receipt_id: str | None = None, consent: dict[str, Any] | None = None,
+    latest_fields: dict[str, Any] | None = None,
 ) -> None:
     storage_id = (
         await _auto_storage_id(redis, user_id) if consent is None else _storage_id_for_consent(user_id, consent)
@@ -185,12 +224,7 @@ async def increment_auto_counter(
     path = f"fields.{field}"
     names = (field, *aliases)
     while True:
-        doc = await collection.find_one({"_id": key})
-        if doc is None:
-            await collection.insert_if_absent(key, {
-                "_cache_key": key, "_collection": "surveys", "user_id": user_id, "doc_type": "research_auto",
-            })
-            continue
+        doc = await _get_or_create_auto_document(key, user_id)
         fields = doc.get("fields") or {}
         previous = (doc.get("_counter_receipts") or {}).get(field)
         if receipt_id and await _counter_already_applied(doc, names, previous, receipt_id, source_event_id):
@@ -206,8 +240,14 @@ async def increment_auto_counter(
             await preserve_counter_receipt(previous, phase="dispatching")
         count = int(baseline or 0) + 1
         meta = _source_metadata(source_event_id)
-        updates = {f"fields.{name}": count for name in names}
-        updates.update({f"metadata.{name}": meta for name in names})
+        changes: dict[str, Any] = dict.fromkeys(names, count)
+        metadata = doc.get("metadata") or {}
+        for name, value in (latest_fields or {}).items():
+            current_id = (metadata.get(name) or {}).get("source_event_id")
+            if not _already_newer(current_id, source_event_id):
+                changes[name] = value
+        updates = {f"fields.{name}": value for name, value in changes.items()}
+        updates.update({f"metadata.{name}": meta for name in changes})
         updates[f"_counter_receipts.{field}"] = (
             {"receipt_id": receipt_id, "event_id": source_event_id} if receipt_id else None
         )
@@ -215,7 +255,7 @@ async def increment_auto_counter(
         if result["matched_count"]:
             break
 
-    await _cache_fields(redis, key, meta_key, {name: count for name in names}, meta)
+    await _cache_fields(redis, key, meta_key, changes, meta)
 
 
 async def _legacy_auto_cache(redis: Redis, key: str) -> dict[str, Any]:

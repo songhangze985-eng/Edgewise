@@ -244,7 +244,7 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(self.collection, "update_one", side_effect=OSError("write interrupted")),
-            patch.object(revision_service, "emit_server_event", new_callable=AsyncMock) as emit,
+            patch.object(session_research_delivery, "deliver_research_event", new_callable=AsyncMock) as emit,
         ):
             with self.assertRaisesRegex(OSError, "write interrupted"):
                 await revision_service.apply_revision_decision(
@@ -263,18 +263,21 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
         self.redis.get.return_value = json.dumps(self.record)
         await mongo_store.upsert_by_cache_key(self.key, self.record)
 
-        async def check_published(_redis, _owner, _event, _props):
+        async def check_published(_redis, _owner, item, *, receipt_id, dispatch):
             row = await mongo_store.find_by_cache_key(self.key)
             self.assertEqual(row["rounds"][0]["questions"][0]["revision"]["status"], "revised")
+            self.assertTrue(dispatch)
+            self.assertTrue(receipt_id.endswith(f":{item['event']}"))
+            return {"status": "accepted"}
 
-        with patch.object(revision_service, "emit_server_event", side_effect=check_published) as emit:
+        with patch.object(session_research_delivery, "deliver_research_event", side_effect=check_published) as emit:
             response = await revision_service.apply_revision_decision(
                 self.redis, "rounds", "q1", self.user, round_index=0, question_index=0,
                 decision="revise", revised_text="我会根据数据和用户访谈验证改进。", probe_answer="用转化率验证。",
                 feedback_viewed=True,
             )
         self.assertEqual(response["revision"]["status"], "revised")
-        self.assertEqual([call.args[2] for call in emit.await_args_list], [
+        self.assertEqual([call.args[2]["event"] for call in emit.await_args_list], [
             "revision.decision", "revision.submitted", "answer.revise", "revision.probe_answered",
             "interview.followup.answer", "revision.feedback_shown", "feedback.view",
         ])

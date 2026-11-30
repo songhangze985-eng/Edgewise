@@ -68,7 +68,12 @@ async def find_recorded_stream_append(
         after = entries[-1][0]
 
 
-ALLOWED_CLIENT_EVENTS = frozenset(
+REVISION_ACTION_EVENTS = frozenset({"answer.revise", "feedback.reject", "revision.decision", "revision.submitted"})
+REVISION_PROBE_EVENTS = frozenset({"interview.followup.answer", "revision.probe_answered"})
+REVISION_FEEDBACK_SHOWN_EVENT = "revision.feedback_shown"
+FEEDBACK_VIEW_EVENTS = frozenset({"feedback.view", REVISION_FEEDBACK_SHOWN_EVENT})
+
+ALLOWED_CLIENT_EVENTS = REVISION_ACTION_EVENTS | REVISION_PROBE_EVENTS | FEEDBACK_VIEW_EVENTS | frozenset(
     {
         "landing.visit",
         "auth.register",
@@ -76,10 +81,6 @@ ALLOWED_CLIENT_EVENTS = frozenset(
         "interview.lobby.start",
         "interview.session.created",
         "interview.answer.submit",
-        "interview.followup.answer",
-        "feedback.view",
-        "answer.revise",
-        "feedback.reject",
         "demo.view.start",
         "demo.view.stop",
         "report.view",
@@ -99,10 +100,6 @@ ALLOWED_CLIENT_EVENTS = frozenset(
         "report.insufficient",
         "question.invalid",
         "question.pool_relaxed",
-        "revision.feedback_shown",
-        "revision.decision",
-        "revision.submitted",
-        "revision.probe_answered",
         "demo.viewed",
         "followup.shown",
         "followup.answered",
@@ -413,15 +410,18 @@ async def read_event_stream(
                 "props": props,
             }
 
-    def order(entry_id: str) -> tuple[int, int]:
+    ids = sorted(events, key=lambda entry_id: stream_position(entry_id) or (0, 0))[-count:]
+    return [events[entry_id] for entry_id in ids]
+
+
+def stream_position(entry_id: str | None) -> tuple[int, int] | None:
+    if isinstance(entry_id, str):
         try:
             ms, sequence = entry_id.split("-", 1)
             return int(ms), int(sequence)
-        except (TypeError, ValueError):
-            return (0, 0)
-
-    ids = sorted(events, key=order)[-count:]
-    return [events[entry_id] for entry_id in ids]
+        except ValueError:
+            pass
+    return None
 
 
 def event_times_in_consent_cycle(entry: dict[str, Any], cycle: str) -> tuple[datetime, datetime] | None:

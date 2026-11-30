@@ -9,6 +9,7 @@ from fnmatch import fnmatchcase
 from unittest.mock import patch
 
 from fastapi import HTTPException
+from redis.exceptions import ResponseError
 
 from app.api.deps import get_current_admin, get_current_token_payload
 from app.api.v1.storage import (
@@ -150,6 +151,12 @@ class FakeRedis:
         fields[field] = value
         return 1
 
+    async def hincrby(self, key: str, field: str, amount: int):
+        fields = self.hashes.setdefault(key, {})
+        value = int(fields.get(field, 0)) + amount
+        fields[field] = str(value)
+        return value
+
     async def zadd(self, key: str, mapping: dict[str, float], *, lt: bool = False, ch: bool = False):
         items = self.zsets.setdefault(key, {})
         count = 0
@@ -220,8 +227,7 @@ class FakeRedis:
             activation_key = args[0]
             if not await self.sismember(receipt, activation_key):
                 if "HINCRBY" in script:
-                    stats = self.hashes.setdefault(stream, {})
-                    stats["qualified_activation"] = str(int(stats.get("qualified_activation", 0)) + 1)
+                    await self.hincrby(stream, "qualified_activation", 1)
                 else:
                     await self.rpush(stream, args[1])
                 await self.sadd(receipt, activation_key)
@@ -380,6 +386,26 @@ class TestMongoCacheRateLimitMemory(unittest.IsolatedAsyncioTestCase):
         await mongo_store.delete_by_cache_key(f"user:{uid}")
         await mongo_store.delete_by_cache_key(f"survey:state:{uid}")
         await mongo_store.delete_by_cache_key(f"survey:queue:{uid}")
+
+    async def test_migration_imports_the_account_without_reading_its_revision_hash_as_json(self):
+        account_key = "user:revision_stats"
+        stats_key = f"{account_key}:revision_stats"
+        self.addAsyncCleanup(mongo_store.delete_by_cache_key, account_key)
+        await self.redis.set(account_key, json.dumps({"id": "revision_stats"}))
+        await self.redis.hset(stats_key, "revised_total", "3")
+        read = self.redis.get
+
+        async def get_string(key):
+            if key == stats_key:
+                raise ResponseError("WRONGTYPE Operation against a key holding the wrong kind of value")
+            return await read(key)
+
+        with patch.object(self.redis, "get", side_effect=get_string):
+            report = await migrate_redis_to_mongo(self.redis, mongo_store)
+        self.assertEqual(report["errors"], 0)
+        self.assertEqual((await mongo_store.find_by_cache_key(account_key))["id"], "revision_stats")
+        self.assertIsNone(await mongo_store.find_by_cache_key(stats_key))
+        self.assertEqual(await self.redis.hget(stats_key, "revised_total"), "3")
 
     async def test_legacy_redis_migration_lazy_repair_and_index_recovery(self):
         # Populate Redis directly (simulating legacy permanent keys with ttl == -1 and NO Mongo records)

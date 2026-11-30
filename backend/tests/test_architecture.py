@@ -88,11 +88,13 @@ class TestArchitecture(unittest.TestCase):
             "case.step_completed", "negotiation.turn", "negotiation.turns", "reverse_qa.count",
             "coding.run", "coding.submit", "coding.explain_words",
             "question.invalid", "structured.category_score", "question.type",
+            "revision.decision", "revision.submitted", "revision.probe_answered", "revision.feedback_shown",
         }
         for source in root.rglob("*.py"):
             for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
                 if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "emit_server_event":
-                    self.assertNotEqual(source, root / "services/coding_session.py", f"{source}:{node.lineno}")
+                    self.assertNotIn(source, {root / "services/coding_session.py", root / "services/revision_service.py"},
+                                     f"{source}:{node.lineno}")
                     event = node.args[2] if len(node.args) >= 3 else None
                     if isinstance(event, ast.Constant):
                         self.assertNotIn(event.value, names, f"{source}:{node.lineno}")

@@ -75,6 +75,8 @@ def _is_primary_json_doc_key(key: str) -> bool:
         return False
     if key.startswith(("user:email:", "user:invite_code:", "org:invite_code:")):
         return False
+    if key.startswith("user:") and key.removeprefix("user:").endswith(":revision_stats"):
+        return False  # Product counters use a Redis hash under the account namespace.
     if key.startswith("user:") and any(s in key for s in _USER_INDEX_SUFFIXES):
         return False
     if key.startswith("org:") and (":workshops" in key or ":members" in key or ":mentors" in key or ":workshop:" in key):
