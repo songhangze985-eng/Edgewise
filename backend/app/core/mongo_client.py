@@ -34,6 +34,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.config import settings
+from app.core.storage_keys import is_user_mongo_index_key
 from app.models.session_records import SESSION_RESEARCH_ACTORS, SESSION_RESEARCH_DELIVERIES
 
 logger = logging.getLogger("edgewise.mongo")
@@ -374,20 +375,7 @@ def key_to_collection_and_id(key: str) -> tuple[str, str]:
         return "system_indexes", k
     if k.startswith(("user:email:", "user:invite_code:", "org:invite_code:")):
         return "system_indexes", f"index:{k}"
-    if k.startswith("user:") and any(
-        suffix in k
-        for suffix in (
-            ":sessions",
-            ":resumes",
-            ":jobs",
-            ":stories",
-            ":shares",
-            ":schedules",
-            ":question_uploads",
-            ":resume_questions",
-            ":org_mentor_sessions",
-        )
-    ):
+    if is_user_mongo_index_key(k):
         return "system_indexes", f"index:{k}"
     if k.startswith("user:"):
         return "users", k

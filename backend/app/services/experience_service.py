@@ -7,6 +7,7 @@ from uuid import uuid4
 from redis.asyncio import Redis
 
 from app.core.redis_client import get_json, set_json
+from app.core.storage_keys import USER_EXPERIENCES_SUFFIX
 from app.research.events import append_research_event
 from app.services.experience_sanitize import strip_private_contact, validate_experience_payload
 
@@ -19,7 +20,7 @@ def _experience_key(experience_id: str) -> str:
 
 
 def _user_experiences_key(user_id: str) -> str:
-    return f"user:{user_id}:experiences"
+    return f"user:{user_id}{USER_EXPERIENCES_SUFFIX}"
 
 
 def _public_questions(raw: list[Any]) -> list[str]:

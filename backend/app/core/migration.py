@@ -21,6 +21,7 @@ from redis.asyncio import Redis
 
 from app.core.mongo_client import MongoDocumentStore, close_mongo, init_mongo, mongo_store
 from app.core.redis_client import NULL_SENTINEL, close_redis, init_redis
+from app.core.storage_keys import is_redis_only_user_key, is_user_mongo_index_key
 from app.research.events import research_event_document
 from app.research.keys import (
     consent_cycle_user_id, survey_answers_key, survey_transient_doc_key, survey_transient_redis_parts,
@@ -55,19 +56,6 @@ _JSON_DOC_PREFIXES = (
     "memory:conv:",
 )
 
-_USER_INDEX_SUFFIXES = (
-    ":sessions",
-    ":resumes",
-    ":jobs",
-    ":stories",
-    ":shares",
-    ":schedules",
-    ":question_uploads",
-    ":resume_questions",
-    ":org_mentor_sessions",
-)
-
-
 def _is_primary_json_doc_key(key: str) -> bool:
     if key.startswith(_SKIP_PREFIXES):
         return False
@@ -75,9 +63,7 @@ def _is_primary_json_doc_key(key: str) -> bool:
         return False
     if key.startswith(("user:email:", "user:invite_code:", "org:invite_code:")):
         return False
-    if key.startswith("user:") and key.removeprefix("user:").endswith(":revision_stats"):
-        return False  # Product counters use a Redis hash under the account namespace.
-    if key.startswith("user:") and any(s in key for s in _USER_INDEX_SUFFIXES):
+    if is_redis_only_user_key(key) or is_user_mongo_index_key(key):
         return False
     if key.startswith("org:") and (":workshops" in key or ":members" in key or ":mentors" in key or ":workshop:" in key):
         return False

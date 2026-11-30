@@ -9,6 +9,7 @@ from uuid import uuid4
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
+from app.core.storage_keys import USER_REVISION_STATS_SUFFIX
 from app.models.schemas import UserInDB
 from app.services.session_access import update_accessible_session
 from app.services.session_questions import find_session_question, is_assigned_practice
@@ -30,7 +31,7 @@ async def _bump_revision_stats(
     field: str,
     increment: int = 1,
 ) -> None:
-    key = f"user:{user_id}:revision_stats"
+    key = f"user:{user_id}{USER_REVISION_STATS_SUFFIX}"
     await redis.hincrby(key, field, increment)
     await redis.hset(key, "updated_at", _now_iso())
 

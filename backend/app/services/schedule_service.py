@@ -9,6 +9,7 @@ from uuid import uuid4
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
+from app.core.storage_keys import USER_SCHEDULE_SUFFIX
 from app.research.pipeline import emit_server_event
 from app.services.job_service import get_job_for_user
 
@@ -35,7 +36,7 @@ def _schedule_key(schedule_id: str) -> str:
 
 
 def _user_schedule_zset(user_id: str) -> str:
-    return f"user:{user_id}:schedule"
+    return f"user:{user_id}{USER_SCHEDULE_SUFFIX}"
 
 
 def _at_score(at_iso: str) -> float:

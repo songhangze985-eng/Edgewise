@@ -724,6 +724,42 @@ async def check_expired_event_append(redis):
     print("PASS: expired append receipts reused exact evidence from Redis and from MongoDB after migration")
 
 
+async def check_mixed_account_key_migration(redis):
+    from app.core.migration import migrate_redis_to_mongo
+    from app.core.mongo_client import mongo_store
+
+    user_id = "migration-layout-smoke"
+    account = f"user:{user_id}"
+    upload = f"{account}:question_upload:historical-upload"
+    consent = f"{account}:org_consent"
+    sessions = f"{account}:sessions"
+    assessments = f"{account}:assessments"
+    experiences = f"{account}:experiences"
+    revision_stats = f"{account}:revision_stats"
+    schedule = f"{account}:schedule"
+    await redis.set(account, json.dumps({"id": user_id}))
+    await redis.set(upload, json.dumps({"id": "historical-upload"}))
+    await redis.set(consent, json.dumps({"org_id": "historical-org"}))
+    await redis.zadd(sessions, {"historical-session": 1})
+    await redis.zadd(assessments, {"assessment-1": 2})
+    await redis.sadd(experiences, "experience-1")
+    await redis.hset(revision_stats, "revised_total", "3")
+    await redis.zadd(schedule, {"schedule-1": 4})
+
+    first = await migrate_redis_to_mongo(redis, mongo_store)
+    second = await migrate_redis_to_mongo(redis, mongo_store)
+    assert first["errors"] == second["errors"] == 0
+    assert (await mongo_store.find_by_cache_key(account))["id"] == user_id
+    assert (await mongo_store.find_by_cache_key(upload))["id"] == "historical-upload"
+    assert (await mongo_store.find_by_cache_key(consent))["org_id"] == "historical-org"
+    assert (await mongo_store.find_by_cache_key(sessions))["scores"] == {"historical-session": 1}
+    assert await redis.zrange(assessments, 0, -1) == ["assessment-1"]
+    assert await redis.smembers(experiences) == {"experience-1"}
+    assert await redis.hget(revision_stats, "revised_total") == "3"
+    assert await redis.zrange(schedule, 0, -1) == ["schedule-1"]
+    print("PASS: mixed account keys migrated only the existing JSON documents and durable index")
+
+
 async def check_consent_event_recovery(redis):
     from app.core.mongo_client import mongo_store
     from app.core.redis_client import set_json
@@ -2367,6 +2403,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     await check_qualified_activation_recovery(client)
                     await check_revision_event_recovery(client)
                     await check_expired_event_append(client)
+                    await check_mixed_account_key_migration(client)
                     await check_consent_event_recovery(client)
                     await check_survey_cycle_withdrawal(client)
                     await check_survey_answer_cycle(client)

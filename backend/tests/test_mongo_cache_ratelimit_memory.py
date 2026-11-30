@@ -407,6 +407,43 @@ class TestMongoCacheRateLimitMemory(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await mongo_store.find_by_cache_key(stats_key))
         self.assertEqual(await self.redis.hget(stats_key, "revised_total"), "3")
 
+    async def test_migration_preserves_account_auxiliary_types_and_legacy_documents(self):
+        account_key = "user:typed-legacy"
+        auxiliary_keys = [f"{account_key}:{name}" for name in ("assessments", "experiences", "revision_stats", "schedule")]
+        assessment_key, experiences_key, revision_key, schedule_key = auxiliary_keys
+        upload_key = f"{account_key}:question_upload:legacy-file"
+        consent_key = f"{account_key}:org_consent"
+        sessions_key = f"{account_key}:sessions"
+        for key in (account_key, upload_key, consent_key, sessions_key):
+            self.addAsyncCleanup(mongo_store.delete_by_cache_key, key)
+        await self.redis.set(account_key, json.dumps({"id": "typed-legacy"}))
+        await self.redis.set(upload_key, json.dumps({"id": "legacy-file"}))
+        await self.redis.set(consent_key, json.dumps({"org_id": "legacy-org"}))
+        await self.redis.zadd(sessions_key, {"legacy-session": 1})
+        await self.redis.zadd(assessment_key, {"legacy-assessment": 2})
+        await self.redis.sadd(experiences_key, "legacy-experience")
+        await self.redis.hset(revision_key, "revised_total", "3")
+        await self.redis.zadd(schedule_key, {"legacy-schedule": 4})
+        read = self.redis.get
+
+        async def get_string(key):
+            if key in auxiliary_keys:
+                raise ResponseError("WRONGTYPE Operation against a key holding the wrong kind of value")
+            return await read(key)
+
+        with patch.object(self.redis, "get", side_effect=get_string):
+            report = await migrate_redis_to_mongo(self.redis, mongo_store)
+        self.assertEqual(report["errors"], 0)
+        self.assertEqual(report["migrated_docs"], 3)
+        self.assertEqual(report["migrated_indexes"], 1)
+        self.assertEqual((await mongo_store.find_by_cache_key(upload_key))["id"], "legacy-file")
+        self.assertEqual((await mongo_store.find_by_cache_key(consent_key))["org_id"], "legacy-org")
+        self.assertEqual((await mongo_store.find_by_cache_key(sessions_key))["scores"], {"legacy-session": 1})
+        self.assertEqual(await self.redis.zrange(assessment_key, 0, -1), ["legacy-assessment"])
+        self.assertEqual(await self.redis.smembers(experiences_key), {"legacy-experience"})
+        self.assertEqual(await self.redis.hget(revision_key, "revised_total"), "3")
+        self.assertEqual(await self.redis.zrange(schedule_key, 0, -1), ["legacy-schedule"])
+
     async def test_legacy_redis_migration_lazy_repair_and_index_recovery(self):
         # Populate Redis directly (simulating legacy permanent keys with ttl == -1 and NO Mongo records)
         legacy_uid = "legacy_u_777"

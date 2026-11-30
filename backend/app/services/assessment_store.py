@@ -8,13 +8,14 @@ from redis.asyncio import Redis
 
 from app.core.document_updates import update_document
 from app.core.mongo_client import mongo_store
+from app.core.storage_keys import USER_ASSESSMENTS_SUFFIX
 
 
 async def save_new_assessment(redis: Redis, record: dict[str, Any]) -> None:
     assessment_id = record["id"]
     await mongo_store.upsert_by_cache_key(f"assessment:{assessment_id}", record)
     await redis.zadd(
-        f"user:{record['user_id']}:assessments",
+        f"user:{record['user_id']}{USER_ASSESSMENTS_SUFFIX}",
         {assessment_id: datetime.fromisoformat(record["created_at"]).timestamp()},
     )
 
