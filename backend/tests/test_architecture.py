@@ -74,12 +74,16 @@ class TestArchitecture(unittest.TestCase):
                 if suffix.endswith(":workshops") or prefix.startswith(("org:workshop:", "org:workshop-completion:")):
                     self.assertEqual(source, root / "services/org_workshops.py", f"{source}:{node.lineno}")
 
-    def test_round_events_are_not_dispatched_outside_the_session_record(self):
+    def test_committed_practice_events_are_not_dispatched_outside_the_session_record(self):
         root = Path(__file__).resolve().parents[1] / "app"
-        names = {"case.step_completed", "negotiation.turn", "negotiation.turns", "reverse_qa.count"}
+        names = {
+            "case.step_completed", "negotiation.turn", "negotiation.turns", "reverse_qa.count",
+            "coding.run", "coding.submit", "coding.explain_words",
+        }
         for source in root.rglob("*.py"):
             for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
                 if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "emit_server_event":
+                    self.assertNotEqual(source, root / "services/coding_session.py", f"{source}:{node.lineno}")
                     event = node.args[2] if len(node.args) >= 3 else None
                     if isinstance(event, ast.Constant):
                         self.assertNotIn(event.value, names, f"{source}:{node.lineno}")

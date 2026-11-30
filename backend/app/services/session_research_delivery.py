@@ -13,7 +13,7 @@ from app.core.document_updates import Unchanged, update_cached_document
 from app.core.mongo_client import mongo_store
 from app.core.redis_client import get_durable_json
 from app.models.schemas import UserInDB
-from app.models.session_records import SESSION_RESEARCH_DELIVERIES
+from app.models.session_records import SESSION_RESEARCH_ACTORS, SESSION_RESEARCH_DELIVERIES
 from app.research.event_delivery import deliver_research_event
 from app.research.events import user_has_research_consent
 from app.services.session_access import update_accessible_session
@@ -29,12 +29,12 @@ async def prepare_session_events(
 ) -> dict[str, Any] | None:
     if not events:
         return None
-    owner = await get_durable_json(redis, f"user:{user_id}")
-    if not user_has_research_consent(owner):
+    account = await get_durable_json(redis, f"user:{user_id}")
+    if not user_has_research_consent(account):
         return None
     delivery = {
         "fingerprint": fingerprint, "ts": occurred_at, "events": events,
-        "consent_cycle": owner["research_consent"].get("accepted_at"),
+        "consent_cycle": account["research_consent"].get("accepted_at"),
     }
     if not dispatch:
         delivery["dispatch"] = False
@@ -44,42 +44,63 @@ async def prepare_session_events(
 async def update_practice_with_events(
     redis: Redis, session_id: str, user: UserInDB,
     change: Callable[[dict[str, Any]], tuple[_Result, SessionEvents]],
-) -> _Result:
+    *, attribute_to_actor: bool = False, forbidden_detail: str = "You do not have access to this session",
+) -> tuple[dict[str, Any], _Result]:
     key = f"practice-{uuid4().hex}"
 
     async def apply(session: dict[str, Any]) -> _Result:
         response, events = change(session)
+        actor_id = user.id if attribute_to_actor else session["user_id"]
         delivery = await prepare_session_events(
-            redis, session["user_id"], session["updated_at"], events, dispatch=False,
+            redis, actor_id, session["updated_at"], events, dispatch=False,
         )
         if delivery is not None:
+            if actor_id != session["user_id"]:
+                delivery["user_id"] = actor_id
             deliveries = session.get(SESSION_RESEARCH_DELIVERIES) or {}
             deliveries[key] = delivery
-            session[SESSION_RESEARCH_DELIVERIES] = deliveries
+            _save_deliveries(session, deliveries)
         return response
 
-    session, response = await update_accessible_session(redis, session_id, user, apply)
+    session, response = await update_accessible_session(redis, session_id, user, apply, forbidden_detail=forbidden_detail)
     try:
-        await deliver_pending_session_events(redis, session)
+        await deliver_pending_session_events(
+            redis, session, user_id=user.id if attribute_to_actor else session["user_id"],
+        )
     except Exception:
         logger.exception("Research delivery interrupted for practice session %s", session_id)
-    return response
+    return session, response
+
+
+def _save_deliveries(session: dict[str, Any], deliveries: dict[str, Any]) -> None:
+    session[SESSION_RESEARCH_DELIVERIES] = deliveries
+    actors = {entry["user_id"] for entry in deliveries.values() if "user_id" in entry}
+    if actors or SESSION_RESEARCH_ACTORS in session:
+        session[SESSION_RESEARCH_ACTORS] = sorted(actors)
 
 
 async def replay_pending_session_events(redis: Redis, user_id: str | None = None) -> None:
     filters: dict[str, Any] = {SESSION_RESEARCH_DELIVERIES: {"$exists": True, "$ne": {}}}
-    if user_id is not None:
-        filters["user_id"] = user_id
-    async for session in mongo_store.collection("sessions").iter_documents(filters):
-        try:
-            await deliver_pending_session_events(redis, session)
-        except Exception:
-            logger.exception("Research delivery interrupted for practice session %s", session.get("id"))
+    scopes = ({},) if user_id is None else (
+        {"user_id": user_id},
+        {"user_id": {"$ne": user_id}, SESSION_RESEARCH_ACTORS: {"$in": [user_id]}},
+    )
+    sessions = mongo_store.collection("sessions")
+    for scope in scopes:
+        async for session in sessions.iter_documents({**filters, **scope}):
+            try:
+                await deliver_pending_session_events(redis, session, user_id=user_id)
+            except Exception:
+                logger.exception("Research delivery interrupted for practice session %s", session.get("id"))
 
 
-async def deliver_pending_session_events(redis: Redis, session: dict[str, Any]) -> dict[str, Any] | None:
+async def deliver_pending_session_events(
+    redis: Redis, session: dict[str, Any], *, user_id: str | None = None,
+) -> dict[str, Any] | None:
     completed: set[str] = set()
     for delivery_key, delivery in (session.get(SESSION_RESEARCH_DELIVERIES) or {}).items():
+        if user_id is not None and delivery.get("user_id", session["user_id"]) != user_id:
+            continue
         if delivery.get("events") and await _deliver_batch(redis, session, delivery_key, delivery):
             completed.add(delivery_key)
 
@@ -99,6 +120,7 @@ async def deliver_pending_session_events(redis: Redis, session: dict[str, Any]) 
                 del deliveries[key]
             else:
                 deliveries[key] = {"fingerprint": fingerprint}
+        _save_deliveries(current, deliveries)
 
     updated = await update_cached_document(redis, f"session:{session['id']}", acknowledge)
     if updated is None or updated[0].get("user_id") != session["user_id"]:
@@ -107,7 +129,7 @@ async def deliver_pending_session_events(redis: Redis, session: dict[str, Any]) 
 
 
 async def _deliver_batch(redis: Redis, session: dict[str, Any], key: str, delivery: dict[str, Any]) -> bool:
-    user_id, session_id = session["user_id"], session["id"]
+    user_id, session_id = delivery.get("user_id", session["user_id"]), session["id"]
     cycle = delivery["consent_cycle"]
     dispatch = delivery.get("dispatch", True)
     if dispatch:

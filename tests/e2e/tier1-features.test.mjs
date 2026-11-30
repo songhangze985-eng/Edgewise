@@ -592,6 +592,12 @@ tier1Suite.test('F17.05: Whiteboard / diagram scratchpad wrapper in CaseRoom', (
   assert.ok(content.includes('whiteboard') || content.includes('excalidraw') || content.includes('canvas') || content.includes('scratchpad') || content.includes('diagram'), 'CaseRoom includes whiteboard scratchpad')
 })
 
+tier1Suite.test('F17.06: CodingRoom leaves saved attempt research events to the API', () => {
+  const content = readSource('src/features/coding/CodingRoom.jsx')
+  assert.doesNotMatch(content, /['"]coding\.(run|submit)['"]/)
+  assert.match(content, /trackResearchEvent\('coding\.explain_words'/)
+})
+
 // ============================================================================
 // F18: Question Bank & Practice (/questions/*)
 // ============================================================================

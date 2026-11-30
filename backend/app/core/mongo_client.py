@@ -34,7 +34,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.config import settings
-from app.models.session_records import SESSION_RESEARCH_DELIVERIES
+from app.models.session_records import SESSION_RESEARCH_ACTORS, SESSION_RESEARCH_DELIVERIES
 
 logger = logging.getLogger("edgewise.mongo")
 
@@ -112,8 +112,12 @@ def _matches_filter(doc: dict[str, Any], filter_dict: dict[str, Any] | None) -> 
             doc_val = current
             if "$exists" in v and exists != v["$exists"]:
                 return False
-            if "$in" in v and doc_val not in v["$in"]:
-                return False
+            if "$in" in v:
+                options = v["$in"]
+                if doc_val not in options and not (
+                    isinstance(doc_val, list) and any(item in options for item in doc_val)
+                ):
+                    return False
             if "$ne" in v and doc_val == v["$ne"]:
                 return False
             if "$gte" in v and (doc_val is None or doc_val < v["$gte"]):
@@ -525,6 +529,10 @@ class MongoDocumentStore:
             await db.sessions.create_index(
                 [("user_id", 1)], name="session_research_deliveries",
                 partialFilterExpression={SESSION_RESEARCH_DELIVERIES: {"$exists": True}},
+            )
+            await db.sessions.create_index(
+                [(SESSION_RESEARCH_ACTORS, 1)], name="session_research_actors",
+                partialFilterExpression={SESSION_RESEARCH_ACTORS: {"$exists": True}},
             )
             await db.research_events.create_index(
                 [("event", 1), ("user_id", 1)], name="research_institution_event",

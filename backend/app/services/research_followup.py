@@ -65,7 +65,7 @@ async def apply_research_followup(
 
     session, _ = await update_accessible_session(redis, session_id, user, apply)
     try:
-        session = await deliver_pending_session_events(redis, session)
+        session = await deliver_pending_session_events(redis, session, user_id=session["user_id"])
     except DocumentUpdateConflict:
         raise HTTPException(status_code=409, detail="Session is being updated") from None
     if session is None:

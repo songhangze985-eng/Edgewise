@@ -392,6 +392,57 @@ async def check_practice_event_recovery(redis):
     print("PASS: round evidence recovered every event from an in-progress practice without duplicates")
 
 
+async def check_coding_event_recovery(redis):
+    from app.core.mongo_client import mongo_store
+    from app.core.redis_client import set_json
+    from app.models.schemas import CodingAttemptRecord, CodingExplainUpdate
+    from app.models.session_records import SESSION_RESEARCH_ACTORS, SESSION_RESEARCH_DELIVERIES
+    from app.research import event_delivery, events
+    from app.services.coding_session import patch_explain_transcript, record_coding_attempt
+    from app.services.research_survey_service import run_daily_derive
+
+    owner = SimpleNamespace(id="coding-event-owner", is_admin=False)
+    admin = SimpleNamespace(id="coding-event-delegate", is_admin=True)
+    session_id = "coding-events-smoke"
+    for user in (owner, admin):
+        await set_json(redis, f"user:{user.id}", {
+            "id": user.id, "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00+00:00"},
+        })
+    await set_json(redis, f"session:{session_id}", {
+        "id": session_id, "user_id": owner.id, "type": "coding", "status": "in_progress",
+        "date": "2026-01-01", "time": "10:00", "created_at": "2026-01-01T10:00:00Z",
+        "updated_at": "2026-01-01T10:00:00Z", "rounds": [{"questions": [{"id": "question"}]}],
+    })
+    with (
+        patch.object(events, "persist_stream_event", side_effect=OSError("coding event storage unavailable")),
+        patch.object(event_delivery, "persist_stream_event", side_effect=OSError("coding event storage unavailable")),
+    ):
+        for user, kind in ((owner, "run"), (admin, "submit")):
+            assert (await record_coding_attempt(session_id, CodingAttemptRecord(
+                question_id="question", language="javascript", source="function solve() { return 2; }",
+                kind=kind, tests_passed=2, tests_total=2,
+            ), user, redis))["ok"]
+        explanation = await patch_explain_transcript(
+            session_id, CodingExplainUpdate(transcript="linear complexity"), admin, redis,
+        )
+        assert explanation.explain_transcript == "linear complexity"
+        assert SESSION_RESEARCH_ACTORS not in explanation.model_dump()
+
+    research_events = mongo_store.collection("research_events")
+    assert await research_events.count_documents({"props.session_id": session_id}) == 0
+    await run_daily_derive(redis, admin.id)
+    stored = await research_events.find_many({"props.session_id": session_id})
+    assert sorted((row["user_id"], row["event"]) for row in stored) == [
+        (admin.id, "coding.explain_words"), (admin.id, "coding.submit"),
+    ]
+    await run_daily_derive(redis, owner.id)
+    await run_daily_derive(redis, admin.id)
+    assert await research_events.count_documents({"props.session_id": session_id}) == 3
+    saved = await mongo_store.find_by_cache_key(f"session:{session_id}")
+    assert not saved[SESSION_RESEARCH_ACTORS] and not saved[SESSION_RESEARCH_DELIVERIES]
+    print("PASS: coding activity recovered exactly once for each initiating account through scoped daily derive")
+
+
 async def check_feedback_survey_confirmation(redis):
     from app.core.mongo_client import mongo_store
     from app.core.redis_client import set_json
@@ -2102,6 +2153,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                         client, root, {**env, "REDIS_URL": f"redis://127.0.0.1:{redis_port}/1"},
                     )
                     await check_practice_event_recovery(client)
+                    await check_coding_event_recovery(client)
                     await check_feedback_survey_confirmation(client)
                     await check_expired_event_append(client)
                     await check_consent_event_recovery(client)

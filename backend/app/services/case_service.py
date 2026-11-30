@@ -151,4 +151,5 @@ async def handle_case_step_complete(
             "checklist_total": evaluation.get("total"),
         })]
 
-    return await update_practice_with_events(redis, session_id, current_user, apply)
+    _, response = await update_practice_with_events(redis, session_id, current_user, apply)
+    return response

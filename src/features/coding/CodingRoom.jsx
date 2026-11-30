@@ -168,13 +168,6 @@ export default function CodingRoom() {
       }, config))
       if (!saved) return
 
-      trackResearchEvent(kind === 'run' ? 'coding.run' : 'coding.submit', {
-        session_id: sessionId,
-        question_id: current.id,
-        tests_passed: result.passed,
-        tests_total: result.total,
-      })
-
       if (kind === 'submit') {
         showToast(`提交完成：${result.passed}/${result.total} 通过`, result.passed === result.total ? 'success' : 'warning')
       }

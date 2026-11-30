@@ -668,7 +668,8 @@ async def post_negotiation_turn(
             "disclaimer": result.get("disclaimer"),
         }, events
 
-    return await update_practice_with_events(redis, session_id, current_user, apply)
+    _, response = await update_practice_with_events(redis, session_id, current_user, apply)
+    return response
 
 
 async def submit_reverse_qa(
@@ -708,7 +709,8 @@ async def submit_reverse_qa(
             "skipped": len(cleaned) == 0,
         })]
 
-    return await update_practice_with_events(redis, session_id, current_user, apply)
+    _, response = await update_practice_with_events(redis, session_id, current_user, apply)
+    return response
 
 
 def _apply_interview_completion(session: dict[str, Any], payload: InterviewSessionComplete) -> dict | None:

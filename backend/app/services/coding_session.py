@@ -18,9 +18,9 @@ from app.models.schemas import (
     SessionResponse,
     UserInDB,
 )
-from app.research.pipeline import emit_server_event
 from app.services.practice_completion import mark_practice_completed
 from app.services.session_access import update_accessible_session
+from app.services.session_research_delivery import update_practice_with_events
 from app.services.session_service import create_interview_session
 
 
@@ -156,6 +156,7 @@ async def record_coding_attempt(
         **payload.model_dump(),
         "recorded_at": now,
     }
+
     def apply(session):
         session.setdefault("code_attempts", []).append(attempt)
 
@@ -170,24 +171,19 @@ async def record_coding_attempt(
                         q["score"] = round(100.0 * payload.tests_passed / payload.tests_total, 1)
 
         session["updated_at"] = datetime.now(timezone.utc).isoformat()
-
-    await update_accessible_session(redis, session_id, current_user, apply, forbidden_detail="Forbidden")
-
-    event_name = "coding.run" if payload.kind == "run" else "coding.submit"
-    await emit_server_event(
-        redis,
-        current_user.id,
-        event_name,
-        {
-            "session_id": session_id,
+        event_name = "coding.run" if payload.kind == "run" else "coding.submit"
+        return {"ok": True, "attempt": attempt}, [(event_name, {
             "question_id": payload.question_id,
             "language": payload.language,
             "tests_passed": payload.tests_passed,
             "tests_total": payload.tests_total,
             "kind": payload.kind,
-        },
+        })]
+
+    _, response = await update_practice_with_events(
+        redis, session_id, current_user, apply, attribute_to_actor=True, forbidden_detail="Forbidden",
     )
-    return {"ok": True, "attempt": attempt}
+    return response
 
 
 async def patch_explain_transcript(
@@ -202,19 +198,13 @@ async def patch_explain_transcript(
             coding = session.setdefault("metadata", {}).setdefault("coding", {})
             coding["explain_speech_metrics"] = payload.speech_metrics
         session["updated_at"] = datetime.now(timezone.utc).isoformat()
-
-    session, _ = await update_accessible_session(redis, session_id, current_user, apply, forbidden_detail="Forbidden")
-
-    word_count = len((payload.transcript or "").split())
-    await emit_server_event(
-        redis,
-        current_user.id,
-        "coding.explain_words",
-        {
-            "session_id": session_id,
-            "word_count": word_count,
+        return None, [("coding.explain_words", {
+            "word_count": len((payload.transcript or "").split()),
             "char_count": len(payload.transcript or ""),
-        },
+        })]
+
+    session, _ = await update_practice_with_events(
+        redis, session_id, current_user, apply, attribute_to_actor=True, forbidden_detail="Forbidden",
     )
     return SessionResponse.model_validate(session)
 

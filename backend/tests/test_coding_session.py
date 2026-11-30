@@ -8,7 +8,7 @@ from document_update_fixture import overlap_document_writes
 from app.api.v1.coding import create_coding_session
 from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.models.schemas import CodingAttemptRecord, CodingExplainUpdate, CodingSessionCreate
-from app.services import coding_session, session_service
+from app.services import coding_session, session_research_delivery, session_service
 
 
 class TestCodingSession(unittest.IsolatedAsyncioTestCase):
@@ -71,6 +71,9 @@ class TestCodingConcurrency(unittest.IsolatedAsyncioTestCase):
         publish.start()
         self.addCleanup(publish.stop)
         await mongo_store.upsert_by_cache_key("session:practice", self.record)
+        await mongo_store.upsert_by_cache_key("user:coder", {
+            "id": "coder", "research_consent": {"accepted": True},
+        })
 
     def attempt(self, source):
         return coding_session.record_coding_attempt("practice", CodingAttemptRecord(
@@ -79,7 +82,7 @@ class TestCodingConcurrency(unittest.IsolatedAsyncioTestCase):
         ), self.user, self.redis)
 
     async def test_two_attempts_keep_one_copy_each(self):
-        with patch.object(coding_session, "emit_server_event", new_callable=AsyncMock) as emit:
+        with patch.object(session_research_delivery, "deliver_research_event", return_value={"status": "accepted"}) as emit:
             await overlap_document_writes(self.collection, lambda: self.attempt("first"), lambda: self.attempt("second"))
         row = await mongo_store.find_by_cache_key("session:practice")
         self.assertEqual([item["source"] for item in row["code_attempts"]], ["second", "first"])
@@ -92,7 +95,7 @@ class TestCodingConcurrency(unittest.IsolatedAsyncioTestCase):
                 "practice", CodingExplainUpdate(transcript="complexity is linear"), self.user, self.redis,
             )
 
-        with patch.object(coding_session, "emit_server_event", new_callable=AsyncMock):
+        with patch.object(session_research_delivery, "deliver_research_event", return_value={"status": "accepted"}):
             completed = await overlap_document_writes(
                 self.collection,
                 lambda: coding_session.complete_coding_session("practice", self.user, self.redis),
@@ -102,7 +105,7 @@ class TestCodingConcurrency(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_metadata_patch_preserves_attempt_saved_during_the_patch(self):
-        with patch.object(coding_session, "emit_server_event", new_callable=AsyncMock):
+        with patch.object(session_research_delivery, "deliver_research_event", return_value={"status": "accepted"}):
             await overlap_document_writes(
                 self.collection,
                 lambda: session_service.patch_interview_session_metadata(
