@@ -221,6 +221,58 @@ async def check_job_lifecycle(port, token, user_id, admin_token, env):
     print("PASS: HTTP jobs remained available to resume matching, interview rounds and scheduling after Redis key loss")
 
 
+async def check_story_lifecycle(port, token, user_id, admin_token, env):
+    from motor.motor_asyncio import AsyncIOMotorClient
+    from redis.asyncio import Redis
+
+    prefix = "/api/v1/stories"
+    migrate = "/api/v1/system/migrate-redis-to-mongo"
+    indexed, cached, unknown = "indexed-smoke", "cache-smoke", "unknown-smoke"
+    base = {"user_id": user_id, "themes": ["leadership"], "updated_at": "2026-01-01T00:00:00Z"}
+    mongo = AsyncIOMotorClient(env["MONGODB_URI"])
+    try:
+        collection = mongo[env["MONGODB_DB_NAME"]].resumes_jobs
+        for story_id in (indexed, unknown):
+            await collection.insert_one({**base, "_id": f"story:{story_id}", "id": story_id, "title": story_id})
+        async with Redis.from_url(env["REDIS_URL"], decode_responses=True) as redis:
+            key = f"user:{user_id}:stories"
+            await redis.sadd(key, indexed)
+            await redis.set(f"story:{cached}", json.dumps({**base, "id": cached, "title": cached}))
+            assert request(port, migrate, {}, admin_token)["migration"]["errors"] == 0
+            await redis.delete(key, f"story:{cached}")
+            assert {row["id"] for row in request(port, prefix, token=token)} == {indexed, cached}
+            assert not request(port, prefix, token=admin_token)
+            try:
+                request(port, f"{prefix}/{unknown}", {"title": "不能恢复"}, token, method="PATCH")
+                raise AssertionError("An ambiguous historical story was displayed")
+            except HTTPError as exc:
+                assert exc.code == 404
+
+            created = request(port, prefix, {"title": "故事持久化", "S": "背景", "T": "目标", "A": "动作",
+                                             "R": "结果", "themes": ["teamwork"]}, token)
+            story_id = created["id"]
+            await asyncio.gather(
+                asyncio.to_thread(request, port, f"{prefix}/{story_id}", {"title": "并发标题"}, token, method="PATCH"),
+                asyncio.to_thread(request, port, f"{prefix}/{story_id}", {"R": "并发结果"}, token, method="PATCH"),
+            )
+            [updated] = [row for row in request(port, prefix, token=token) if row["id"] == story_id]
+            assert (updated["title"], updated["R"]) == ("并发标题", "并发结果")
+            assert request(port, f"{prefix}/{story_id}", token=token, method="DELETE") == {"message": "ok"}
+            stored = await collection.find_one({"_id": f"story:{story_id}"})
+            assert {field: value for field, value in stored.items() if not field.startswith("_")} == {"deleted": True}
+            await redis.set(f"story:{story_id}", json.dumps({**created, "user_id": user_id}))
+            await redis.sadd(key, story_id)
+            assert request(port, migrate, {}, admin_token)["migration"]["errors"] == 0
+            assert not await redis.exists(f"story:{story_id}")
+            assert {row["id"] for row in request(port, prefix, token=token)} == {indexed, cached}
+            events = [fields for _, fields in await redis.xrange(f"research:event:{user_id}")
+                      if fields["event"] == "story.theme_coverage"]
+            assert json.loads(events[-1]["props"])["story_count"] == 2
+    finally:
+        mongo.close()
+    print("PASS: HTTP stories restored proven legacy records, merged edits and blocked deleted records from returning")
+
+
 async def check_coding_concurrency(port):
     auth_path = "/api/v1/auth"
     credentials = {"email": "coding-smoke@example.test", "password": "Testing123!"}
@@ -1968,6 +2020,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
             asyncio.run(check_experience_publication(api_port, token, admin_token, env))
             asyncio.run(check_schedule_lifecycle(api_port, token, login["user"]["id"], admin_token, env))
             asyncio.run(check_job_lifecycle(api_port, token, login["user"]["id"], admin_token, env))
+            asyncio.run(check_story_lifecycle(api_port, token, login["user"]["id"], admin_token, env))
             asyncio.run(check_referral_and_membership(
                 api_port, admin_token, [admin["user"]["invite_code"], login["user"]["invite_code"]],
             ))

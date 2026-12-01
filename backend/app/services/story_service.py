@@ -6,7 +6,8 @@ from uuid import uuid4
 
 from redis.asyncio import Redis
 
-from app.core.redis_client import get_json, set_json
+from app.core.document_updates import DocumentUpdateConflict, update_document
+from app.core.story_store import load_story_for_owner, story_records
 from app.research.events import append_research_event
 
 STORY_THEME_IDS = frozenset(
@@ -19,14 +20,6 @@ STORY_THEME_IDS = frozenset(
         "innovation",
     }
 )
-
-
-def _story_key(story_id: str) -> str:
-    return f"story:{story_id}"
-
-
-def _user_stories_key(user_id: str) -> str:
-    return f"user:{user_id}:stories"
 
 
 def _normalize_themes(raw: list[Any] | None) -> list[str]:
@@ -63,7 +56,8 @@ def theme_coverage_counts(stories: list[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
-async def _emit_theme_coverage(redis: Redis, user_id: str, stories: list[dict[str, Any]]) -> None:
+async def _emit_theme_coverage(redis: Redis, user_id: str) -> None:
+    stories = await story_records.list_owned(user_id)
     coverage = theme_coverage_counts(stories)
     await append_research_event(
         redis,
@@ -74,24 +68,10 @@ async def _emit_theme_coverage(redis: Redis, user_id: str, stories: list[dict[st
     )
 
 
-async def list_user_stories(redis: Redis, user_id: str) -> list[dict[str, Any]]:
-    story_ids = await redis.smembers(_user_stories_key(user_id))
-    rows: list[dict[str, Any]] = []
-    for raw_id in story_ids:
-        story_id = raw_id.decode() if isinstance(raw_id, bytes) else str(raw_id)
-        record = await get_json(redis, _story_key(story_id))
-        if not record or record.get("user_id") != user_id:
-            continue
-        rows.append(_serialize(record))
-    rows.sort(key=lambda r: r.get("updated_at") or r.get("created_at") or "", reverse=True)
-    return rows
-
-
-async def get_user_story(redis: Redis, user_id: str, story_id: str) -> dict[str, Any] | None:
-    record = await get_json(redis, _story_key(story_id))
-    if not record or record.get("user_id") != user_id:
-        return None
-    return _serialize(record)
+async def list_user_stories(user_id: str) -> list[dict[str, Any]]:
+    rows = await story_records.list_owned(user_id)
+    rows.sort(key=lambda row: (row.get("updated_at") or row.get("created_at") or "", row["id"]), reverse=True)
+    return [_serialize(row) for row in rows]
 
 
 async def create_story(
@@ -122,8 +102,7 @@ async def create_story(
         "created_at": now,
         "updated_at": now,
     }
-    await set_json(redis, _story_key(story_id), record)
-    await redis.sadd(_user_stories_key(user_id), story_id)
+    await story_records.create(record)
     await append_research_event(
         redis,
         user_id,
@@ -131,8 +110,7 @@ async def create_story(
         props={"story_id": story_id, "source": source, "theme_count": len(record["themes"])},
         skip_consent_check=True,
     )
-    all_stories = await list_user_stories(redis, user_id)
-    await _emit_theme_coverage(redis, user_id, all_stories)
+    await _emit_theme_coverage(redis, user_id)
     return _serialize(record)
 
 
@@ -148,33 +126,36 @@ async def update_story(
     result: str | None = None,
     themes: list[str] | None = None,
 ) -> dict[str, Any]:
-    record = await get_json(redis, _story_key(story_id))
-    if not record or record.get("user_id") != user_id:
+    if await load_story_for_owner(redis, user_id, story_id) is None:
         raise ValueError("not_found")
-    if title is not None:
-        record["title"] = title.strip()
-    if situation is not None:
-        record["S"] = situation.strip()
-    if task is not None:
-        record["T"] = task.strip()
-    if action is not None:
-        record["A"] = action.strip()
-    if result is not None:
-        record["R"] = result.strip()
-    if themes is not None:
-        record["themes"] = _normalize_themes(themes)
-    record["updated_at"] = datetime.now(timezone.utc).isoformat()
-    await set_json(redis, _story_key(story_id), record)
-    all_stories = await list_user_stories(redis, user_id)
-    await _emit_theme_coverage(redis, user_id, all_stories)
-    return _serialize(record)
+
+    def apply(record):
+        if record.get("user_id") != user_id or record.get("doc_type") != story_records.doc_type:
+            raise ValueError("not_found")
+        for field, value in (("title", title), ("S", situation), ("T", task), ("A", action), ("R", result)):
+            if value is not None:
+                record[field] = value.strip()
+        if themes is not None:
+            record["themes"] = _normalize_themes(themes)
+        record["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+    try:
+        updated = await update_document(redis, story_records.key(story_id), apply)
+    except DocumentUpdateConflict as exc:
+        raise ValueError("conflict") from exc
+    if updated is None:
+        raise ValueError("not_found")
+    await _emit_theme_coverage(redis, user_id)
+    return _serialize(updated[0])
 
 
 async def delete_story(redis: Redis, user_id: str, story_id: str) -> None:
-    record = await get_json(redis, _story_key(story_id))
-    if not record or record.get("user_id") != user_id:
+    if await load_story_for_owner(redis, user_id, story_id) is None:
         raise ValueError("not_found")
-    await redis.delete(_story_key(story_id))
-    await redis.srem(_user_stories_key(user_id), story_id)
-    all_stories = await list_user_stories(redis, user_id)
-    await _emit_theme_coverage(redis, user_id, all_stories)
+    try:
+        deleted = await story_records.erase(redis, user_id, story_id)
+    except DocumentUpdateConflict as exc:
+        raise ValueError("conflict") from exc
+    if not deleted:
+        raise ValueError("not_found")
+    await _emit_theme_coverage(redis, user_id)

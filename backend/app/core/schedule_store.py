@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from typing import Any
 
-from app.core.account_hash_records import AccountHashRecords
+from app.core.account_records import AccountHashRecords
 from app.core.storage_keys import SCHEDULE_DOC_TYPE, SCHEDULE_KEY_PREFIX, USER_SCHEDULE_SUFFIX
 
 
@@ -21,7 +21,8 @@ def _normalize_legacy_schedule(row: dict[str, Any]) -> None:
 
 
 schedule_records = AccountHashRecords(
-    SCHEDULE_KEY_PREFIX, SCHEDULE_DOC_TYPE, USER_SCHEDULE_SUFFIX, _normalize_legacy_schedule, sorted_legacy_index=True,
+    SCHEDULE_KEY_PREFIX, SCHEDULE_DOC_TYPE, USER_SCHEDULE_SUFFIX,
+    sorted_legacy_index=True, normalize_legacy=_normalize_legacy_schedule,
 )
 
 

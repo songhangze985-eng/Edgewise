@@ -13,9 +13,8 @@ router = APIRouter(prefix="/stories", tags=["stories"])
 @router.get("", response_model=list[StoryView])
 async def list_stories(
     current_user: UserInDB = Depends(get_current_user),
-    redis: Redis = Depends(get_redis),
 ) -> list[StoryView]:
-    rows = await story_service.list_user_stories(redis, current_user.id)
+    rows = await story_service.list_user_stories(current_user.id)
     return [StoryView(**row) for row in rows]
 
 

@@ -5,10 +5,13 @@ JOB_KEY_PREFIX = "job:"
 JOB_DOC_TYPE = "job"
 SCHEDULE_KEY_PREFIX = "schedule:"
 SCHEDULE_DOC_TYPE = "schedule"
+STORY_KEY_PREFIX = "story:"
+STORY_DOC_TYPE = "story"
 USER_ASSESSMENTS_SUFFIX = ":assessments"
 USER_JOBS_SUFFIX = ":jobs"
 USER_REVISION_STATS_SUFFIX = ":revision_stats"
 USER_SCHEDULE_SUFFIX = ":schedule"
+USER_STORIES_SUFFIX = ":stories"
 
 _REDIS_ONLY_USER_SUFFIXES = (
     USER_ASSESSMENTS_SUFFIX,
@@ -21,7 +24,7 @@ _MONGO_USER_INDEX_MARKERS = (
     ":sessions",
     ":resumes",
     USER_JOBS_SUFFIX,
-    ":stories",
+    USER_STORIES_SUFFIX,
     ":shares",
     ":schedules",
     ":question_uploads",

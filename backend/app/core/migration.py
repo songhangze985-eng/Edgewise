@@ -23,6 +23,7 @@ from app.core.job_store import job_records
 from app.core.mongo_client import MongoDocumentStore, close_mongo, init_mongo, mongo_store
 from app.core.redis_client import NULL_SENTINEL, close_redis, init_redis
 from app.core.schedule_store import schedule_records
+from app.core.story_store import import_legacy_story, story_records
 from app.core.storage_keys import (
     EXPERIENCE_KEY_PREFIX, is_redis_only_user_key, is_user_mongo_index_key,
 )
@@ -205,6 +206,15 @@ async def migrate_redis_to_mongo(
             records = _ACCOUNT_HASH_STORES.get(namespace + separator)
             if records is not None:
                 stats["migrated_docs"] += int(await records.import_legacy(redis, target_store, key))
+                continue
+            if key.startswith(story_records.prefix):
+                stats["migrated_docs"] += int(await import_legacy_story(redis, target_store, key))
+                continue
+            if key.startswith("user:") and key.removeprefix("user:").endswith(story_records.legacy_index_suffix):
+                owner = key.removeprefix("user:").removesuffix(story_records.legacy_index_suffix)
+                for story_id in await redis.smembers(key):
+                    imported = await import_legacy_story(redis, target_store, story_records.key(story_id), indexed_owner=owner)
+                    stats["migrated_docs"] += int(imported)
                 continue
             if key == "research:blind_review:pool":
                 for payload in await redis.smembers(key):

@@ -18,7 +18,7 @@
 | 机构工作坊 | services/org_workshops | 已保存的工作坊文档提供目录。每对工作坊和成员使用一份完成记录，个人视图、机构汇总和事件恢复复用这份状态。 |
 | 机构手动分享 | services/org_mentor_shares、services/org_activity_events | 手动授权由机构、账号和场次共同确定。个人视图与导师列表复用定向授权，分享与工作坊共用事件回执及恢复入口。 |
 | 社区面经 | services/experience_service | 持久文档提供详情、公开列表和管理员待审列表。审核通过版本化写入确认，独立 Autoloop 读取 Redis 待审投影。 |
-| 职位资料与面试日程 | services/job_service、services/schedule_service、core/account_hash_records | 持久文档记录归属与内容，共用历史 Redis 哈希导入及删除机制。职位关键词和日程时间各自归一。 |
+| 职位资料、面试日程和 STAR 故事 | services/job_service、services/schedule_service、services/story_service、core/account_records | 持久文档记录归属、内容和删除状态。职位和日程从旧哈希单向导入。STAR 故事按历史活跃证据恢复。 |
 | 存储与可观测性 | core/mongo_client、redis_client、index_store、storage_keys、rate_limiter | Mongo 文档、Redis 缓存/索引/计数及本地 JSON 恢复各有语义。账号命名空间的键归属由 storage_keys 定义，缓存遥测归 redis_client。 |
 | 配置与构建 | app/config.py、vite.config.js、src/config、content/tasks | 环境变量由后端设置与构建入口读取。静态任务由 scripts/build-tasks.mjs 生成。 |
 | 验证与运维 | package.json、scripts/run_backend_tests.py、.github/workflows/autoloop-ci.yml | Node 单测、分层 E2E、隔离临时目录中的 Python unittest、Autoloop 检查。 |
@@ -47,7 +47,8 @@
 | 历史邀请码冲突 | 重复邀请码有可验证的历史 Redis 映射时沿用原机构。映射缺失时返回无效邀请码，冲突记录保留供确认后重发。 |
 | 结构化面试追问 | 现有页面请求缺少题目索引，结构化题型也不在服务端开放题型内。待确认结构化追问应复用通用追问还是使用独立规则。 |
 | 研究复合资格 | E1、E2、E7 当前按通用 agent 前缀解释。修改会影响投放和样本分母，待研究口径确认。 |
-| STAR 故事列表与写入 | 故事内容已通过文档缓存保存，列表仍依赖 Redis 账号集合。审核编辑、删除及研究事件调用后，再将列表归入持久记录。 |
+| 历史 STAR 故事的活跃证据 | Redis 正文和账号索引成员资格均缺失时，旧 MongoDB 原文无法区分曾删除和索引已丢失的条目。保留原文，恢复口径待确认。 |
+| STAR 故事研究事件交付 | 主题覆盖已从持久记录计算，事件继续沿用同步发布及既有研究口径。记录写入成功后事件发布中断的恢复仍待治理。 |
 
 ## 已实施决策与验证
 
@@ -564,3 +565,11 @@ Redis 索引丢失曾让已保存的面经从列表消失，并发审核也能�
 简历匹配、日程关联和面试准备读取同一份有归属校验的职位记录。面试准备复用已读取的职位做匹配，省去第二次职位读取。现有日程保留原来的职位引用字段。移除了事件入口一直拒绝的三种职位上报在前后端的调用。
 
 320 项后端测试、76 项前端单测、174 项分层检查及生产构建通过。真实 MongoDB、Redis 和 Chrome 冒烟验证了 HTTP 账号隔离、无索引历史导入、关键词匹配、面试补位题、日程关联和删除后重导。OpenAPI 对照一致。
+
+### STAR 故事的持久列表、编辑与删除
+
+故事早已写入 MongoDB，但旧列表依赖 Redis 索引，旧删除也只清 Redis。现在列表和主题覆盖读取同一份持久记录。并发编辑通过文档版本重试，独立字段都可保留。删除擦除原文并写入与职位、日程共用的删除标记，晚到编辑与旧 Redis 副本均无法恢复已删除条目。
+
+直接启用所有旧 MongoDB 记录会恢复曾经删除的故事。旧 Redis 正文或同一账号索引中的成员资格可作为历史活跃证据。恢复时核对原编号和归属，并沿用已经保存的持久内容。仅剩 MongoDB 原文的条目保留供核对，暂不进入列表或编辑。创建及主题覆盖的研究事件名称和当前触发顺序继续沿用。
+
+323 项后端测试、76 项前端单测、174 项分层检查及生产构建通过。真实 MongoDB、Redis 和 Chrome 冒烟覆盖历史证据、账号隔离、并发编辑、删除擦除和备份重导。OpenAPI 对照一致。
