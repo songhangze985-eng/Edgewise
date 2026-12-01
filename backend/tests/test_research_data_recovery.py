@@ -43,7 +43,7 @@ from app.services import research_service, session_research_delivery
 from app.services.research_followup import apply_research_followup
 from app.services.session_access import update_accessible_session
 from app.services.research_service import _pick_balanced_arm, get_posttest_status, submit_posttest_answer, _iter_consented_sessions, export_research_jsonl, export_research_csv
-from app.core.index_store import get_referral_invitee_ids
+from app.core.index_store import get_referral_invitee_ids, lookup_user_id_by_email
 from app.services.series_service import list_series, upsert_series
 from app.services.task_stats_service import get_task_stats
 from test_mongo_cache_ratelimit_memory import FakeRedis
@@ -2221,6 +2221,30 @@ class ResearchDataRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await set_json(self.redis, "user:u1", inviter)
         await set_json(self.redis, "research:invite_event:u1:u2", {"created_at": "2026-01-01T00:00:00Z"})
         self.assertEqual((await reported())["auto"]["invitees_registered"], 0)
+
+    async def test_account_directory_recovers_only_primary_records_past_the_old_scan_limit(self):
+        for i in range(1001):
+            await mongo_store.upsert_by_cache_key(f"user:u1:question_upload:{i}", {"id": str(i)})
+        await mongo_store.upsert_by_cache_key("user:late", {"id": "late", "email": "late@example.test"})
+        self.assertEqual(await get_all_user_ids(self.redis), ["late", "u1"])
+        self.assertEqual(await self.redis.smembers("users:all"), {"late", "u1"})
+        self.assertEqual(await lookup_user_id_by_email(self.redis, "late@example.test"), "late")
+        self.assertEqual(await self.redis.get("user:email:late@example.test"), "late")
+
+    async def test_partial_account_indexes_include_committed_registrations(self):
+        await index_user_registration(self.redis, user_id="u1", email="one@example.test")
+        await mongo_store.upsert_by_cache_key("user:late", {"id": "late"})
+        await self.redis.sadd("users:all", "legacy-member")
+        self.assertEqual(await get_all_user_ids(self.redis), ["late", "legacy-member", "u1"])
+
+    async def test_invitee_directory_checks_record_identity_and_has_no_fixed_limit(self):
+        for i in range(10001):
+            await mongo_store.upsert_by_cache_key(f"user:invitee-{i}", {"id": f"invitee-{i}", "referred_by": "u1"})
+        await mongo_store.upsert_by_cache_key("user:u1:extra", {"id": "aux", "referred_by": "u1"})
+        invites = await get_referral_invitee_ids(self.redis, "u1")
+        self.assertEqual(len(invites), 10001)
+        self.assertIn("invitee-10000", invites)
+        self.assertNotIn("aux", invites)
 
     async def test_referral_index_recovers_from_user_documents(self):
         await set_json(self.redis, "user:invitee", {"id": "invitee", "referred_by": "u1"})

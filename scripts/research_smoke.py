@@ -1023,6 +1023,7 @@ async def check_expired_event_append(redis):
 
 
 async def check_mixed_account_key_migration(redis):
+    from app.core.index_store import get_all_user_ids, get_referral_invitee_ids
     from app.core.migration import migrate_redis_to_mongo
     from app.core.mongo_client import mongo_store
 
@@ -1035,7 +1036,7 @@ async def check_mixed_account_key_migration(redis):
     experiences = f"{account}:experiences"
     revision_stats = f"{account}:revision_stats"
     schedule = f"{account}:schedule"
-    await redis.set(account, json.dumps({"id": user_id}))
+    await redis.set(account, json.dumps({"id": user_id, "referred_by": "migration-inviter"}))
     await redis.set(upload, json.dumps({"id": "historical-upload"}))
     await redis.set(consent, json.dumps({"org_id": "historical-org"}))
     await redis.zadd(sessions, {"historical-session": 1})
@@ -1055,7 +1056,10 @@ async def check_mixed_account_key_migration(redis):
     assert await redis.smembers(experiences) == {"experience-1"}
     assert await redis.hget(revision_stats, "revised_total") == "3"
     assert await redis.zrange(schedule, 0, -1) == ["schedule-1"]
-    print("PASS: mixed account keys migrated only the existing JSON documents and durable index")
+    directory = await get_all_user_ids(redis)
+    assert user_id in directory and "historical-upload" not in directory
+    assert await get_referral_invitee_ids(redis, "migration-inviter") == {user_id}
+    print("PASS: mixed-key migration preserved upload receipts and recovered only account IDs for directory and referrals")
 
 
 async def check_consent_event_recovery(redis):

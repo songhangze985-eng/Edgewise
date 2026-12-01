@@ -7,6 +7,7 @@ and primary collections) alongside Redis fast lookup structures, and transparent
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any
 
@@ -121,11 +122,20 @@ def referral_invitees_key(user_id: str) -> str:
     return f"research:inviter:{user_id}:invitees"
 
 
+async def _stored_account_ids(*, referred_by: str | None = None) -> AsyncIterator[str]:
+    filters: dict[str, Any] = {"id": {"$exists": True}}
+    if referred_by is not None:
+        filters["referred_by"] = referred_by
+    async for row in mongo_store.collection("users").iter_documents(filters, fields=("_id", "id")):
+        uid = row.get("id")
+        if uid and row["_id"] == f"user:{uid}":
+            yield str(uid)
+
+
 async def get_referral_invitee_ids(redis: Redis, user_id: str) -> set[str]:
     key = referral_invitees_key(user_id)
     cached = set(await redis.smembers(key))
-    docs = await mongo_store.list_collection_docs("users", {"referred_by": user_id}, limit=10000)
-    recovered = {str(doc["id"]) for doc in docs if doc.get("id")}
+    recovered = {uid async for uid in _stored_account_ids(referred_by=user_id)}
     missing = recovered - cached
     if missing:
         await redis.sadd(key, *missing)
@@ -137,15 +147,8 @@ async def get_all_user_ids(redis: Redis) -> list[str]:
     # Merge the durable index even when Redis contains only a partially restored set.
     idx_doc = await mongo_store.find_by_cache_key("users:all")
     recovered: set[str] = set((idx_doc or {}).get("members", {}).keys())
-    if not recovered:
-        user_docs = await mongo_store.list_collection_docs("users")
-        for doc in user_docs:
-            uid = doc.get("id")
-            if uid:
-                recovered.add(str(uid))
-                email = (doc.get("email") or "").strip().lower()
-                if email:
-                    await redis.set(f"user:email:{email}", str(uid))
+    async for uid in _stored_account_ids():
+        recovered.add(uid)
     missing = recovered - members
     if missing:
         await _safe_sadd(redis, "users:all", *sorted(missing))

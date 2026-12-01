@@ -210,9 +210,14 @@ class LocalMongoCollection:
                 return results[:limit]
             return results
 
-    async def iter_documents(self, filters: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+    async def iter_documents(
+        self, filters: dict[str, Any], *, fields: tuple[str, ...] = (),
+    ) -> AsyncIterator[dict[str, Any]]:
         with self._lock:
-            matching = [copy.deepcopy(doc) for doc in self._docs.values() if _matches_filter(doc, filters)]
+            matching = [
+                copy.deepcopy({key: doc[key] for key in fields if key in doc} if fields else doc)
+                for doc in self._docs.values() if _matches_filter(doc, filters)
+            ]
         for doc in matching:
             yield doc
 
@@ -331,8 +336,11 @@ class MotorCollectionAdapter:
         cursor = cursor.limit(limit)
         return await cursor.to_list(length=limit)
 
-    async def iter_documents(self, filters: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
-        async for doc in self._col.find(filters).batch_size(250):
+    async def iter_documents(
+        self, filters: dict[str, Any], *, fields: tuple[str, ...] = (),
+    ) -> AsyncIterator[dict[str, Any]]:
+        projection = {"_id": 0, **dict.fromkeys(fields, 1)} if fields else None
+        async for doc in self._col.find(filters, projection).batch_size(250):
             yield doc
 
     async def find_recent_events(self, user_id: str, limit: int) -> list[dict[str, Any]]:
@@ -552,6 +560,10 @@ class MongoDocumentStore:
             await db.research_events.create_index(
                 [("event", 1), ("user_id", 1)], name="research_institution_event",
                 partialFilterExpression={"props.org_id": {"$exists": True}},
+            )
+            await db.users.create_index(
+                [("referred_by", 1), ("id", 1), ("_id", 1)], name="account_directory",
+                partialFilterExpression={"id": {"$exists": True}},
             )
             await db.users.create_index(
                 [("org_joined_at", 1)], name="legacy_org_membership_accounts",
