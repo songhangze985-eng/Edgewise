@@ -171,6 +171,22 @@ async def index_add_user_session(
     )
 
 
+async def has_unique_session_index(user_id: str, session_id: str) -> bool:
+    """Confirm a historical export's owner when only the durable score index names the session."""
+    if "." in session_id or session_id.startswith("$"):
+        return False
+    collection, expected_id = key_to_collection_and_id(f"user:{user_id}:sessions")
+    claims = mongo_store.collection(collection).iter_documents(
+        {f"scores.{session_id}": {"$exists": True}}, fields=("_id", "user_id"),
+    )
+    found = False
+    async for claim in claims:
+        if claim["_id"] != expected_id or claim.get("user_id") != user_id:
+            return False
+        found = True
+    return found
+
+
 def _session_sort_timestamp(doc: dict[str, Any]) -> float:
     raw_ts = doc.get("created_at") or doc.get("updated_at")
     if raw_ts:
@@ -189,10 +205,11 @@ async def get_user_session_ids(
     stop: int = -1,
 ) -> list[str]:
     key = f"user:{user_id}:sessions"
-    scores_map: dict[str, float] = {}
+    cached_scores: dict[str, float] = {}
     if hasattr(redis, "zrevrange"):
         cached_pairs = await redis.zrevrange(key, 0, -1, withscores=True)
-        scores_map.update({str(sid): float(score) for sid, score in cached_pairs})
+        cached_scores = {str(sid): float(score) for sid, score in cached_pairs}
+    scores_map = cached_scores.copy()
 
     # Merge the durable index even if Redis has already been partially restored.
     idx_doc = await mongo_store.find_by_cache_key(key)
@@ -203,18 +220,17 @@ async def get_user_session_ids(
         except (TypeError, ValueError):
             pass
 
-    if not raw_scores:
-        session_docs = await mongo_store.list_collection_docs("sessions", {"user_id": user_id})
-        for doc in session_docs:
-            sid = doc.get("id")
-            if sid and not doc.get("room_id"):  # distinguish session:* from lgd_report:*
-                scores_map[str(sid)] = _session_sort_timestamp(doc)
+    fields = ("_id", "id", "created_at", "updated_at")
+    async for doc in mongo_store.collection("sessions").iter_documents(
+        {"user_id": user_id, "id": {"$exists": True}}, fields=fields,
+    ):
+        sid = doc.get("id")
+        if sid and doc["_id"] == f"session:{sid}" and (not raw_scores or sid not in scores_map):
+            scores_map[sid] = _session_sort_timestamp(doc)
 
-    if not scores_map:
-        return []
-
-    if hasattr(redis, "zadd"):
-        await redis.zadd(key, scores_map)
+    changed = {sid: score for sid, score in scores_map.items() if cached_scores.get(sid) != score}
+    if changed and hasattr(redis, "zadd"):
+        await redis.zadd(key, changed)
 
     ordered = [sid for sid, _ in sorted(scores_map.items(), key=lambda item: (item[1], item[0]), reverse=True)]
     if stop == -1:

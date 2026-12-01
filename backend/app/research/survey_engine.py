@@ -10,9 +10,9 @@ from typing import Any
 import yaml
 from redis.asyncio import Redis
 
-from app.core.index_store import get_user_session_ids
+from app.core.session_history import get_owned_session, iter_owned_sessions
 from app.core.mongo_client import mongo_store
-from app.core.redis_client import get_durable_json, get_json
+from app.core.redis_client import get_durable_json
 from app.research.auto_fields import get_auto_fields
 from app.research.counter_receipts import preserve_counter_receipt
 from app.research.events import (
@@ -348,7 +348,7 @@ async def _schedule_second_session_trigger(redis: Redis, scope: _SurveyScope, se
         accepted_at = datetime.fromisoformat(scope.consent["accepted_at"])
     except (KeyError, TypeError, ValueError):
         return
-    session = await get_json(redis, f"session:{session_id}") or {}
+    session = await get_owned_session(redis, user_id, session_id) or {}
     if completed_research_practice_at(session, user_id, accepted_at) is None:
         return
 
@@ -357,10 +357,10 @@ async def _schedule_second_session_trigger(redis: Redis, scope: _SurveyScope, se
     state = await collection.find_one({"_id": state_id})
     if (state or {}).get("second_session_ids"):
         return
-    for other_id in await get_user_session_ids(redis, user_id):
+    async for other in iter_owned_sessions(redis, user_id):
+        other_id = other["id"]
         if other_id == session_id:
             continue
-        other = await get_json(redis, f"session:{other_id}") or {}
         if completed_research_practice_at(other, user_id, accepted_at) is None:
             continue
         if state is None:

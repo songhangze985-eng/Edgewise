@@ -13,8 +13,9 @@ from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
 from app.core.document_updates import DocumentUpdateConflict, Unchanged, update_cached_document
-from app.core.index_store import get_all_user_ids, get_user_session_ids, index_add_user_session
+from app.core.index_store import get_all_user_ids, index_add_user_session
 from app.core.mongo_client import mongo_store
+from app.core.session_history import iter_owned_sessions
 from app.core.redis_client import get_durable_json, get_json, refresh_json_cache, set_json
 from app.data.posttest_probes import POSTTEST_PROBES
 from app.models.schemas import (
@@ -854,8 +855,8 @@ async def _iter_consented_sessions(redis: Redis) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
 
     for user_id in user_ids:
-        user_data = await get_json(redis, f"user:{user_id}")
-        if not user_data:
+        user_data = await get_durable_json(redis, f"user:{user_id}")
+        if not user_data or user_data.get("id") != user_id:
             continue
         consent = user_data.get("research_consent") or {}
         if not consent.get("accepted") or consent.get("withdrawn_at"):
@@ -868,10 +869,8 @@ async def _iter_consented_sessions(redis: Redis) -> list[dict[str, Any]]:
         if not accepted_at or accepted_at.utcoffset() is None:
             continue
 
-        session_ids = await get_user_session_ids(redis, user_id)
-        for session_id in session_ids:
-            session = await get_json(redis, f"session:{session_id}")
-            if not session or session.get("status") != "completed":
+        async for session in iter_owned_sessions(redis, user_id, allow_legacy_index_owner=True):
+            if session.get("status") != "completed":
                 continue
             if (session.get("metadata") or {}).get("research_eligible") is not True:
                 continue

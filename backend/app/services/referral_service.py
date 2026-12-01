@@ -13,13 +13,13 @@ from app.core.index_store import (
     get_all_user_ids,
     get_referral_invitee_ids,
     referral_invitees_key,
-    get_user_session_ids,
     lookup_user_id_by_invite_code,
     publish_user_invite_code,
     release_user_invite_code,
     reserve_user_invite_code,
 )
 from app.core.mongo_client import mongo_store
+from app.core.session_history import iter_owned_sessions
 from app.core.redis_client import get_durable_json, get_json, set_json
 from app.research.pipeline import deliver_research_event
 from app.research.events import REFERRAL_BOUND_EVENT, user_has_research_consent
@@ -169,11 +169,9 @@ async def build_referral_stats(redis: Redis) -> list[dict[str, Any]]:
         eligible_invitees: set[str] = set()
         net_contribution = 0
         for invitee_id in invitee_ids:
-            session_ids = await get_user_session_ids(redis, invitee_id)
             invitee_eligible = False
-            for session_id in session_ids:
-                session = await get_json(redis, f"session:{session_id}")
-                if not session or session.get("status") != "completed":
+            async for session in iter_owned_sessions(redis, invitee_id):
+                if session.get("status") != "completed":
                     continue
                 metadata = session.get("metadata") or {}
                 if session_counts_toward_activation(metadata):

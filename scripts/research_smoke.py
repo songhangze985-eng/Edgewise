@@ -1022,6 +1022,31 @@ async def check_expired_event_append(redis):
     print("PASS: expired append receipts reused exact evidence from Redis and from MongoDB after migration")
 
 
+async def check_session_history_recovery(redis):
+    from app.core.index_store import index_add_user_session
+    from app.core.mongo_client import mongo_store
+    from app.services.dashboard_service import get_recent_sessions
+    from app.services.org_mentor_shares import get_mentor_visible_sessions
+
+    owner = "session-history-smoke"
+    stamp = "2026-11-01T12:00:00Z"
+    session = {
+        "user_id": owner, "status": "completed", "type": "interview", "date": "2026-11-01", "time": "12:00",
+        "created_at": stamp, "updated_at": stamp,
+    }
+    indexed, unindexed = "history-indexed", "history-unindexed"
+    for sid in (indexed, unindexed):
+        await mongo_store.upsert_by_cache_key(f"session:{sid}", {**session, "id": sid})
+    await index_add_user_session(redis, owner, indexed, 1)
+    await mongo_store.upsert_by_cache_key(f"lgd_report:{owner}", {**session, "id": "history-report"})
+    await redis.zadd(f"user:{owner}:sessions", {"history-missing": 3_000_000_000})
+    recent = await get_recent_sessions(redis, owner, limit=1)
+    assert [row.id for row in recent] == [unindexed]
+    mentor = await get_mentor_visible_sessions(redis, owner, {"share_with_mentor": True, "share_scope": "all"})
+    assert [row["id"] for row in mentor] == [unindexed, indexed]
+    print("PASS: partial session indexes recovered the owner's durable history before dashboard and mentor pagination")
+
+
 async def check_mixed_account_key_migration(redis):
     from app.core.index_store import get_all_user_ids, get_referral_invitee_ids
     from app.core.migration import migrate_redis_to_mongo
@@ -2712,6 +2737,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     await check_story_event_recovery(client)
                     await check_expired_event_append(client)
                     await check_mixed_account_key_migration(client)
+                    await check_session_history_recovery(client)
                     await check_consent_event_recovery(client)
                     await check_survey_cycle_withdrawal(client)
                     await check_survey_answer_cycle(client)

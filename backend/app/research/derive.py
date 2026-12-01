@@ -6,7 +6,8 @@ from typing import Any
 
 from redis.asyncio import Redis
 
-from app.core.index_store import get_referral_invitee_ids, get_user_session_ids
+from app.core.index_store import get_referral_invitee_ids
+from app.core.session_history import get_owned_session, iter_owned_sessions
 from app.core.redis_client import get_durable_json, get_json
 from app.research.keys import RULE_VERSION
 from app.research.experiment_config import session_counts_toward_activation
@@ -84,8 +85,7 @@ async def _practice_metrics(redis: Redis, user_id: str, accepted_at: datetime) -
     all_completions: list[datetime] = []
     qualifying_completions: list[datetime] = []
     followup_completions: list[datetime] = []
-    for session_id in await get_user_session_ids(redis, user_id):
-        session = await get_json(redis, f"session:{session_id}") or {}
+    async for session in iter_owned_sessions(redis, user_id):
         completed_at = completed_research_practice_at(session, user_id, accepted_at)
         if completed_at is None:
             continue
@@ -429,7 +429,7 @@ async def derive_event_fields(
         session_id = props.get("session_id")
         if isinstance(session_id, str) and session_id and user_has_research_consent(user_data):
             accepted_at = _parse_ts(user_data["research_consent"].get("accepted_at"))
-            session = await get_json(redis, f"session:{session_id}") or {}
+            session = await get_owned_session(redis, user_id, session_id) or {}
             if accepted_at and completed_research_practice_at(session, user_id, accepted_at) is not None:
                 await _refresh_practice_metrics(redis, user_id, accepted_at)
                 if props.get("agent_to_practice") is True:

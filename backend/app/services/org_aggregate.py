@@ -6,8 +6,7 @@ from typing import Any
 
 from redis.asyncio import Redis
 
-from app.core.index_store import get_user_session_ids
-from app.core.redis_client import get_json
+from app.core.session_history import iter_owned_sessions
 from app.research.experiment_config import session_counts_toward_activation
 from app.research.auto_fields import get_auto_value_raw
 from app.services.org_directory import get_org
@@ -27,10 +26,8 @@ async def _member_qualified_activation(redis: Redis, user_id: str) -> bool:
         except ValueError:
             pass
 
-    session_ids = await get_user_session_ids(redis, user_id)
-    for session_id in session_ids:
-        session = await get_json(redis, f"session:{session_id}")
-        if not session or session.get("status") != "completed":
+    async for session in iter_owned_sessions(redis, user_id):
+        if session.get("status") != "completed":
             continue
         metadata = session.get("metadata") or {}
         if not session_counts_toward_activation(metadata):

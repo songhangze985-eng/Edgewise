@@ -4,7 +4,7 @@ from datetime import date
 
 from redis.asyncio import Redis
 
-from app.core.index_store import get_user_session_ids
+from app.core.session_history import iter_owned_sessions
 from app.core.redis_client import get_json
 from app.models.schemas import DashboardOverview, SessionResponse
 from app.services.session_access import build_session_response
@@ -31,15 +31,9 @@ def _calculate_streak(sessions: list[dict]) -> int:
 
 
 async def _load_user_sessions(redis: Redis, user_id: str, *, limit: int | None = None) -> list[dict]:
-    stop = max(limit - 1, 0) if limit is not None else -1
-    session_ids = await get_user_session_ids(redis, user_id, start=0, stop=stop)
-    sessions: list[dict] = []
-    for session_id in session_ids:
-        doc = await get_json(redis, f"session:{session_id}")
-        if doc and doc.get("user_id") == user_id:
-            sessions.append(doc)
+    sessions = [row async for row in iter_owned_sessions(redis, user_id, limit=limit)]
     sessions.sort(key=lambda item: item.get("created_at", ""), reverse=True)
-    return sessions[:limit] if limit is not None else sessions
+    return sessions
 
 
 async def get_dashboard_overview(redis: Redis, user_id: str) -> DashboardOverview:

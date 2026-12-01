@@ -7,9 +7,8 @@ from typing import Any
 from fastapi import HTTPException
 from redis.asyncio import Redis
 
-from app.core.index_store import get_user_session_ids
+from app.core.session_history import get_owned_session, iter_owned_sessions
 from app.core.mongo_client import ORG_MENTOR_SHARE_DOC_TYPE, mongo_store
-from app.core.redis_client import get_durable_json, get_json
 from app.research.events import ORG_MENTOR_SHARE_EVENT
 from app.services.org_activity_events import build_org_activity_event, publish_pending_org_activity
 from app.services.org_memberships import get_org_consent
@@ -43,8 +42,8 @@ async def share_session_with_mentor(redis: Redis, user_id: str, session_id: str)
     if not consent.get("share_with_mentor"):
         raise HTTPException(status_code=400, detail="请先在机构同意中开启与指导者分享")
 
-    session = await get_durable_json(redis, f"session:{session_id}")
-    if not session or session.get("user_id") != user_id:
+    session = await get_owned_session(redis, user_id, session_id)
+    if session is None:
         raise HTTPException(status_code=404, detail="会话不存在")
 
     org_id = consent["org_id"]
@@ -76,16 +75,7 @@ async def get_mentor_visible_sessions(
 ) -> list[dict[str, Any]]:
     if not consent.get("share_with_mentor"):
         return []
-    include_all_completed = consent.get("share_scope") == "all"
-    if include_all_completed:
-        session_ids = await get_user_session_ids(redis, user_id, start=0, stop=49)
-    else:
-        session_ids = sorted(await get_manual_shared_session_ids(user_id, consent["org_id"]))
-    sessions = []
-    for session_id in session_ids:
-        session = await get_json(redis, f"session:{session_id}")
-        if session and session.get("user_id") == user_id and (
-            not include_all_completed or session.get("status") == "completed"
-        ):
-            sessions.append(session)
-    return sessions
+    if consent.get("share_scope") == "all":
+        return [s async for s in iter_owned_sessions(redis, user_id, limit=50) if s.get("status") == "completed"]
+    shared_ids = sorted(await get_manual_shared_session_ids(user_id, consent["org_id"]))
+    return [s async for s in iter_owned_sessions(redis, user_id, session_ids=shared_ids)]
