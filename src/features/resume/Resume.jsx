@@ -1,7 +1,6 @@
 import { useCallback, useRef, useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import useResumeStore from '../../stores/resumeStore'
-import { trackResearchEvent } from '../../research/track'
 import PageBar from '../../components/ui/PageBar'
 import styles from './Resume.module.css'
 
@@ -264,7 +263,6 @@ function JdMatchPanel() {
         rawText: jdText.trim(),
         keywords: jdKeywords,
       })
-      trackResearchEvent('jd.saved', { job_id: job.id, keyword_count: (job.keywords || []).length })
       if (job.needs_manual_keywords) {
         setAnalyzeError('未能自动提取关键词，请手动添加后保存。')
       }
@@ -278,14 +276,7 @@ function JdMatchPanel() {
   const handleAnalyze = useCallback(async () => {
     setAnalyzeError('')
     try {
-      const match = await analyzeJdMatch()
-      if (match) {
-        trackResearchEvent('jd.match_viewed', {
-          job_id: match.job_id,
-          resume_id: match.resume_id,
-          coverage: match.coverage,
-        })
-      }
+      await analyzeJdMatch()
     } catch (err) {
       setAnalyzeError(err?.message || '匹配分析失败')
     }

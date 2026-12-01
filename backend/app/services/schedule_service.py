@@ -2,24 +2,16 @@
 
 from __future__ import annotations
 
-import logging
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
-from redis.exceptions import RedisError
 
 from app.core.document_updates import DocumentUpdateConflict, Unchanged, update_document
-from app.core.mongo_client import mongo_store
-from app.core.schedule_store import (
-    list_schedule_records, load_schedule, remove_legacy_schedule, schedule_key, schedule_time_score,
-)
-from app.core.storage_keys import SCHEDULE_DOC_TYPE
+from app.core.schedule_store import list_schedule_records, schedule_records, schedule_time_score
 from app.services.job_service import get_job_for_user
-
-logger = logging.getLogger(__name__)
 
 SCHEDULE_STAGES = (
     "测评",
@@ -113,7 +105,6 @@ async def create_schedule(
     schedule_id = uuid4().hex
     now = _now_iso()
     record = {
-        "doc_type": SCHEDULE_DOC_TYPE,
         "id": schedule_id,
         "user_id": user_id,
         "company": name,
@@ -126,7 +117,7 @@ async def create_schedule(
         "updated_at": now,
     }
 
-    await mongo_store.upsert_by_cache_key(schedule_key(schedule_id), record)
+    await schedule_records.create(record)
     return _public_view(record)
 
 
@@ -147,7 +138,7 @@ async def update_schedule(
     result: str | None = None,
     note: str | None = None,
 ) -> dict[str, Any]:
-    _require_owner(await load_schedule(redis, schedule_id), user_id)
+    _require_owner(await schedule_records.load(redis, schedule_id), user_id)
     updates: dict[str, Any] = {}
     if company is not None:
         updates["company"] = _company(company)
@@ -173,27 +164,17 @@ async def update_schedule(
         row.update(updates, updated_at=_now_iso())
 
     try:
-        updated = await update_document(redis, schedule_key(schedule_id), apply)
+        updated = await update_document(redis, schedule_records.key(schedule_id), apply)
     except DocumentUpdateConflict:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Schedule entry is being updated") from None
     return _public_view(_require_owner(updated[0] if updated else None, user_id))
 
 
 async def delete_schedule(redis: Redis, user_id: str, schedule_id: str) -> None:
-    _require_owner(await load_schedule(redis, schedule_id), user_id)
-
-    def erase(row):
-        _require_owner(row, user_id)
-        row.clear()
-        row["deleted"] = True
-
+    _require_owner(await schedule_records.load(redis, schedule_id), user_id)
     try:
-        deleted = await update_document(redis, schedule_key(schedule_id), erase)
+        deleted = await schedule_records.erase(redis, user_id, schedule_id)
     except DocumentUpdateConflict:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Schedule entry is being updated") from None
-    if deleted is None:
+    if not deleted:
         _require_owner(None, user_id)
-    try:
-        await remove_legacy_schedule(redis, user_id, schedule_id)
-    except RedisError:
-        logger.warning("Legacy schedule %s will be removed during migration", schedule_id, exc_info=True)

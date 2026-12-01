@@ -1,9 +1,12 @@
 """Key layout shared by service storage and migration."""
 
 EXPERIENCE_KEY_PREFIX = "experience:"
+JOB_KEY_PREFIX = "job:"
+JOB_DOC_TYPE = "job"
 SCHEDULE_KEY_PREFIX = "schedule:"
 SCHEDULE_DOC_TYPE = "schedule"
 USER_ASSESSMENTS_SUFFIX = ":assessments"
+USER_JOBS_SUFFIX = ":jobs"
 USER_REVISION_STATS_SUFFIX = ":revision_stats"
 USER_SCHEDULE_SUFFIX = ":schedule"
 
@@ -17,7 +20,7 @@ _REDIS_ONLY_USER_SUFFIXES = (
 _MONGO_USER_INDEX_MARKERS = (
     ":sessions",
     ":resumes",
-    ":jobs",
+    USER_JOBS_SUFFIX,
     ":stories",
     ":shares",
     ":schedules",

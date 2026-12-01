@@ -155,6 +155,72 @@ async def check_schedule_lifecycle(port, token, user_id, admin_token, env):
     print("PASS: HTTP schedule imports work without legacy indexes, concurrent edits merge, and deleted hashes stay retired")
 
 
+async def check_job_lifecycle(port, token, user_id, admin_token, env):
+    from motor.motor_asyncio import AsyncIOMotorClient
+    from redis.asyncio import Redis
+
+    prefix = "/api/v1/jobs"
+    migrate = "/api/v1/system/migrate-redis-to-mongo"
+    job_id, resume_id = "job-smoke-legacy", "job-smoke-resume"
+    job_key = f"job:{job_id}"
+    legacy = {
+        "id": job_id, "user_id": user_id, "title": "职位数据分析师", "raw_text": "需要 Python 与 SQL。",
+        "keywords": '["Python", "SQL"]', "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+    }
+    created = request(port, prefix, {"raw_text": "数据工程师", "keywords": ["Spark"]}, token)
+    async with Redis.from_url(env["REDIS_URL"], decode_responses=True) as redis:
+        await redis.hset(job_key, mapping=legacy)
+        assert request(port, migrate, {}, admin_token)["migration"]["errors"] == 0
+        await redis.delete(job_key)
+        assert [row["id"] for row in request(port, prefix, token=token)] == [created["id"], job_id]
+        assert all(row["id"] != job_id for row in request(port, prefix, token=admin_token))
+
+        mongo = AsyncIOMotorClient(env["MONGODB_URI"])
+        try:
+            collection = mongo[env["MONGODB_DB_NAME"]].resumes_jobs
+            await collection.insert_one({"_id": f"resume:{resume_id}", "id": resume_id, "user_id": user_id,
+                                         "parsed_data": {"skills": ["Python"]}})
+            match_route = f"{prefix}/{job_id}/match?resume_id={resume_id}"
+            match = request(port, match_route, token=token)
+            assert (match["coverage"], match["jd_only"]) == (50.0, ["SQL"])
+            try:
+                request(port, match_route, token=admin_token)
+                raise AssertionError("Another account saw the job match")
+            except HTTPError as exc:
+                assert exc.code == 403, exc.code
+
+            schedule = request(port, "/api/v1/schedule", {
+                "company": "职位关联验证", "stage": "一面", "at": "2030-02-01T09:00:00Z", "job_id": job_id,
+            }, token)
+            assert schedule["job_id"] == job_id
+            session = request(port, "/api/v1/interview/sessions", {
+                "job_id": job_id, "metadata": {"resume_id": resume_id}, "rounds": [{
+                    "name": "岗位与简历", "question_count": 1,
+                    "mix": {"general": 0, "resume_specific": 1, "professional": 0},
+                }],
+            }, token)
+            assert session["position"] == legacy["title"]
+            assert any(q.get("jd_align") == "gap_fill" and q.get("keywords") == ["SQL"]
+                       for row in session["rounds"] for q in row["questions"])
+
+            delete = Request(f"http://127.0.0.1:{port}{prefix}/{job_id}",
+                             headers={"Authorization": f"Bearer {token}"}, method="DELETE")
+            with urlopen(delete, timeout=5) as response:
+                assert response.status == 204
+            stored = await collection.find_one({"_id": job_key})
+            assert {key: value for key, value in stored.items() if not key.startswith("_")} == {"deleted": True}
+        finally:
+            mongo.close()
+
+        await redis.hset(job_key, mapping=legacy)
+        await redis.sadd(f"user:{user_id}:jobs", job_id)
+        assert request(port, migrate, {}, admin_token)["migration"]["errors"] == 0
+        assert not await redis.exists(job_key)
+        assert job_id not in await redis.smembers(f"user:{user_id}:jobs")
+        assert request(port, prefix, token=token) == [created]
+    print("PASS: HTTP jobs remained available to resume matching, interview rounds and scheduling after Redis key loss")
+
+
 async def check_coding_concurrency(port):
     auth_path = "/api/v1/auth"
     credentials = {"email": "coding-smoke@example.test", "password": "Testing123!"}
@@ -1901,6 +1967,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
         if mongo_uri:
             asyncio.run(check_experience_publication(api_port, token, admin_token, env))
             asyncio.run(check_schedule_lifecycle(api_port, token, login["user"]["id"], admin_token, env))
+            asyncio.run(check_job_lifecycle(api_port, token, login["user"]["id"], admin_token, env))
             asyncio.run(check_referral_and_membership(
                 api_port, admin_token, [admin["user"]["invite_code"], login["user"]["invite_code"]],
             ))

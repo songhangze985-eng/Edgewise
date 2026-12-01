@@ -327,7 +327,6 @@ export default function InterviewLobby() {
         raw_text: jdPaste.trim(),
         keywords: jdKeywords.length ? jdKeywords : undefined,
       })
-      trackResearchEvent('jd.saved', { job_id: job.id, keyword_count: (job.keywords || []).length })
       setSavedJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)])
       setSelectedJobId(job.id)
       setJdKeywords(job.keywords?.length ? job.keywords : jdKeywords)
@@ -534,12 +533,6 @@ export default function InterviewLobby() {
             ...stepsMetrics,
           })
         }
-      }
-      if (sessionJobId) {
-        trackResearchEvent('jd.used_in_session', {
-          job_id: sessionJobId,
-          resume_id: effectiveResumeId || null,
-        })
       }
       const caseOnly = selectedType !== 'one_way' && isCaseOnlyRounds(roundsPayload)
       navigate(

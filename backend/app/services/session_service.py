@@ -184,19 +184,7 @@ async def create_interview_session(
         if not session_position and (job.get("title") or "").strip():
             session_position = job["title"].strip()
         if resume_id:
-            jd_match = await match_job_to_resume(
-                redis, current_user.id, job_id, resume_id, emit_event=False
-            )
-        await emit_server_event(
-            redis,
-            current_user.id,
-            "jd.used_in_session",
-            {
-                "job_id": job_id,
-                "resume_id": resume_id,
-                "session_id": session_id,
-            },
-        )
+            jd_match = await match_job_to_resume(redis, current_user.id, job, resume_id)
 
     session_rounds = coding_rounds
     rounds_notice: str | None = None

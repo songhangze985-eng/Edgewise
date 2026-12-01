@@ -19,11 +19,12 @@ from typing import Any
 
 from redis.asyncio import Redis
 
+from app.core.job_store import job_records
 from app.core.mongo_client import MongoDocumentStore, close_mongo, init_mongo, mongo_store
 from app.core.redis_client import NULL_SENTINEL, close_redis, init_redis
-from app.core.schedule_store import import_legacy_schedule
+from app.core.schedule_store import schedule_records
 from app.core.storage_keys import (
-    EXPERIENCE_KEY_PREFIX, SCHEDULE_KEY_PREFIX, is_redis_only_user_key, is_user_mongo_index_key,
+    EXPERIENCE_KEY_PREFIX, is_redis_only_user_key, is_user_mongo_index_key,
 )
 from app.research.events import research_event_document
 from app.research.keys import (
@@ -32,6 +33,8 @@ from app.research.keys import (
 from app.research.survey_retirement import clear_retired_survey_scope, finish_survey_scope_write
 
 logger = logging.getLogger("edgewise.migration")
+
+_ACCOUNT_HASH_STORES = {records.prefix: records for records in (job_records, schedule_records)}
 
 _SKIP_PREFIXES = (
     "cache:",
@@ -198,8 +201,10 @@ async def migrate_redis_to_mongo(
 
     for key in keys:
         try:
-            if key.startswith(SCHEDULE_KEY_PREFIX):
-                stats["migrated_docs"] += int(await import_legacy_schedule(redis, target_store, key))
+            namespace, separator, _ = key.partition(":")
+            records = _ACCOUNT_HASH_STORES.get(namespace + separator)
+            if records is not None:
+                stats["migrated_docs"] += int(await records.import_legacy(redis, target_store, key))
                 continue
             if key == "research:blind_review:pool":
                 for payload in await redis.smembers(key):

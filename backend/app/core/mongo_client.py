@@ -34,7 +34,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.config import settings
-from app.core.storage_keys import SCHEDULE_DOC_TYPE, is_user_mongo_index_key
+from app.core.storage_keys import JOB_DOC_TYPE, SCHEDULE_DOC_TYPE, is_user_mongo_index_key
 from app.models.session_records import SESSION_RESEARCH_ACTORS, SESSION_RESEARCH_DELIVERIES
 
 logger = logging.getLogger("edgewise.mongo")
@@ -595,6 +595,10 @@ class MongoDocumentStore:
             await db.resumes_jobs.create_index(
                 [("user_id", 1)], name="interview_schedule_owner",
                 partialFilterExpression={"doc_type": SCHEDULE_DOC_TYPE},
+            )
+            await db.resumes_jobs.create_index(
+                [("user_id", 1)], name="job_record_owner",
+                partialFilterExpression={"doc_type": JOB_DOC_TYPE},
             )
             await db.system_indexes.create_index(
                 [("org_id", 1), ("workshop_id", 1), ("user_id", 1)], name="org_workshop_completions",

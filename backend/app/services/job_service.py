@@ -1,8 +1,7 @@
-"""Persist user JD records in Redis and compute resume match."""
+"""Own job description validation and resume matching."""
 
 from __future__ import annotations
 
-import json
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
@@ -10,8 +9,9 @@ from uuid import uuid4
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
+from app.core.document_updates import DocumentUpdateConflict
+from app.core.job_store import job_records
 from app.core.redis_client import get_json
-from app.research.pipeline import emit_server_event
 from app.services.jd_parser import (
     compute_skill_match,
     default_jd_parser,
@@ -26,40 +26,19 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _job_key(job_id: str) -> str:
-    return f"job:{job_id}"
-
-
-async def _load_job_hash(redis: Redis, job_id: str) -> dict[str, Any] | None:
-    raw = await redis.hgetall(_job_key(job_id))
-    if not raw:
-        return None
-    decoded: dict[str, Any] = {}
-    for k, v in raw.items():
-        key = k.decode() if isinstance(k, bytes) else k
-        val = v.decode() if isinstance(v, bytes) else v
-        decoded[key] = val
-    if decoded.get("keywords"):
-        try:
-            decoded["keywords"] = json.loads(decoded["keywords"])
-        except json.JSONDecodeError:
-            decoded["keywords"] = []
-    else:
-        decoded["keywords"] = []
-    return decoded
-
-
-async def get_job_for_user(redis: Redis, user_id: str, job_id: str) -> dict[str, Any]:
-    job = await _load_job_hash(redis, job_id)
-    if job is None:
+def _require_job_owner(job: dict[str, Any] | None, user_id: str) -> dict[str, Any]:
+    if job is None or job.get("deleted") is True:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job description not found")
     if job.get("user_id") != user_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
     return job
 
 
+async def get_job_for_user(redis: Redis, user_id: str, job_id: str) -> dict[str, Any]:
+    return _require_job_owner(await job_records.load(redis, job_id), user_id)
+
+
 async def create_job(
-    redis: Redis,
     user_id: str,
     *,
     raw_text: str,
@@ -87,61 +66,29 @@ async def create_job(
         "updated_at": now,
     }
 
-    await redis.hset(
-        _job_key(job_id),
-        mapping={
-            "id": job_id,
-            "user_id": user_id,
-            "title": record["title"],
-            "raw_text": text,
-            "keywords": json.dumps(parsed_keywords, ensure_ascii=False),
-            "created_at": now,
-            "updated_at": now,
-        },
-    )
-    await redis.sadd(f"user:{user_id}:jobs", job_id)
-
-    await emit_server_event(
-        redis,
-        user_id,
-        "jd.saved",
-        {
-            "job_id": job_id,
-            "keyword_count": len(parsed_keywords),
-            "short_text": len(text) < SHORT_JD_CHARS,
-        },
-    )
-
+    await job_records.create(record)
     return _public_job_view(record)
 
 
-async def list_jobs(redis: Redis, user_id: str) -> list[dict[str, Any]]:
-    job_ids = await redis.smembers(f"user:{user_id}:jobs")
-    jobs: list[dict[str, Any]] = []
-    for jid in job_ids:
-        job_id = jid.decode() if isinstance(jid, bytes) else jid
-        job = await _load_job_hash(redis, job_id)
-        if job and job.get("user_id") == user_id:
-            jobs.append(_public_job_view(job))
-    jobs.sort(key=lambda j: j.get("created_at") or "", reverse=True)
-    return jobs
+async def list_jobs(user_id: str) -> list[dict[str, Any]]:
+    jobs = await job_records.list_owned(user_id)
+    jobs.sort(key=lambda job: (job.get("created_at") or "", job["id"]), reverse=True)
+    return [_public_job_view(job) for job in jobs]
 
 
 async def delete_job(redis: Redis, user_id: str, job_id: str) -> None:
-    job = await get_job_for_user(redis, user_id, job_id)
-    await redis.delete(_job_key(job_id))
-    await redis.srem(f"user:{user_id}:jobs", job_id)
-    _ = job
+    await get_job_for_user(redis, user_id, job_id)
+    try:
+        deleted = await job_records.erase(redis, user_id, job_id)
+    except DocumentUpdateConflict:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Job description is being updated") from None
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job description not found")
 
 
 def _public_job_view(job: dict[str, Any]) -> dict[str, Any]:
     raw_text = job.get("raw_text") or ""
     keywords = job.get("keywords") or []
-    if isinstance(keywords, str):
-        try:
-            keywords = json.loads(keywords)
-        except json.JSONDecodeError:
-            keywords = []
     return {
         "id": job["id"],
         "title": job.get("title") or None,
@@ -157,12 +104,10 @@ def _public_job_view(job: dict[str, Any]) -> dict[str, Any]:
 async def match_job_to_resume(
     redis: Redis,
     user_id: str,
-    job_id: str,
+    job: dict[str, Any],
     resume_id: str,
-    *,
-    emit_event: bool = True,
 ) -> dict[str, Any]:
-    job = await get_job_for_user(redis, user_id, job_id)
+    _require_job_owner(job, user_id)
     resume = await get_json(redis, f"resume:{resume_id}")
     if resume is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resume not found")
@@ -171,25 +116,10 @@ async def match_job_to_resume(
 
     jd_keywords = job.get("keywords") or []
     resume_terms = extract_resume_skill_terms(resume)
-    match = compute_skill_match(jd_keywords, resume_terms)
-
-    if emit_event:
-        await emit_server_event(
-            redis,
-            user_id,
-            "jd.match_viewed",
-            {
-                "job_id": job_id,
-                "resume_id": resume_id,
-                "coverage": match["coverage"],
-                "overlap_count": len(match["overlap"]),
-            },
-        )
-
     return {
-        "job_id": job_id,
+        "job_id": job["id"],
         "resume_id": resume_id,
-        **match,
+        **compute_skill_match(jd_keywords, resume_terms),
     }
 
 
