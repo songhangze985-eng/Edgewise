@@ -232,28 +232,25 @@ async def index_add_question_id(redis: Redis, question_id: str) -> None:
 async def index_remove_question_id(redis: Redis, question_id: str) -> None:
     await _safe_srem(redis, "questions:all", question_id)
     await redis.delete(QUESTIONS_LIST_CACHE_KEY)
-    idx_doc = await mongo_store.find_by_cache_key("questions:all")
-    if idx_doc and isinstance(idx_doc.get("members"), dict) and question_id in idx_doc["members"]:
-        members = dict(idx_doc["members"])
-        members.pop(question_id, None)
-        await mongo_store.upsert_by_cache_key("questions:all", {"members": members})
+    collection, document_id = key_to_collection_and_id("questions:all")
+    await mongo_store.collection(collection).update_one(
+        {"_id": document_id}, {"$unset": {f"members.{question_id}": ""}}, upsert=False,
+    )
 
 
 async def get_all_question_ids(redis: Redis) -> list[str]:
     ids = set(await redis.smembers("questions:all")) if hasattr(redis, "smembers") else set()
-    if ids:
-        return sorted(ids)
-
     idx_doc = await mongo_store.find_by_cache_key("questions:all")
     recovered: set[str] = set((idx_doc or {}).get("members", {}).keys())
-    if not recovered:
+    if not recovered and not ids:
         docs = await mongo_store.list_collection_docs("questions")
         for d in docs:
             if d.get("id"):
                 recovered.add(str(d["id"]))
-    if recovered:
-        await _safe_sadd(redis, "questions:all", *sorted(recovered))
-    return sorted(recovered)
+    missing = recovered - ids
+    if missing:
+        await _safe_sadd(redis, "questions:all", *sorted(missing))
+    return sorted(ids | recovered)
 
 
 async def index_add_lgd_room_id(redis: Redis, room_id: str) -> None:

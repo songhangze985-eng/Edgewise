@@ -11,13 +11,17 @@ from unittest.mock import patch
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
-from app.core.index_store import index_add_question_id, index_remove_question_id
+from app.core.index_store import get_all_question_ids, index_add_question_id, index_remove_question_id
+from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.core.redis_client import QUESTIONS_LIST_CACHE_KEY, get_cache_telemetry, get_json, load_question_catalog, set_json
 
 
 @unittest.skipUnless(shutil.which("redis-server"), "requires redis-server")
 class TestQuestionCatalog(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(patch.object(mongo_store, "_collections", {
+            name: LocalMongoCollection(name) for name in mongo_store._collections
+        }))
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         socket = str(Path(directory.name) / "redis.sock")
@@ -37,6 +41,29 @@ class TestQuestionCatalog(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.02)
         else:
             self.fail("Isolated Redis did not start")
+
+    async def test_partial_question_index_merges_redis_and_durable_members(self):
+        await index_add_question_id(self.redis, "durable-only")
+        await self.redis.delete("questions:all")
+        await self.redis.sadd("questions:all", "redis-only")
+        recovered = await get_all_question_ids(self.redis)
+        self.assertTrue({"durable-only", "redis-only"}.issubset(recovered))
+        self.assertTrue(await self.redis.sismember("questions:all", "durable-only"))
+
+    async def test_removal_does_not_replace_concurrent_question_members(self):
+        await index_add_question_id(self.redis, "retired")
+        collection = mongo_store.collection("system_indexes")
+        write = collection.update_one
+
+        async def concurrent_insert(filters, changes, *, upsert):
+            await write({"_id": "questions:all"}, {"$set": {"members.concurrent": True}}, upsert=False)
+            return await write(filters, changes, upsert=upsert)
+
+        with patch.object(collection, "update_one", side_effect=concurrent_insert):
+            await index_remove_question_id(self.redis, "retired")
+        members = (await mongo_store.find_by_cache_key("questions:all"))["members"]
+        self.assertNotIn("retired", members)
+        self.assertIn("concurrent", members)
 
     async def test_catalog_cache_tracks_documents_and_membership(self):
         await set_json(self.redis, "question:catalog-a", {"id": "catalog-a"})
