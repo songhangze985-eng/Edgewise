@@ -10,7 +10,7 @@ from app.api.deps import get_current_user, get_optional_user, get_redis
 from app.api.uploads import read_upload_bytes
 from app.core.index_store import index_add_question_id
 from app.core.mongo_client import mongo_store
-from app.core.redis_client import get_json, load_question_catalog, set_json
+from app.core.redis_client import load_question_catalog, set_json
 from app.models.schemas import (
     QuestionResponse,
     QuestionUploadItem,
@@ -18,7 +18,8 @@ from app.models.schemas import (
     UserInDB,
 )
 from app.services.document_parse import UPLOAD_TEXT_MAX_CHARS, extract_text_from_upload
-from app.services.question_record import build_question_record, can_read_question, suggest_related_questions
+from app.services.question_record import build_question_record, suggest_related_questions
+from app.services.resume_questions import visible_question_catalog
 from app.services.question_text_parse import parse_questions_from_text
 
 router = APIRouter(prefix="/questions", tags=["questions"])
@@ -42,9 +43,8 @@ async def list_questions(
     redis: Redis = Depends(get_redis),
     current_user: UserInDB = Depends(get_current_user),
 ) -> list[QuestionResponse]:
-    questions = await load_question_catalog(redis)
     owner_id = current_user.id if scope == "mine" else None
-    visible_by_id = {q["id"]: q for q in questions if can_read_question(q, owner_id)}
+    visible_by_id = await visible_question_catalog(redis, owner_id)
     filtered: list[QuestionResponse] = []
     for question in visible_by_id.values():
         qtype = question.get("type") or "professional"
@@ -132,15 +132,14 @@ async def get_question(
     redis: Redis = Depends(get_redis),
     current_user: UserInDB | None = Depends(get_optional_user),
 ) -> QuestionResponse:
-    question = await get_json(redis, f"question:{question_id}")
     owner_id = current_user.id if current_user else None
-    if question is None or not can_read_question(question, owner_id):
+    visible_by_id = await visible_question_catalog(redis, owner_id, detail_id=question_id)
+    question = visible_by_id.get(question_id)
+    if question is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Question not found",
         )
-    catalog = await load_question_catalog(redis)
-    visible_by_id = {q["id"]: q for q in catalog if can_read_question(q, owner_id)}
     if not question.get("related"):
         question = {**question, "related": suggest_related_questions(question, list(visible_by_id.values()))}
     return _question_response(question, visible_by_id)

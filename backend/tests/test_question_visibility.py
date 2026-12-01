@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 from fastapi import HTTPException
 
 from app.api.v1 import questions
+from app.services import resume_questions
 from app.services.question_record import build_question_record
 
 
@@ -25,9 +26,10 @@ class TestQuestionVisibility(unittest.IsolatedAsyncioTestCase):
             {"id": "general", "title": "obsolete title"},
         ])
         self.general = record("general")
+        self.enterContext(patch.object(resume_questions, "active_resume_questions", AsyncMock(return_value=None)))
         rows = [self.private, self.public, self.general]
-        self.enterContext(patch.object(questions, "load_question_catalog", AsyncMock(return_value=rows)))
-        self.enterContext(patch.object(questions, "get_json", AsyncMock(
+        self.enterContext(patch.object(resume_questions, "load_question_catalog", AsyncMock(return_value=rows)))
+        self.enterContext(patch.object(resume_questions, "get_json", AsyncMock(
             side_effect=lambda redis, key: next((row for row in rows if key == "question:" + row["id"]), None),
         )))
 

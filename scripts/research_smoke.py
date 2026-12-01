@@ -38,31 +38,45 @@ def request(port, path, body=None, token=None, *, method=None):
         return json.load(response)
 
 
-def check_resume_questions(port, token):
-    boundary = uuid4().hex
-    body = (
-        f"--{boundary}\r\n"
-        'Content-Disposition: form-data; name="file"; filename="sample.txt"\r\n'
-        "Content-Type: text/plain; charset=utf-8\r\n\r\n"
-        f"测试候选人\nPython 数据项目\r\n--{boundary}--\r\n"
-    ).encode()
-    upload = Request(f"http://127.0.0.1:{port}/api/v1/resume/upload", body, {
-        "Content-Type": f"multipart/form-data; boundary={boundary}", "Authorization": f"Bearer {token}",
-    })
-    with urlopen(upload, timeout=10) as response:
-        assert response.status == 201
-        resume = json.load(response)
-    assert resume["parsed_data"]["projects"]
+async def check_resume_questions(port, token, env):
+    from redis.asyncio import Redis
+
+    def upload(project):
+        boundary = uuid4().hex
+        body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="sample.txt"\r\n'
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+            f"测试候选人\n{project}\r\n--{boundary}--\r\n"
+        ).encode()
+        submit = Request(f"http://127.0.0.1:{port}/api/v1/resume/upload", body, {
+            "Content-Type": f"multipart/form-data; boundary={boundary}", "Authorization": f"Bearer {token}",
+        })
+        with urlopen(submit, timeout=10) as response:
+            assert response.status == 201
+            return json.load(response)
+
+    first = upload("Python 数据项目")
     prefix = "/api/v1/questions"
-    mine = request(port, prefix + "?scope=mine&type=resume_specific", token=token)
-    assert mine
+    personal = prefix + "?scope=mine&type=resume_specific"
+    first_ids = {q["id"] for q in request(port, personal, token=token)}
+    assert len(first_ids) == 2
+    uploads = await asyncio.gather(*(asyncio.to_thread(upload, name) for name in ("Python 甲项目", "SQL 乙项目")))
+    latest = max(uploads, key=lambda r: (r["uploaded_at"], r["id"]))
+    project = latest["parsed_data"]["projects"][0]["name"]
+    async with Redis.from_url(env["REDIS_URL"], decode_responses=True) as redis:
+        await redis.delete(f"user:{first['user_id']}:resume_questions", "questions:all", "cache:questions:list_all")
+    mine = request(port, personal, token=token)
+    assert len(mine) == 2 and not (first_ids & {q["id"] for q in mine})
     for question in mine:
         loaded = request(port, f"{prefix}/{question['id']}", token=token)
-        assert loaded["source_project"] == "Python 数据项目"
+        assert loaded["source_project"] == project
     public = request(port, prefix, token=token)
     assert public and all(q["type"] != "resume_specific" for q in public)
     assert request(port, f"{prefix}/{public[0]['id']}")["title"] == public[0]["title"]
-    print("PASS: uploaded resume generated personal questions and public questions remained readable anonymously")
+    upload("本次无相关经历")
+    assert request(port, personal, token=token) == []
+    print("PASS: concurrent resume uploads selected one complete question batch after index loss; an empty batch retired it")
 
 
 async def check_assessment_concurrency(port, token):
@@ -2086,7 +2100,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
         if mongo_uri:
             asyncio.run(check_experience_publication(api_port, token, admin_token, env))
             asyncio.run(check_schedule_lifecycle(api_port, token, login["user"]["id"], admin_token, env))
-            check_resume_questions(api_port, token)
+            asyncio.run(check_resume_questions(api_port, token, env))
             asyncio.run(check_job_lifecycle(api_port, token, login["user"]["id"], admin_token, env))
             asyncio.run(check_story_lifecycle(api_port, token, login["user"]["id"], admin_token, env))
             asyncio.run(check_referral_and_membership(

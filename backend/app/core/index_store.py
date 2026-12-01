@@ -12,7 +12,7 @@ from typing import Any
 
 from redis.asyncio import Redis
 
-from app.core.mongo_client import key_to_collection_and_id, mongo_store
+from app.core.mongo_client import MongoDocumentStore, key_to_collection_and_id, mongo_store
 
 QUESTIONS_LIST_CACHE_KEY = "cache:questions:list_all"
 
@@ -229,11 +229,13 @@ async def index_add_question_id(redis: Redis, question_id: str) -> None:
     )
 
 
-async def index_remove_question_id(redis: Redis, question_id: str) -> None:
+async def index_remove_question_id(
+    redis: Redis, question_id: str, *, store: MongoDocumentStore = mongo_store,
+) -> None:
     await _safe_srem(redis, "questions:all", question_id)
     await redis.delete(QUESTIONS_LIST_CACHE_KEY)
     collection, document_id = key_to_collection_and_id("questions:all")
-    await mongo_store.collection(collection).update_one(
+    await store.collection(collection).update_one(
         {"_id": document_id}, {"$unset": {f"members.{question_id}": ""}}, upsert=False,
     )
 

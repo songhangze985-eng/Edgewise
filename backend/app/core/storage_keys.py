@@ -12,6 +12,7 @@ STORY_EVENT_QUEUE = "story_research_deliveries"
 STORY_EVENT_OWNER = "story_research_owner"
 USER_ASSESSMENTS_SUFFIX = ":assessments"
 USER_JOBS_SUFFIX = ":jobs"
+USER_RESUME_QUESTIONS_SUFFIX = ":resume_questions"
 USER_REVISION_STATS_SUFFIX = ":revision_stats"
 USER_SCHEDULE_SUFFIX = ":schedule"
 USER_STORIES_SUFFIX = ":stories"
@@ -31,7 +32,7 @@ _MONGO_USER_INDEX_MARKERS = (
     ":shares",
     ":schedules",
     ":question_uploads",
-    ":resume_questions",
+    USER_RESUME_QUESTIONS_SUFFIX,
     ":org_mentor_sessions",
 )
 

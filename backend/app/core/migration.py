@@ -22,10 +22,11 @@ from redis.asyncio import Redis
 from app.core.job_store import job_records
 from app.core.mongo_client import MongoDocumentStore, close_mongo, init_mongo, mongo_store
 from app.core.redis_client import NULL_SENTINEL, close_redis, init_redis
+from app.core.resume_question_store import remove_legacy_resume_questions
 from app.core.schedule_store import schedule_records
 from app.core.story_store import import_legacy_story, story_records
 from app.core.storage_keys import (
-    EXPERIENCE_KEY_PREFIX, RESUME_KEY_PREFIX, is_redis_only_user_key, is_user_mongo_index_key,
+    EXPERIENCE_KEY_PREFIX, RESUME_KEY_PREFIX, USER_RESUME_QUESTIONS_SUFFIX, is_redis_only_user_key, is_user_mongo_index_key,
 )
 from app.research.events import research_event_document
 from app.research.keys import (
@@ -342,6 +343,21 @@ async def migrate_redis_to_mongo(
         except Exception as exc:
             stats["errors"] += 1
             logger.warning("Migration skipped key `%s` due to error: %s", key, exc)
+
+    # Old Redis backups may import standalone questions after the account switched to a batch.
+    owners = {
+        key.removeprefix("user:").removesuffix(USER_RESUME_QUESTIONS_SUFFIX) for key in keys
+        if key.startswith("user:") and key.endswith(USER_RESUME_QUESTIONS_SUFFIX)
+    }
+    async for question in target_store.collection("questions").iter_documents({"type": "resume_specific"}):
+        if owner := question.get("user_id"):
+            owners.add(owner)
+    for owner in owners:
+        try:
+            await remove_legacy_resume_questions(redis, owner, store=target_store)
+        except Exception as exc:
+            stats["errors"] += 1
+            logger.warning("Migration skipped retired resume questions for %s: %s", owner, exc)
 
     logger.info("Redis->MongoDB migration summary: %s", stats)
     return stats

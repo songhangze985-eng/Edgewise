@@ -8,11 +8,10 @@ from uuid import uuid4
 
 from redis.asyncio import Redis
 
-from app.core.index_store import index_add_question_id, index_remove_question_id
-from app.core.mongo_client import mongo_store
-from app.core.redis_client import invalidate_cache_key, set_json
+from app.core.redis_client import get_json, load_question_catalog
+from app.core.resume_question_store import active_resume_questions, replace_resume_questions
 from app.models.schemas import ResumeParsedData
-from app.services.question_record import build_question_record
+from app.services.question_record import build_question_record, can_read_question
 from app.services.resume_access import load_owned_resume
 
 MAX_QUESTIONS_PER_PROJECT = 2
@@ -122,19 +121,12 @@ async def regenerate_user_resume_questions(
     if resume is None:
         return []
 
-    old_ids = await redis.smembers(f"user:{user_id}:resume_questions")
-    for qid in old_ids:
-        await invalidate_cache_key(redis, f"question:{qid}")
-        await mongo_store.delete_by_cache_key(f"question:{qid}")
-        await index_remove_question_id(redis, qid)
-        await redis.srem(f"user:{user_id}:resume_questions", qid)
-
     payloads = build_questions_from_resume(resume)
     now = datetime.now(timezone.utc).isoformat()
-    new_ids: list[str] = []
+    questions = []
 
     for payload in payloads:
-        question_id = f"RS{uuid4().hex[:6].upper()}"
+        question_id = f"RS{uuid4().hex.upper()}"
         record = build_question_record(
             {
                 "id": question_id,
@@ -150,17 +142,26 @@ async def regenerate_user_resume_questions(
                 "tags": ["简历专属", payload["source_project"]],
                 "created_at": now,
             },
-            existing_questions=[],
         )
-        record["type"] = "resume_specific"
-        record["user_id"] = user_id
-        record["source_project"] = payload["source_project"]
-        record["keywords"] = payload.get("keywords", [])
-        record["ideal"] = None
+        questions.append(record)
 
-        await set_json(redis, f"question:{question_id}", record)
-        await index_add_question_id(redis, question_id)
-        await redis.sadd(f"user:{user_id}:resume_questions", question_id)
-        new_ids.append(question_id)
+    return await replace_resume_questions(redis, resume, questions)
 
-    return new_ids
+
+async def visible_question_catalog(
+    redis: Redis, owner_id: str | None, *, detail_id: str | None = None,
+) -> dict[str, dict]:
+    rows = await load_question_catalog(redis)
+    batch = await active_resume_questions(owner_id) if owner_id else None
+    legacy_owner = owner_id if batch is None else None
+    visible = {q["id"]: q for q in rows if can_read_question(q, legacy_owner)}
+    personal = {q["id"]: q for q in batch or []}
+    if detail_id is not None and detail_id not in personal:
+        # Resolve direct links even when an old document has no catalog entry.
+        q = await get_json(redis, f"question:{detail_id}")
+        if q and can_read_question(q, legacy_owner):
+            visible[detail_id] = q
+        else:
+            visible.pop(detail_id, None)
+    visible.update(personal)
+    return dict(sorted(visible.items()))

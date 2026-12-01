@@ -8,8 +8,7 @@ from typing import Any
 
 from redis.asyncio import Redis
 
-from app.core.redis_client import load_question_catalog
-from app.services.question_record import can_read_question
+from app.services.resume_questions import visible_question_catalog
 from app.services.hr_questions import hr_question_session_item, pick_hr_questions
 from app.services.interview_config import DEFAULT_MIX, DEFAULT_ROUND_NAMES, ROUNDS_FORCED_BY_ARM
 from app.services.job_service import annotate_overlap_deep_dig, build_gap_fill_session_question
@@ -197,13 +196,13 @@ async def _load_question_pools(
     professional: list[dict] = []
     resume_specific: list[dict] = []
 
-    for q in await load_question_catalog(redis):
+    catalog = await visible_question_catalog(redis, user_id if has_resume else None)
+    for q in catalog.values():
         qtype = q.get("type") or "professional"
         if qtype == "general":
             general.append(q)
         elif qtype == "resume_specific":
-            if has_resume and can_read_question(q, user_id):
-                resume_specific.append(q)
+            resume_specific.append(q)
         else:
             if q.get("category") != "通用题":
                 professional.append(q)
