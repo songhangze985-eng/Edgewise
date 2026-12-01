@@ -4,6 +4,29 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 
+def can_read_question(question: dict, owner_id: str | None) -> bool:
+    return question.get("type") != "resume_specific" or (
+        owner_id is not None and question.get("user_id") == owner_id
+    )
+
+
+def suggest_related_questions(source: dict, candidates: list[dict]) -> list[dict]:
+    question_id = source.get("id")
+    category = source["category"]
+    difficulty = source["difficulty"]
+    owner_id = source.get("user_id") if source.get("type") == "resume_specific" else None
+    related_items: list[dict] = []
+    for question in candidates:
+        if question["id"] == question_id or not can_read_question(question, owner_id):
+            continue
+        if question["category"] == category or question["difficulty"] == difficulty:
+            related_items.append({"id": question["id"], "title": question["title"]})
+        if len(related_items) >= 3:
+            break
+
+    return related_items
+
+
 def build_question_record(payload: dict, existing_questions: list[dict] | None = None) -> dict:
     now = datetime.now(timezone.utc).isoformat()
     question_id = payload.get("id") or uuid4().hex[:8].upper()
@@ -26,15 +49,6 @@ def build_question_record(payload: dict, existing_questions: list[dict] | None =
             "r": "给出结论、风险和下一步验证思路。",
         }
 
-    related_items: list[dict] = []
-    for question in existing_questions or []:
-        if question["id"] == question_id:
-            continue
-        if question["category"] == category or question["difficulty"] == difficulty:
-            related_items.append({"id": question["id"], "title": question["title"]})
-        if len(related_items) >= 3:
-            break
-
     qtype = payload.get("type") or "professional"
     record = {
         "id": question_id,
@@ -47,7 +61,7 @@ def build_question_record(payload: dict, existing_questions: list[dict] | None =
         "count": payload.get("count", 0),
         "collected": payload.get("collected", False),
         "history": payload.get("history", []),
-        "related": payload.get("related") or related_items,
+        "related": payload.get("related") or suggest_related_questions({**payload, "id": question_id}, existing_questions or []),
         "created_at": payload.get("created_at", now),
         "updated_at": now,
         "follow_ups": payload.get("follow_ups") or [],

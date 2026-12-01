@@ -6,25 +6,31 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from redis.asyncio import Redis
 
-from app.api.deps import get_current_admin, get_current_user, get_redis
+from app.api.deps import get_current_user, get_optional_user, get_redis
 from app.api.uploads import read_upload_bytes
 from app.core.index_store import index_add_question_id
 from app.core.mongo_client import mongo_store
 from app.core.redis_client import get_json, load_question_catalog, set_json
 from app.models.schemas import (
-    QuestionCreate,
-    QuestionRelatedItem,
     QuestionResponse,
-    QuestionStar,
     QuestionUploadItem,
     QuestionUploadResponse,
     UserInDB,
 )
 from app.services.document_parse import UPLOAD_TEXT_MAX_CHARS, extract_text_from_upload
-from app.services.question_record import build_question_record
+from app.services.question_record import build_question_record, can_read_question, suggest_related_questions
 from app.services.question_text_parse import parse_questions_from_text
 
 router = APIRouter(prefix="/questions", tags=["questions"])
+
+
+def _question_response(question: dict, visible_by_id: dict[str, dict]) -> QuestionResponse:
+    related = []
+    for link in question.get("related") or []:
+        target = visible_by_id.get(link["id"])
+        if target is not None:
+            related.append({"id": target["id"], "title": target["title"]})
+    return QuestionResponse.model_validate({**question, "related": related})
 
 
 @router.get("", response_model=list[QuestionResponse])
@@ -37,23 +43,19 @@ async def list_questions(
     current_user: UserInDB = Depends(get_current_user),
 ) -> list[QuestionResponse]:
     questions = await load_question_catalog(redis)
-    filtered: list[dict] = []
-    for question in questions:
+    owner_id = current_user.id if scope == "mine" else None
+    visible_by_id = {q["id"]: q for q in questions if can_read_question(q, owner_id)}
+    filtered: list[QuestionResponse] = []
+    for question in visible_by_id.values():
         qtype = question.get("type") or "professional"
-        if qtype == "resume_specific":
-            if scope == "mine":
-                if question.get("user_id") != current_user.id:
-                    continue
-            else:
-                continue
         if type is not None and qtype != type:
             continue
         if category is not None and question["category"] != category:
             continue
         if difficulty is not None and question["difficulty"] != difficulty:
             continue
-        filtered.append(question)
-    return [QuestionResponse.model_validate(question) for question in filtered]
+        filtered.append(_question_response(question, visible_by_id))
+    return filtered
 
 
 @router.post("/upload", response_model=QuestionUploadResponse, status_code=status.HTTP_201_CREATED)
@@ -124,23 +126,21 @@ async def upload_questions_file(
     )
 
 
-@router.get("/{question_id}", response_model=QuestionResponse)
+@router.get("/{question_id}", response_model=QuestionResponse, openapi_extra={"security": [{}]})
 async def get_question(
     question_id: str,
     redis: Redis = Depends(get_redis),
+    current_user: UserInDB | None = Depends(get_optional_user),
 ) -> QuestionResponse:
     question = await get_json(redis, f"question:{question_id}")
-    if question is None:
+    owner_id = current_user.id if current_user else None
+    if question is None or not can_read_question(question, owner_id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Question not found",
         )
+    catalog = await load_question_catalog(redis)
+    visible_by_id = {q["id"]: q for q in catalog if can_read_question(q, owner_id)}
     if not question.get("related"):
-        all_questions = await load_question_catalog(redis)
-        question["related"] = [
-            QuestionRelatedItem.model_validate(item).model_dump()
-            for item in build_question_record(question, existing_questions=all_questions)["related"]
-        ]
-    if question.get("star"):
-        question["star"] = QuestionStar.model_validate(question["star"]).model_dump()
-    return QuestionResponse.model_validate(question)
+        question = {**question, "related": suggest_related_questions(question, list(visible_by_id.values()))}
+    return _question_response(question, visible_by_id)
