@@ -1,11 +1,31 @@
 import ast
 import graphlib
+import os
+import subprocess
+import sys
 import unittest
 from importlib.util import resolve_name
 from pathlib import Path
 
 
 class TestArchitecture(unittest.TestCase):
+    def test_app_loads_with_local_storage_when_mongo_drivers_are_absent(self):
+        program = """
+import asyncio
+import sys
+sys.modules.update(dict.fromkeys(("motor", "motor.motor_asyncio", "pymongo", "pymongo.errors")))
+from app.main import app
+from app.core.mongo_client import mongo_store
+asyncio.run(mongo_store.init_connection())
+assert mongo_store.fallback_reason == "driver_not_installed"
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", program], cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, "APP_ENV": "test", "MONGODB_STRICT_LIVE": "false"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_backend_import_boundaries(self):
         root = Path(__file__).resolve().parents[1]
         graph = {}

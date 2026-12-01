@@ -3,9 +3,7 @@ import json
 import logging
 from typing import Any
 
-from pymongo.errors import PyMongoError
 from redis.asyncio import Redis
-from redis.exceptions import RedisError
 
 from app.core.document_updates import Unchanged, update_document
 from app.core.index_store import index_remove_question_id
@@ -41,7 +39,7 @@ async def replace_resume_questions(redis: Redis, resume: dict, questions: list[d
     if first_batch:
         try:
             await remove_legacy_resume_questions(redis, owner)
-        except (OSError, RedisError, PyMongoError):
+        except Exception:
             logger.warning("Migration will finish retiring old resume questions", exc_info=True)
     return ids
 
