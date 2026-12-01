@@ -22,7 +22,9 @@ from app.models.schemas import (
     SessionResponse,
     UserInDB,
 )
-from app.services.session_access import find_accessible_session, require_accessible_session, update_session_if_present
+from app.services.session_access import (
+    build_session_response, find_accessible_session, require_accessible_session, update_session_if_present,
+)
 from app.services.followup_service import handle_question_followup
 from app.services.recruiting_dossier_service import (
     analyze_lgd_footprint_for_hr,
@@ -31,6 +33,7 @@ from app.services.recruiting_dossier_service import (
     run_resume_screener_agent,
 )
 from app.services.research_followup import apply_research_followup
+from app.services.resume_access import load_resume_handoff_context
 from app.services.revision_service import apply_revision_decision, record_question_attempt
 from app.services.session_service import (
     complete_interview_session,
@@ -60,7 +63,7 @@ async def get_session(
     redis: Redis = Depends(get_redis),
 ) -> SessionResponse:
     session = await require_accessible_session(redis, session_id, current_user)
-    return SessionResponse.model_validate(session)
+    return await build_session_response(redis, session)
 
 
 @router.post("/sessions/{session_id}/score-answer")
@@ -233,7 +236,7 @@ async def submit_research_followup(
         current_user,
         payload,
     )
-    return SessionResponse.model_validate(session)
+    return await build_session_response(redis, session)
 
 
 class ResumeScreenerRequest(BaseModel):
@@ -397,11 +400,11 @@ async def create_session_post_deep_dive_probes(
             or await get_json(redis, f"lgd_report:{current_user.id}")
             or build_lgd_report_json([])
         )
-        resume_id = session_meta.get("resume_id")
-        resume_record = await get_json(redis, f"resume:{resume_id}") if resume_id else None
+        resume_record, reuse_handoff = await load_resume_handoff_context(redis, (session or {}).get("user_id"), session_meta)
+        saved_resume_json = existing_handoff.get("resume_json") if reuse_handoff else None
         resume_json = (
             payload.resume_json
-            or existing_handoff.get("resume_json")
+            or saved_resume_json
             or build_resume_handoff_json(
                 resume_record,
                 position=(payload.position or session.get("position")) if session is not None else payload.position,

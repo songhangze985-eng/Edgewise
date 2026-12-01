@@ -11,7 +11,7 @@ from redis.asyncio import Redis
 
 from app.core.document_updates import DocumentUpdateConflict
 from app.core.job_store import job_records
-from app.core.redis_client import get_json
+from app.services.resume_access import load_owned_resume
 from app.services.jd_parser import (
     compute_skill_match,
     default_jd_parser,
@@ -108,12 +108,11 @@ async def match_job_to_resume(
     resume_id: str,
 ) -> dict[str, Any]:
     _require_job_owner(job, user_id)
-    resume = await get_json(redis, f"resume:{resume_id}")
-    if resume is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resume not found")
-    if resume.get("user_id") != user_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+    resume = await load_owned_resume(redis, user_id, resume_id, required=True)
+    return build_job_resume_match(job, resume, resume_id)
 
+
+def build_job_resume_match(job: dict[str, Any], resume: dict[str, Any] | None, resume_id: str) -> dict[str, Any]:
     jd_keywords = job.get("keywords") or []
     resume_terms = extract_resume_skill_terms(resume)
     return {

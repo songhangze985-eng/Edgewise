@@ -38,6 +38,15 @@ class TestArchitecture(unittest.TestCase):
         resolved = {module: edges.intersection(graph) for module, edges in graph.items()}
         graphlib.TopologicalSorter(resolved).prepare()
 
+    def test_session_responses_use_the_shared_projection(self):
+        root = Path(__file__).resolve().parents[1] / "app"
+        for source in root.rglob("*.py"):
+            for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Call) and ast.unparse(node.func) in {
+                    "SessionResponse.model_validate", "SessionResponse",
+                }:
+                    self.assertEqual(source, root / "services/session_access.py", f"{source}:{node.lineno}")
+
     def test_interview_routes_do_not_write_documents_directly(self):
         source = Path(__file__).resolve().parents[1] / "app/api/v1/interview.py"
         for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):

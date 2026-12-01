@@ -7,9 +7,18 @@ from redis.asyncio import Redis
 
 from app.core.document_updates import DocumentChange, DocumentUpdateConflict, update_cached_document
 from app.core.redis_client import get_json
-from app.models.schemas import UserInDB
+from app.models.schemas import SessionResponse, UserInDB
+from app.services.resume_access import checked_resume_metadata
 
 _ChangeResult = TypeVar("_ChangeResult")
+
+
+async def build_session_response(redis: Redis, session: dict[str, Any]) -> SessionResponse:
+    metadata = session.get("metadata") or {}
+    checked = await checked_resume_metadata(redis, session.get("user_id"), metadata)
+    if checked is not metadata:
+        session = {**session, "metadata": checked}
+    return SessionResponse.model_validate(session)
 
 
 def _check_session_owner(session: dict[str, Any], user: UserInDB, *, forbidden_detail: str) -> None:

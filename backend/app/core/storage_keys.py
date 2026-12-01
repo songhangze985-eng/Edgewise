@@ -3,6 +3,7 @@
 EXPERIENCE_KEY_PREFIX = "experience:"
 JOB_KEY_PREFIX = "job:"
 JOB_DOC_TYPE = "job"
+RESUME_KEY_PREFIX = "resume:"
 SCHEDULE_KEY_PREFIX = "schedule:"
 SCHEDULE_DOC_TYPE = "schedule"
 STORY_KEY_PREFIX = "story:"

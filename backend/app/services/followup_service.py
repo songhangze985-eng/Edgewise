@@ -28,6 +28,7 @@ from app.services.followup_engine import (
     revision_probe_text,
 )
 from app.services.session_questions import find_session_question, is_assigned_practice
+from app.services.resume_access import load_owned_resume
 
 
 def _now_iso() -> str:
@@ -39,7 +40,7 @@ async def _resume_snippet(redis: Redis, session: dict[str, Any]) -> str | None:
     resume_id = meta.get("resume_id")
     if not resume_id:
         return None
-    resume = await get_json(redis, f"resume:{resume_id}")
+    resume = await load_owned_resume(redis, session.get("user_id"), resume_id)
     if not resume:
         return None
     preview = (resume.get("preview_text") or "").strip()

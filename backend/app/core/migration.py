@@ -25,7 +25,7 @@ from app.core.redis_client import NULL_SENTINEL, close_redis, init_redis
 from app.core.schedule_store import schedule_records
 from app.core.story_store import import_legacy_story, story_records
 from app.core.storage_keys import (
-    EXPERIENCE_KEY_PREFIX, is_redis_only_user_key, is_user_mongo_index_key,
+    EXPERIENCE_KEY_PREFIX, RESUME_KEY_PREFIX, is_redis_only_user_key, is_user_mongo_index_key,
 )
 from app.research.events import research_event_document
 from app.research.keys import (
@@ -52,7 +52,7 @@ _JSON_DOC_PREFIXES = (
     "lgd_room:",
     "lgd_memory:",
     "lgd_report:",
-    "resume:",
+    RESUME_KEY_PREFIX,
     "assessment:",
     EXPERIENCE_KEY_PREFIX,
     "series:",

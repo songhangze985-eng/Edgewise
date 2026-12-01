@@ -12,13 +12,13 @@ from app.core.redis_client import get_json, set_json
 from app.models.schemas import InterviewSessionComplete, InterviewSessionCreate, SessionResponse, UserInDB
 from app.research.pipeline import emit_server_event
 from app.services.practice_completion import mark_practice_completed
-from app.services.session_access import require_accessible_session, update_accessible_session
+from app.services.session_access import build_session_response, require_accessible_session, update_accessible_session
 from app.services.session_research_delivery import update_practice_with_events
 from app.services.answer_validity import assess_answer
 from app.services.copilot_triage import get_copilot_practice_attribution
 from app.services.interview_config import ROUND_WEIGHTS
 from app.services.interview_rounds import build_session_rounds, normalize_round_configs
-from app.services.job_service import get_job_for_user, match_job_to_resume
+from app.services.job_service import build_job_resume_match, get_job_for_user
 from app.services.logic_scorer import score_logic_answer
 from app.services.hr_scorer import apply_hr_consistency, score_hr_answer
 from app.services.negotiation_engine import load_negotiation_script, process_negotiation_turn
@@ -27,6 +27,7 @@ from app.services.research_service import (
     merge_client_metadata_for_session, open_day14_followup, record_session_completion, stage_first_valid_answer,
 )
 from app.services.reverse_question_scorer import score_reverse_batch
+from app.services.resume_access import checked_resume_metadata, load_owned_resume
 from app.services.lgd_scorer import score_lgd_discussion
 from app.services.structured_scorer import score_structured_answer
 from app.services.structured_session import build_structured_session_rounds
@@ -178,13 +179,20 @@ async def create_interview_session(
     job_id = metadata.get("job_id") or payload.job_id
     session_position = payload.position
     jd_match: dict[str, Any] | None = None
+    resume_record = None
 
     if job_id:
         job = await get_job_for_user(redis, current_user.id, job_id)
         if not session_position and (job.get("title") or "").strip():
             session_position = job["title"].strip()
         if resume_id:
-            jd_match = await match_job_to_resume(redis, current_user.id, job, resume_id)
+            resume_record = await load_owned_resume(redis, current_user.id, resume_id, required=True)
+            jd_match = build_job_resume_match(job, resume_record, resume_id)
+    elif resume_id:
+        resume_record = await load_owned_resume(redis, current_user.id, resume_id)
+    if resume_record is None:
+        resume_id = None
+        metadata.pop("resume_id", None)
 
     session_rounds = coding_rounds
     rounds_notice: str | None = None
@@ -207,7 +215,6 @@ async def create_interview_session(
             generate_post_deep_dive_handoff_probes,
         )
 
-        resume_record = await get_json(redis, f"resume:{resume_id}") if resume_id else None
         saved_lgd_report = (
             metadata.get("lgd_report")
             or (metadata.get("context_handoff") or {}).get("lgd_report_json")
@@ -368,7 +375,7 @@ async def create_interview_session(
                 ],
             },
         )
-    return SessionResponse.model_validate(session_record)
+    return await build_session_response(redis, session_record)
 
 
 def _store_delivery_fields(
@@ -670,7 +677,9 @@ async def submit_reverse_qa(
     return response
 
 
-def _apply_interview_completion(session: dict[str, Any], payload: InterviewSessionComplete) -> dict | None:
+async def _apply_interview_completion(
+    redis: Redis, session: dict[str, Any], payload: InterviewSessionComplete,
+) -> dict | None:
     now = datetime.now(timezone.utc).isoformat()
     client_metadata = payload.metadata or {}
     supplied_rounds = client_metadata.get("rounds")
@@ -759,7 +768,10 @@ def _apply_interview_completion(session: dict[str, Any], payload: InterviewSessi
         metadata["dimensions"] = dimensions
         metadata["score_status"] = score_status
         session["score_status"] = score_status
-    session["metadata"] = metadata
+    session["metadata"] = await checked_resume_metadata(
+        redis, session.get("user_id"), metadata,
+        previous_attachment=original_metadata if "resume_id" in client_metadata else None,
+    )
     return lgd_metrics
 
 
@@ -770,7 +782,7 @@ async def complete_interview_session(
     payload: InterviewSessionComplete,
 ) -> SessionResponse:
     session, lgd_metrics = await update_accessible_session(
-        redis, session_id, current_user, lambda record: _apply_interview_completion(record, payload),
+        redis, session_id, current_user, lambda record: _apply_interview_completion(redis, record, payload),
     )
     if lgd_metrics is not None:
         if lgd_report := lgd_metrics.get("lgd_report"):
@@ -805,7 +817,7 @@ async def complete_interview_session(
             "report.insufficient",
             {"session_id": session_id},
         )
-    return SessionResponse.model_validate(session)
+    return await build_session_response(redis, session)
 
 
 async def patch_interview_session_metadata(
@@ -814,7 +826,7 @@ async def patch_interview_session_metadata(
     current_user: UserInDB,
     metadata_patch: dict[str, Any],
 ) -> SessionResponse:
-    def apply(session):
+    async def apply(session):
         if session.get("status") == "completed":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -822,11 +834,13 @@ async def patch_interview_session_metadata(
             )
 
         now = datetime.now(timezone.utc).isoformat()
-        session["metadata"] = {
-            **session.get("metadata", {}),
-            **{key: value for key, value in metadata_patch.items() if key != "day14_followup"},
-        }
+        updates = {key: value for key, value in metadata_patch.items() if key != "day14_followup"}
+        previous = session.get("metadata") or {}
+        session["metadata"] = await checked_resume_metadata(
+            redis, session.get("user_id"), {**previous, **updates},
+            previous_attachment=previous if "resume_id" in updates else None,
+        )
         session["updated_at"] = now
 
     session, _ = await update_accessible_session(redis, session_id, current_user, apply)
-    return SessionResponse.model_validate(session)
+    return await build_session_response(redis, session)

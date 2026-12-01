@@ -200,6 +200,11 @@ async def check_job_lifecycle(port, token, user_id, admin_token, env):
                 }],
             }, token)
             assert session["position"] == legacy["title"]
+            session_route = f"/api/v1/interview/sessions/{session['id']}"
+            saved = request(port, session_route, token=token)["metadata"]["context_handoff"]["resume_json"]
+            assert (saved["resume_id"], saved["core_tags"]) == (resume_id, ["Python"])
+            probes = request(port, f"{session_route}/post-deep-dive-probes", {}, token)
+            assert probes["resume_json"] == saved
             assert any(q.get("jd_align") == "gap_fill" and q.get("keywords") == ["SQL"]
                        for row in session["rounds"] for q in row["questions"])
 

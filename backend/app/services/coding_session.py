@@ -19,7 +19,7 @@ from app.models.schemas import (
     UserInDB,
 )
 from app.services.practice_completion import mark_practice_completed
-from app.services.session_access import update_accessible_session
+from app.services.session_access import build_session_response, update_accessible_session
 from app.services.session_research_delivery import update_practice_with_events
 from app.services.session_service import create_interview_session
 
@@ -206,7 +206,7 @@ async def patch_explain_transcript(
     session, _ = await update_practice_with_events(
         redis, session_id, current_user, apply, attribute_to_actor=True, forbidden_detail="Forbidden",
     )
-    return SessionResponse.model_validate(session)
+    return await build_session_response(redis, session)
 
 
 async def complete_coding_session(
@@ -224,4 +224,4 @@ async def complete_coding_session(
         session["duration_minutes"] = coding.get("duration_minutes")
 
     session, _ = await update_accessible_session(redis, session_id, current_user, apply, forbidden_detail="Forbidden")
-    return SessionResponse.model_validate(session)
+    return await build_session_response(redis, session)

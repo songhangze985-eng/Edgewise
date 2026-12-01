@@ -11,7 +11,8 @@ from redis.asyncio import Redis
 
 from app.api.uploads import read_upload_bytes
 from app.api.deps import get_current_user, get_redis
-from app.core.redis_client import get_json, set_json
+from app.core.redis_client import set_json
+from app.core.storage_keys import RESUME_KEY_PREFIX
 from app.services.document_parse import EMAIL_PATTERN, extract_text_from_upload
 from app.services.resume_questions import regenerate_user_resume_questions
 from app.models.schemas import (
@@ -238,7 +239,6 @@ async def upload_resume(
         file_bytes=file_bytes,
         current_user=current_user,
     )
-    await set_json(redis, f"resume:{resume_record['id']}", resume_record)
-    await redis.sadd(f"user:{current_user.id}:resumes", resume_record["id"])
+    await set_json(redis, RESUME_KEY_PREFIX + resume_record["id"], resume_record)
     await regenerate_user_resume_questions(redis, current_user.id, resume_record["id"])
     return ResumeResponse.model_validate(resume_record)

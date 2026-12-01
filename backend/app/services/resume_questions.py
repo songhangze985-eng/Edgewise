@@ -10,9 +10,10 @@ from redis.asyncio import Redis
 
 from app.core.index_store import index_add_question_id, index_remove_question_id
 from app.core.mongo_client import mongo_store
-from app.core.redis_client import get_json, invalidate_cache_key, set_json
+from app.core.redis_client import invalidate_cache_key, set_json
 from app.models.schemas import ResumeParsedData
 from app.services.question_record import build_question_record
+from app.services.resume_access import load_owned_resume
 
 MAX_QUESTIONS_PER_PROJECT = 2
 
@@ -117,8 +118,8 @@ async def regenerate_user_resume_questions(
     resume_id: str,
 ) -> list[str]:
     """Replace user's resume_specific questions; returns new question ids."""
-    resume = await get_json(redis, f"resume:{resume_id}")
-    if resume is None or resume.get("user_id") != user_id:
+    resume = await load_owned_resume(redis, user_id, resume_id)
+    if resume is None:
         return []
 
     old_ids = await redis.smembers(f"user:{user_id}:resume_questions")
