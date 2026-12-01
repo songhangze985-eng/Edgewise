@@ -7,8 +7,9 @@ from uuid import uuid4
 from redis.asyncio import Redis
 
 from app.core.document_updates import DocumentUpdateConflict, update_document
+from app.core.storage_keys import STORY_EVENT_OWNER, STORY_EVENT_QUEUE
 from app.core.story_store import load_story_for_owner, story_records
-from app.research.events import append_research_event
+from app.services.story_research_events import publish_story_events
 
 STORY_THEME_IDS = frozenset(
     {
@@ -56,16 +57,22 @@ def theme_coverage_counts(stories: list[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
-async def _emit_theme_coverage(redis: Redis, user_id: str) -> None:
-    stories = await story_records.list_owned(user_id)
-    coverage = theme_coverage_counts(stories)
-    await append_research_event(
-        redis,
-        user_id,
-        "story.theme_coverage",
-        props={"coverage": coverage, "story_count": len(stories)},
-        skip_consent_check=True,
-    )
+async def _stage_story_events(
+    record: dict[str, Any], user_id: str, story_id: str, batch_id: str, occurred_at: str,
+    *, created_props: dict[str, Any] | None = None,
+) -> None:
+    stories = [row for row in await story_records.list_owned(user_id) if row["id"] != story_id]
+    if record.get("deleted") is not True:
+        stories.append(record)
+    items = []
+    if created_props is not None:
+        items.append({"event": "story.created", "props": created_props, "ts": occurred_at})
+    items.append({
+        "event": "story.theme_coverage", "ts": occurred_at,
+        "props": {"coverage": theme_coverage_counts(stories), "story_count": len(stories)},
+    })
+    record[STORY_EVENT_OWNER] = user_id
+    record[STORY_EVENT_QUEUE] = [*(record.get(STORY_EVENT_QUEUE) or []), {"id": batch_id, "events": items}]
 
 
 async def list_user_stories(user_id: str) -> list[dict[str, Any]]:
@@ -102,15 +109,12 @@ async def create_story(
         "created_at": now,
         "updated_at": now,
     }
-    await story_records.create(record)
-    await append_research_event(
-        redis,
-        user_id,
-        "story.created",
-        props={"story_id": story_id, "source": source, "theme_count": len(record["themes"])},
-        skip_consent_check=True,
+    await _stage_story_events(
+        record, user_id, story_id, uuid4().hex, now,
+        created_props={"story_id": story_id, "source": source, "theme_count": len(record["themes"])},
     )
-    await _emit_theme_coverage(redis, user_id)
+    await story_records.create(record)
+    await publish_story_events(redis, story_records.key(story_id))
     return _serialize(record)
 
 
@@ -129,7 +133,9 @@ async def update_story(
     if await load_story_for_owner(redis, user_id, story_id) is None:
         raise ValueError("not_found")
 
-    def apply(record):
+    batch_id = uuid4().hex
+
+    async def apply(record):
         if record.get("user_id") != user_id or record.get("doc_type") != story_records.doc_type:
             raise ValueError("not_found")
         for field, value in (("title", title), ("S", situation), ("T", task), ("A", action), ("R", result)):
@@ -138,6 +144,7 @@ async def update_story(
         if themes is not None:
             record["themes"] = _normalize_themes(themes)
         record["updated_at"] = datetime.now(timezone.utc).isoformat()
+        await _stage_story_events(record, user_id, story_id, batch_id, record["updated_at"])
 
     try:
         updated = await update_document(redis, story_records.key(story_id), apply)
@@ -145,17 +152,24 @@ async def update_story(
         raise ValueError("conflict") from exc
     if updated is None:
         raise ValueError("not_found")
-    await _emit_theme_coverage(redis, user_id)
+    await publish_story_events(redis, story_records.key(story_id))
     return _serialize(updated[0])
 
 
 async def delete_story(redis: Redis, user_id: str, story_id: str) -> None:
     if await load_story_for_owner(redis, user_id, story_id) is None:
         raise ValueError("not_found")
+    batch_id = uuid4().hex
+
+    async def stage_deletion(tombstone, previous):
+        if STORY_EVENT_QUEUE in previous:
+            tombstone[STORY_EVENT_QUEUE] = previous[STORY_EVENT_QUEUE]
+        await _stage_story_events(tombstone, user_id, story_id, batch_id, datetime.now(timezone.utc).isoformat())
+
     try:
-        deleted = await story_records.erase(redis, user_id, story_id)
+        deleted = await story_records.erase(redis, user_id, story_id, after_erase=stage_deletion)
     except DocumentUpdateConflict as exc:
         raise ValueError("conflict") from exc
     if not deleted:
         raise ValueError("not_found")
-    await _emit_theme_coverage(redis, user_id)
+    await publish_story_events(redis, story_records.key(story_id))

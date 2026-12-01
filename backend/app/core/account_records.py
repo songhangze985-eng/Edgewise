@@ -1,7 +1,7 @@
 """Durable account records with compatibility for historical Redis storage."""
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -54,13 +54,19 @@ class AccountRecords:
             **row, "doc_type": self.doc_type, "_cache_key": key, "_collection": collection,
         })
 
-    async def erase(self, redis: Redis, user_id: str, record_id: str) -> bool:
+    async def erase(
+        self, redis: Redis, user_id: str, record_id: str, *,
+        after_erase: Callable[[dict[str, Any], dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> bool:
         """Erase a loaded record if it still belongs to the owner, preserving an import guard."""
-        def apply(row):
+        async def apply(row):
             if row.get("user_id") != user_id or row.get("doc_type") != self.doc_type or row.get("deleted") is True:
                 return Unchanged(False)
+            previous = dict(row) if after_erase is not None else {}
             row.clear()
             row["deleted"] = True
+            if after_erase is not None:
+                await after_erase(row, previous)
             return True
 
         updated = await update_document(redis, self.key(record_id), apply)

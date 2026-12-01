@@ -110,6 +110,14 @@ async def replay_pending_qualified_activations(redis: Redis, user_id: str | None
         await _deliver_qualified_activation(redis, activation)
 
 
+async def deliver_committed_story_event(
+    redis: Redis, user_id: str, item: dict[str, Any], *, receipt_id: str,
+) -> dict[str, Any]:
+    return await deliver_event_with_receipt(
+        redis, user_id, item, receipt_id=receipt_id, dispatch=None, committed_story_event=True,
+    )
+
+
 async def _deliver_qualified_activation(redis: Redis, activation: dict[str, Any]) -> None:
     key, invitee_id = activation["key"], activation["user_id"]
     try:

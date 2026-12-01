@@ -16,6 +16,7 @@ from app.research.events import (
     CONSENT_TRANSITION_EVENTS,
     INSTITUTIONAL_EVENTS,
     REVISION_ACTION_EVENTS,
+    STORY_ACTIVITY_EVENTS,
     RecordedStreamAppend,
     StreamAppendWindowElapsed,
     append_research_event,
@@ -49,8 +50,11 @@ async def get_stalled_event_receipt_counts() -> dict[str, int]:
 async def deliver_event_with_receipt(
     redis: Redis, user_id: str, item: dict[str, Any], *, receipt_id: str | None,
     dispatch: Callable[..., Awaitable[str | None]] | None,
+    committed_story_event: bool = False,
 ) -> dict[str, Any]:
     event_name, ts, props = item["event"], item["ts"], item["props"]
+    if committed_story_event and (event_name not in STORY_ACTIVITY_EVENTS or dispatch is not None):
+        raise ValueError("Committed story events must be story activity appended without dispatch")
     dispatch_props = props
     unconfirmed = {"status": "retry", "reason": "processing_unconfirmed"}
     entry_id = None
@@ -150,7 +154,7 @@ async def deliver_event_with_receipt(
             admitted_org_event = event_name in INSTITUTIONAL_EVENTS and has_recorded_cycle
             entry_id = await append_research_event(
                 redis, user_id, event_name, props=props, ts=ts,
-                skip_consent_check=event_name in CONSENT_TRANSITION_EVENTS or admitted_org_event,
+                skip_consent_check=event_name in CONSENT_TRANSITION_EVENTS or admitted_org_event or committed_story_event,
                 recorded_consent_cycle=item.get("consent_cycle"),
                 require_exact_consent_cycle=has_recorded_cycle and not admitted_org_event,
                 on_stream_append=record_stream_append,

@@ -72,8 +72,9 @@ REVISION_ACTION_EVENTS = frozenset({"answer.revise", "feedback.reject", "revisio
 REVISION_PROBE_EVENTS = frozenset({"interview.followup.answer", "revision.probe_answered"})
 REVISION_FEEDBACK_SHOWN_EVENT = "revision.feedback_shown"
 FEEDBACK_VIEW_EVENTS = frozenset({"feedback.view", REVISION_FEEDBACK_SHOWN_EVENT})
+STORY_ACTIVITY_EVENTS = frozenset({"story.created", "story.theme_coverage"})
 
-ALLOWED_CLIENT_EVENTS = REVISION_ACTION_EVENTS | REVISION_PROBE_EVENTS | FEEDBACK_VIEW_EVENTS | frozenset(
+ALLOWED_CLIENT_EVENTS = REVISION_ACTION_EVENTS | REVISION_PROBE_EVENTS | FEEDBACK_VIEW_EVENTS | STORY_ACTIVITY_EVENTS | frozenset(
     {
         "landing.visit",
         "auth.register",
@@ -132,8 +133,6 @@ ALLOWED_CLIENT_EVENTS = REVISION_ACTION_EVENTS | REVISION_PROBE_EVENTS | FEEDBAC
         "series.episode_viewed",
         "series.task_started",
         "case.step_completed",
-        "story.created",
-        "story.theme_coverage",
     }
 )
 
@@ -147,7 +146,7 @@ WORKSHOP_COMPLETED_EVENT = "workshop.completed"
 INSTITUTIONAL_EVENTS = frozenset({ORG_JOINED_EVENT, ORG_MENTOR_SHARE_EVENT, WORKSHOP_COMPLETED_EVENT})
 
 
-SERVER_EVENTS = CONSENT_TRANSITION_EVENTS | INSTITUTIONAL_EVENTS | frozenset(
+SERVER_EVENTS = CONSENT_TRANSITION_EVENTS | INSTITUTIONAL_EVENTS | STORY_ACTIVITY_EVENTS | frozenset(
     {
         "research.arm.assigned",
         POSTTEST_OPEN_EVENT,
@@ -177,8 +176,6 @@ SERVER_EVENTS = CONSENT_TRANSITION_EVENTS | INSTITUTIONAL_EVENTS | frozenset(
         "assessment.completed",
         "experience.submitted",
         "case.step_completed",
-        "story.created",
-        "story.theme_coverage",
     }
 )
 

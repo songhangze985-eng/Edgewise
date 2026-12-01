@@ -896,6 +896,41 @@ async def check_revision_event_recovery(redis):
     print("PASS: a committed revision recovered its ordered events, auto counters and survey without repeating effects")
 
 
+async def check_story_event_recovery(redis):
+    from app.core.mongo_client import mongo_store
+    from app.research import event_delivery, events
+    from app.services.research_survey_service import run_daily_derive
+    from app.services.story_service import create_story, delete_story, update_story
+
+    owner = "story-recovery-smoke"
+    stream_key = f"research:event:{owner}"
+    with (
+        patch.object(events, "persist_stream_event", side_effect=OSError("event storage interrupted")),
+        patch.object(event_delivery, "persist_stream_event", side_effect=OSError("event storage interrupted")),
+    ):
+        story = await create_story(redis, owner, title="故事", situation="背景", task="目标", action="动作",
+                                   result="结果", themes=["leadership"])
+        await update_story(redis, owner, story["id"], themes=["teamwork"])
+        await delete_story(redis, owner, story["id"])
+    [original] = await redis.xrange(stream_key)
+    await run_daily_derive(redis, "unrelated-story-recovery-account")
+    assert await redis.xrange(stream_key) == [original]
+    await asyncio.gather(run_daily_derive(redis, owner), run_daily_derive(redis, owner))
+    await run_daily_derive(redis, owner)
+    stream = await redis.xrange(stream_key)
+    assert stream[0] == original
+    assert [row["event"] for _, row in stream] == [
+        "story.created", "story.theme_coverage", "story.theme_coverage", "story.theme_coverage",
+    ]
+    snapshots = [json.loads(row["props"]) for _, row in stream[1:]]
+    assert [(row["story_count"], row["coverage"]["leadership"], row["coverage"]["teamwork"])
+            for row in snapshots] == [(1, 1, 0), (1, 0, 1), (0, 0, 0)]
+    saved = await mongo_store.collection("research_events").find_many({"user_id": owner})
+    assert {row["stream_entry_id"] for row in saved} == {stream_id for stream_id, _ in stream}
+    assert await mongo_store.find_by_cache_key(f"story:{story['id']}") == {"deleted": True}
+    print("PASS: committed story events recovered across deletion with the original stream ID and coverage snapshots")
+
+
 async def check_expired_event_append(redis):
     from app.core.migration import migrate_redis_to_mongo
     from app.core.mongo_client import mongo_store
@@ -2623,6 +2658,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                     await check_probe_counter_recovery(client)
                     await check_qualified_activation_recovery(client)
                     await check_revision_event_recovery(client)
+                    await check_story_event_recovery(client)
                     await check_expired_event_append(client)
                     await check_mixed_account_key_migration(client)
                     await check_consent_event_recovery(client)

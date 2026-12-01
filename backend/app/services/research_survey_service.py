@@ -34,6 +34,7 @@ from app.services.research_posttest_events import replay_pending_posttest_events
 from app.services.referral_service import replay_pending_referral_bindings
 from app.services.org_memberships import replay_pending_org_joins, restore_legacy_org_memberships
 from app.services.org_activity_events import replay_pending_org_activity
+from app.services.story_research_events import replay_pending_story_events
 
 
 async def ingest_events(redis: Redis, user: UserInDB, events: list[Any]) -> tuple[int, list[str], list[dict[str, Any]]]:
@@ -151,6 +152,7 @@ async def run_daily_derive(redis: Redis, user_id: str | None = None) -> int:
     await replay_pending_org_joins(redis, user_id or None)
     await replay_pending_org_activity(redis, user_id or None)
     await replay_pending_session_events(redis, user_id or None)
+    await replay_pending_story_events(redis, user_id or None)
     await replay_pending_qualified_activations(redis, user_id or None)
     if user_id:
         await derive_daily_aggregates(redis, user_id)
