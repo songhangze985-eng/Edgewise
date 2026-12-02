@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import random
 import re
+from pathlib import Path
 from typing import Any
 
 from redis.asyncio import Redis
@@ -20,26 +22,10 @@ from app.services.job_service import annotate_overlap_deep_dig, build_gap_fill_s
 from app.services.negotiation_engine import init_negotiation_block
 from app.services.case_flow import build_case_question_item, get_case_definition, pick_default_case_id
 
-INTERVIEW_TYPE_CATEGORIES: dict[str, list[str]] = {
-    "structured": ["行为题", "专业知识", "逻辑题"],
-    "semi": ["行为题", "压力题", "案例分析"],
-    "behavioral": ["行为题"],
-    "pressure": ["压力题"],
-}
-
-ROLE_SPECIFIC_TERMS = (
-    "react",
-    "vue",
-    "angular",
-    "python",
-    "java",
-    "golang",
-    "redis",
-    "kubernetes",
-    "sql",
-    "fastapi",
-    "spring",
-)
+_FILTERS_PATH = Path(__file__).resolve().parents[1] / "data" / "interview_question_filters.json"
+_FILTERS = json.loads(_FILTERS_PATH.read_text(encoding="utf-8"))
+INTERVIEW_TYPE_CATEGORIES = _FILTERS["categories_by_interview_type"]
+ROLE_SPECIFIC_TERMS = _FILTERS["role_specific_terms"]
 
 
 def _difficulty_label(difficulty: str | None) -> str | None:
@@ -304,7 +290,7 @@ async def build_session_rounds(
 
     interview_type_key = interview_type or "structured"
     if (session_lang or "").lower().startswith("en"):
-        categories = ["General"]
+        categories = _FILTERS["english_categories"]
     else:
         categories = INTERVIEW_TYPE_CATEGORIES.get(interview_type_key, INTERVIEW_TYPE_CATEGORIES["structured"])
     difficulty_label = _difficulty_label(difficulty)
@@ -325,7 +311,14 @@ async def build_session_rounds(
 
     used_ids: set[str] = set()
     session_rounds: list[dict[str, Any]] = []
-    pool_relaxed = False
+    catalog = general_pool + professional_pool + resume_pool
+    difficulty_notice = "已放宽难度条件以凑齐题量。"
+    shortage_filters = [
+        (categories, difficulty_label, "当前岗位匹配题目较少，已放宽岗位条件选题。"),
+        (None, difficulty_label, "当前难度下匹配题目较少，已放宽题型条件选题。"),
+    ]
+    if difficulty_label:
+        shortage_filters.append((categories, None, difficulty_notice))
     overlap_terms: set[str] = set()
     jd_only_terms: list[str] = []
     if jd_match:
@@ -411,72 +404,22 @@ async def build_session_rounds(
             round_questions.extend(_pick_from_pool(filtered_resume, counts["resume_specific"], used_ids))
         round_questions.extend(_pick_from_pool(filtered_professional, counts["professional"], used_ids))
 
-        needed = cfg["question_count"] - len(round_questions)
-        if needed > 0:
-            relaxed_job_general = _filter_pool(
-                general_pool,
-                categories=categories,
-                difficulty_label=difficulty_label,
+        for allowed_categories, required_difficulty, notice in shortage_filters:
+            needed = cfg["question_count"] - len(round_questions)
+            if needed <= 0:
+                break
+            pool = _filter_pool(
+                catalog,
+                categories=allowed_categories,
+                difficulty_label=required_difficulty,
                 position=None,
                 interview_type=interview_type_key,
                 session_lang=session_lang,
             )
-            relaxed_job_prof = _filter_pool(
-                professional_pool,
-                categories=categories,
-                difficulty_label=difficulty_label,
-                position=None,
-                interview_type=interview_type_key,
-                session_lang=session_lang,
-            )
-            relaxed_job_resume = _filter_pool(
-                resume_pool,
-                categories=categories,
-                difficulty_label=difficulty_label,
-                position=None,
-                interview_type=interview_type_key,
-                session_lang=session_lang,
-            )
-            fallback = relaxed_job_general + relaxed_job_prof + relaxed_job_resume
-            before = len(round_questions)
-            round_questions.extend(_pick_from_pool(fallback, needed, used_ids))
-            if len(round_questions) > before:
-                if "当前岗位匹配题目较少" not in " ".join(notices):
-                    notices.append("当前岗位匹配题目较少，已放宽岗位条件选题。")
-                pool_relaxed = True
-
-        needed = cfg["question_count"] - len(round_questions)
-        if needed > 0:
-            relaxed_type = _filter_pool(
-                general_pool + professional_pool + resume_pool,
-                categories=None,
-                difficulty_label=difficulty_label,
-                position=None,
-                interview_type=interview_type_key,
-                session_lang=session_lang,
-            )
-            before = len(round_questions)
-            round_questions.extend(_pick_from_pool(relaxed_type, needed, used_ids))
-            if len(round_questions) > before:
-                if "已放宽题型条件" not in " ".join(notices):
-                    notices.append("当前难度下匹配题目较少，已放宽题型条件选题。")
-                pool_relaxed = True
-
-        needed = cfg["question_count"] - len(round_questions)
-        if needed > 0 and difficulty_label:
-            relaxed_diff = _filter_pool(
-                general_pool + professional_pool + resume_pool,
-                categories=categories,
-                difficulty_label=None,
-                position=None,
-                interview_type=interview_type_key,
-                session_lang=session_lang,
-            )
-            before = len(round_questions)
-            round_questions.extend(_pick_from_pool(relaxed_diff, needed, used_ids))
-            if len(round_questions) > before:
-                notices.append("已放宽难度条件以凑齐题量。")
-                pool_relaxed = True
+            picked = _pick_from_pool(pool, needed, used_ids)
+            round_questions.extend(picked)
+            if picked and (notice == difficulty_notice or notice not in notices):
+                notices.append(notice)
 
         needed = cfg["question_count"] - len(round_questions)
         if needed > 0:

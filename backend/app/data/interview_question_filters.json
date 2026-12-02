@@ -1,0 +1,12 @@
+{
+  "categories_by_interview_type": {
+    "structured": ["行为题", "专业知识", "逻辑题"],
+    "semi": ["行为题", "压力题", "案例分析"],
+    "behavioral": ["行为题"],
+    "pressure": ["压力题"]
+  },
+  "english_categories": ["General"],
+  "role_specific_terms": [
+    "react", "vue", "angular", "python", "java", "golang", "redis", "kubernetes", "sql", "fastapi", "spring"
+  ]
+}

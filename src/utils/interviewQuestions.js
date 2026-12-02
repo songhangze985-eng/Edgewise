@@ -1,11 +1,7 @@
+import filters from '../../backend/app/data/interview_question_filters.json' with { type: 'json' }
 import { QUESTION_DIFFICULTY_LABELS as DIFFICULTY_MAP } from './questionDifficulty.js'
 
-const INTERVIEW_TYPE_CATEGORIES = {
-  structured: ['行为题', '专业知识', '逻辑题'],
-  semi: ['行为题', '压力题', '案例分析'],
-  behavioral: ['行为题'],
-  pressure: ['压力题'],
-}
+const INTERVIEW_TYPE_CATEGORIES = filters.categories_by_interview_type
 
 function normalizePosition(position) {
   return (position || '').trim().toLowerCase()
@@ -37,8 +33,6 @@ function filterByDifficulty(questions, difficultyLabel) {
   return questions.filter((q) => q.difficulty === difficultyLabel)
 }
 
-const ROLE_SPECIFIC_TERMS = ['react', 'vue', 'angular', 'python', 'java', 'golang', 'redis', 'kubernetes', 'sql', 'fastapi', 'spring']
-
 function isGeneralPosition(position) {
   const pos = normalizePosition(position)
   return !pos || pos.includes('通用')
@@ -47,7 +41,7 @@ function isGeneralPosition(position) {
 function excludeRoleSpecificForGeneral(question, interviewType, position) {
   if (interviewType !== 'structured' || !isGeneralPosition(position)) return false
   const hay = [question.title, ...(question.tags || [])].join(' ').toLowerCase()
-  return ROLE_SPECIFIC_TERMS.some((term) => hay.includes(term))
+  return filters.role_specific_terms.some((term) => hay.includes(term))
 }
 
 function filterByJob(questions, position) {
@@ -74,7 +68,7 @@ export function pickInterviewQuestions(allQuestions, sessionMeta, count = 5) {
   const sessionLang = sessionMeta?.metadata?.lang || sessionMeta?.lang
   const english = String(sessionLang || '').toLowerCase().startsWith('en')
   const categories = english
-    ? ['General']
+    ? filters.english_categories
     : INTERVIEW_TYPE_CATEGORIES[interviewType] || INTERVIEW_TYPE_CATEGORIES.structured
 
   let pool = filterBySessionLang(allQuestions, sessionMeta)
