@@ -2438,10 +2438,17 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
         practice = request(api_port, base + "/auth/login", practice_login)
         upload_smoke_resume(api_port, practice["access_token"], "Python 浏览器项目")
         personal = request(api_port, base + "/questions?scope=mine&type=resume_specific", token=practice["access_token"])[0]
+        hr_session = request(api_port, base + "/interview/sessions", {
+            "type": "interview", "rounds": [{"name": "HR 面", "type": "hr", "question_count": 1}],
+        }, practice["access_token"])
         subprocess.run(
             [python, str(Path(__file__).with_name("browser_smoke.py"))],
-            input=json.dumps({"api_port": api_port, "token": browser_token, "user": browser_user,
-                              "practice_account": practice, "practice_question": {"id": personal["id"], "title": personal["title"]}}, ensure_ascii=False),
+            input=json.dumps({
+                "api_port": api_port, "token": browser_token, "user": browser_user,
+                "practice_account": practice,
+                "practice_question": {"id": personal["id"], "title": personal["title"]},
+                "hr_session": {"id": hr_session["id"], "title": hr_session["rounds"][0]["questions"][0]["title"]},
+            }, ensure_ascii=False),
             text=True, check=True,
         )
 

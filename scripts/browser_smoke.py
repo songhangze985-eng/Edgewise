@@ -251,28 +251,42 @@ async def exercise(websocket_url):
         await login_on_navigation(config["practice_account"]["user"], config["practice_account"]["access_token"])
         question = config["practice_question"]
         await call("Page.navigate", {"url": f"http://127.0.0.1:{proxy.server_port}/questions/{question['id']}"})
-        for button in ("用这题练习", "开始面试"):
+        async def click_button(label):
             for _ in range(100):
                 clicked = await evaluate(f"""(() => {{
-                    const button = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === {json.dumps(button)});
+                    const button = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === {json.dumps(label)});
                     if (!button) return false;
                     button.click();
                     return true;
                 }})()""")
                 if clicked:
-                    break
+                    return
                 await asyncio.sleep(0.1)
-            else:
-                observed = await evaluate("({path: location.pathname, text: document.body.innerText.slice(0, 900)})")
-                raise RuntimeError(f"Question practice button {button} missing: {observed}")
-        shown = await evaluate("""(document.querySelector('[aria-label="题目字幕"]') ||
-            document.querySelector('#interview-hero-heading')).textContent.trim()""")
-        assert question["title"] in shown, (question["title"], shown)
+            observed = await evaluate("({path: location.pathname, text: document.body.innerText.slice(0, 900)})")
+            exceptions = [e["exceptionDetails"]["text"] for e in errors if "exceptionDetails" in e]
+            raise RuntimeError(f"Button {label} missing: {observed}, {exceptions[-1:]}")
+
+        async def start_question(title):
+            await click_button("开始面试")
+            for _ in range(30):
+                shown = await evaluate("""(document.querySelector('[aria-label="题目字幕"]') ||
+                    document.querySelector('#interview-hero-heading'))?.textContent.trim()""")
+                if title in (shown or ""):
+                    return
+                await asyncio.sleep(0.1)
+            raise AssertionError((title, shown))
+
+        await click_button("用这题练习")
+        await start_question(question["title"])
         session_id = await evaluate("location.pathname.split('/').pop()")
         saved = await evaluate(f"""fetch('/api/v1/interview/sessions/{session_id}', {{
             headers: {{Authorization: 'Bearer ' + JSON.parse(localStorage.getItem('edgewise-auth')).state.accessToken}}
         }}).then(r => r.json())""")
         assert saved["metadata"]["question_ids"] == [question["id"]], saved["metadata"]["question_ids"]
+
+        hr = config["hr_session"]
+        await call("Page.navigate", {"url": f"http://127.0.0.1:{proxy.server_port}/interview/room/{hr['id']}"})
+        await start_question(hr["title"])
 
 
 try:

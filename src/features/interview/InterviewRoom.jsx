@@ -246,18 +246,18 @@ export default function InterviewRoom() {
   const roundType = currentRound?.type || 'standard'
   const isNegotiationRound = multiRound && roundType === 'negotiation'
   const isHrRound = multiRound && roundType === 'hr'
-  const currentHrQuestion = isHrRound ? currentRound?.questions?.[qIndex] : null
-  const roundQuestions = multiRound
+  const qIndex = multiRound ? qInRound : currentQ
+  const setQIndex = multiRound ? setQInRound : setCurrentQ
+  const currentQuestionMeta = currentRound?.questions?.[qIndex]
+  const canDeclinePersonal = isHrRound && currentQuestionMeta?.declinable
+  const activeQuestions = multiRound
     ? (currentRound?.questions || []).map((q) => q.title)
     : (questions.length ? questions : englishInterview ? mockQuestionsEn : mockQuestions)
-  const activeQuestions = roundQuestions
   const negotiationBlock = currentRound?.negotiation
   const currentOffer =
     negotiationBlock?.final_offer ?? negotiationBlock?.initial_offer ?? null
   const totalRounds = sessionRounds?.length || 1
-  const questionsInRound = multiRound ? (currentRound?.questions?.length || 0) : activeQuestions.length
-  const qIndex = multiRound ? qInRound : currentQ
-  const setQIndex = multiRound ? setQInRound : setCurrentQ
+  const questionsInRound = activeQuestions.length
   const inGreetingPhase = !demoMode && !finished && !interviewStarted
   const highPressure = isHighPressureDifficulty(sessionMeta)
   const pressureActive = highPressure && !demoMode && !finished && !questionsLoading
@@ -1338,7 +1338,7 @@ export default function InterviewRoom() {
   }
 
   const handleDeclinePersonal = async () => {
-    if (!currentHrQuestion?.declinable || isThinking || demoMode) return
+    if (!canDeclinePersonal || isThinking || demoMode) return
     setIsThinking(true)
     const baseMessages = [
       ...messagesRef.current,
@@ -1543,7 +1543,6 @@ export default function InterviewRoom() {
   }
 
   const roleLabel = sessionMeta?.topic || '资深HR · 结构化面试'
-  const currentQuestionMeta = multiRound ? currentRound?.questions?.[qIndex] : null
   const heroQuestion = isNegotiationRound
     ? '谈薪模拟：请基于下方假设报价回应 HR'
     : activeHandoffProbe?.currentProbe?.text || activeQuestions[qIndex]
@@ -1716,7 +1715,7 @@ export default function InterviewRoom() {
                 </p>
               </div>
             )}
-            {isHrRound && currentHrQuestion?.declinable && !inGreetingPhase && (
+            {canDeclinePersonal && !inGreetingPhase && (
               <button
                 type="button"
                 className={styles['decline-personal-btn']}
