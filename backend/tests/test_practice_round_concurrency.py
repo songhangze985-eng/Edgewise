@@ -198,6 +198,36 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session[SESSION_FIRST_VALID_ANSWER]["question_index"], 1)
         emit.assert_not_awaited()
 
+    async def test_answer_and_revision_keep_declined_private_question_in_round_progress(self):
+        self.record["rounds"] = [{"questions": [
+            {"id": "private", "type": "hr", "declinable": True},
+            {"id": "project", "type": "general", "title": "你如何验证用户需求？"},
+        ]}]
+        await mongo_store.upsert_by_cache_key(self.key, self.record)
+
+        with patch.object(session_research_delivery, "deliver_research_event", return_value={"status": "accepted"}):
+            await session_service.score_interview_answer(
+                self.redis, "rounds", self.user, round_index=0, question_index=0,
+                answer_text="", declined_personal=True,
+            )
+            await revision_service.record_question_attempt(
+                self.redis, "rounds", "project", self.user, round_index=0, question_index=1,
+                answer_text="我先访谈用户，再用小规模测试比较两个方案，结果提升了转化率。",
+            )
+            first = await mongo_store.find_by_cache_key(self.key)
+            await revision_service.apply_revision_decision(
+                self.redis, "rounds", "project", self.user, round_index=0, question_index=1,
+                decision="revise", revised_text="我访谈了十名用户，据此改版，实验组的报名率提高了百分之十。",
+            )
+        revised = await mongo_store.find_by_cache_key(self.key)
+        for session in (first, revised):
+            stored = session["rounds"][0]
+            self.assertTrue(stored["questions"][0]["declined"])
+            self.assertIsNone(stored["questions"][0]["score"])
+            self.assertEqual(stored["completed_count"], 2)
+            self.assertIsNotNone(stored["questions"][1]["score"])
+            self.assertEqual(stored["score"], stored["questions"][1]["score"])
+
     async def test_failed_answer_write_does_not_emit_invalid_event(self):
         self.record["rounds"] = [{"type": "standard", "questions": [{"id": "q1", "type": "general"}]}]
         self.redis.get.return_value = json.dumps(self.record)

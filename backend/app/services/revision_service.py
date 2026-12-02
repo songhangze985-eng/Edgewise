@@ -11,6 +11,7 @@ from redis.asyncio import Redis
 
 from app.core.storage_keys import USER_REVISION_STATS_SUFFIX
 from app.models.schemas import UserInDB
+from app.services.round_scoring import recompute_round_score
 from app.services.session_access import update_accessible_session
 from app.services.session_questions import find_session_question, is_assigned_practice
 from app.services.answer_validity import assess_answer
@@ -34,18 +35,6 @@ async def _bump_revision_stats(
     key = f"user:{user_id}{USER_REVISION_STATS_SUFFIX}"
     await redis.hincrby(key, field, increment)
     await redis.hset(key, "updated_at", _now_iso())
-
-
-def _recompute_round_score(round_data: dict) -> None:
-    scores = [
-        float(q["score"])
-        for q in round_data.get("questions") or []
-        if q.get("answer") is not None
-        and str(q.get("answer")).strip()
-        and isinstance(q.get("score"), (int, float))
-    ]
-    round_data["completed_count"] = len(scores)
-    round_data["score"] = round(sum(scores) / len(scores), 1) if scores else None
 
 
 def _apply_answer_score(question: dict, answer_text: str, *, stt_failed: bool = False) -> None:
@@ -172,7 +161,7 @@ async def record_question_attempt(
                 question["revision"] = revision
 
         rounds = session.get("rounds") or []
-        _recompute_round_score(rounds[ri])
+        recompute_round_score(rounds[ri])
         session["rounds"] = rounds
         session["updated_at"] = ts
 
@@ -268,7 +257,7 @@ async def apply_revision_decision(
         if probe_text:
             revision["probe_answer"] = probe_text
         question["revision"] = revision
-        _recompute_round_score(session["rounds"][ri])
+        recompute_round_score(session["rounds"][ri])
 
         events = []
         if not assigned:

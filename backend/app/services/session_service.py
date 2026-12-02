@@ -11,6 +11,7 @@ from app.core.index_store import index_add_user_session
 from app.core.redis_client import get_json, set_json
 from app.models.schemas import InterviewSessionCreate, SessionResponse, UserInDB
 from app.research.pipeline import emit_server_event
+from app.services.round_scoring import recompute_round_score
 from app.services.session_access import build_session_response, require_accessible_session, update_accessible_session
 from app.services.session_research_delivery import update_practice_with_events
 from app.services.answer_validity import assess_answer
@@ -41,38 +42,6 @@ def _build_session_topic(payload: InterviewSessionCreate) -> str:
     if payload.position:
         return f"{payload.position} 模拟面试"
     return "AI 面试训练"
-
-
-def _recompute_round_score(round_data: dict) -> None:
-    if round_data.get("type") == "negotiation":
-        neg = round_data.get("negotiation") or {}
-        if neg.get("outcome") and isinstance(round_data.get("score"), (int, float)):
-            round_data["completed_count"] = len(neg.get("turns") or [])
-            return
-        turns = neg.get("turns") or []
-        turn_scores = [
-            float(t.get("evaluation", {}).get("turn_score"))
-            for t in turns
-            if isinstance(t.get("evaluation", {}).get("turn_score"), (int, float))
-        ]
-        round_data["completed_count"] = len(turns)
-        round_data["score"] = round(sum(turn_scores) / len(turn_scores), 1) if turn_scores else None
-        return
-
-    scores = [
-        float(q["score"])
-        for q in round_data.get("questions") or []
-        if q.get("answer") is not None
-        and str(q.get("answer")).strip()
-        and isinstance(q.get("score"), (int, float))
-    ]
-    declined = [
-        q
-        for q in round_data.get("questions") or []
-        if q.get("declined") and q.get("score") is None
-    ]
-    round_data["completed_count"] = len(scores) + len(declined)
-    round_data["score"] = round(sum(scores) / len(scores), 1) if scores else None
 
 
 async def create_interview_session(
@@ -369,7 +338,7 @@ async def score_interview_answer(
             question["logic_rule_version"] = None
             question["answer_valid"] = True
             question["invalid_reason"] = None
-            _recompute_round_score(rounds[round_index])
+            recompute_round_score(rounds[round_index])
             session["rounds"] = rounds
             session["updated_at"] = datetime.now(timezone.utc).isoformat()
             return {
@@ -501,7 +470,7 @@ async def score_interview_answer(
                 1,
             )
 
-        _recompute_round_score(rounds[round_index])
+        recompute_round_score(rounds[round_index])
         session["rounds"] = rounds
         session["updated_at"] = datetime.now(timezone.utc).isoformat()
 
@@ -544,7 +513,7 @@ async def post_negotiation_turn(
         round_data["negotiation"] = negotiation
         if result.get("done") and result.get("round_score") is not None:
             round_data["score"] = result["round_score"]
-        _recompute_round_score(round_data)
+        recompute_round_score(round_data)
         if result.get("done") and round_data.get("score") is None and result.get("round_score") is not None:
             round_data["score"] = result["round_score"]
         session["updated_at"] = datetime.now(timezone.utc).isoformat()
