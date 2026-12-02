@@ -29,6 +29,13 @@ class Proxy(BaseHTTPRequestHandler):
         pass
 
     def proxy(self):
+        if self.path == "/api/v1/questions" and self.server.catalog_status is not None:
+            self.server.catalog_requests += 1
+            self.send_response(self.server.catalog_status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b"[]")
+            return
         port = config["api_port"] if self.path.startswith("/api/") else 3000
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
         length = int(self.headers.get("Content-Length", "0"))
@@ -58,6 +65,8 @@ class Proxy(BaseHTTPRequestHandler):
 class BrowserProxyServer(ThreadingHTTPServer):
     # Vite loads many modules concurrently; the default backlog of five can reset requests.
     request_queue_size = 128
+    catalog_status = None
+    catalog_requests = 0
 
 
 proxy = BrowserProxyServer(("127.0.0.1", 0), Proxy)
@@ -287,6 +296,18 @@ async def exercise(websocket_url):
         hr = config["hr_session"]
         await call("Page.navigate", {"url": f"http://127.0.0.1:{proxy.server_port}/interview/room/{hr['id']}"})
         await start_question(hr["title"])
+
+        try:
+            for catalog_status in (200, 503):
+                proxy.catalog_requests = 0
+                proxy.catalog_status = catalog_status
+                await call("Page.navigate", {
+                    "url": f"http://127.0.0.1:{proxy.server_port}/interview/room/{config['legacy_english_id']}",
+                })
+                await start_question("Tell me about yourself.")
+                assert proxy.catalog_requests > 0, catalog_status
+        finally:
+            proxy.catalog_status = None
 
 
 try:

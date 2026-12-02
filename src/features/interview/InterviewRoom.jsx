@@ -458,7 +458,7 @@ export default function InterviewRoom() {
 
   const loadQuestions = useCallback(async () => {
     if (!sessionId || sessionId === 'new') {
-      setQuestions(mockQuestions)
+      setQuestions([])
       setQuestionsLoading(false)
       return
     }
@@ -498,10 +498,7 @@ export default function InterviewRoom() {
         setCurrentQ(0)
       }
 
-      if (session.rounds?.length) {
-        setQuestionsLoading(false)
-        return
-      }
+      if (session.rounds?.length) return
 
       const savedTitles = await getSavedQuestionTitles(session.metadata?.question_ids)
       if (savedTitles.length) {
@@ -522,10 +519,10 @@ export default function InterviewRoom() {
           ...(notice ? { question_filter_notice: notice } : {}),
         }).catch(() => {})
       } else {
-        setQuestions(mockQuestions)
+        setQuestions([])
       }
     } catch (err) {
-      setQuestions(mockQuestions)
+      setQuestions([])
       showToast(getErrorMessage(err, '加载面试题目失败，已使用默认题库'), 'error')
     } finally {
       setQuestionsLoading(false)

@@ -2441,12 +2441,16 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
         hr_session = request(api_port, base + "/interview/sessions", {
             "type": "interview", "rounds": [{"name": "HR 面", "type": "hr", "question_count": 1}],
         }, practice["access_token"])
+        legacy_english = request(api_port, base + "/interview/sessions", {
+            "type": "interview", "metadata": {"lang": "en-US", "question_ids": ["removed-question"]},
+        }, practice["access_token"])
         subprocess.run(
             [python, str(Path(__file__).with_name("browser_smoke.py"))],
             input=json.dumps({
                 "api_port": api_port, "token": browser_token, "user": browser_user,
                 "practice_account": practice,
                 "practice_question": {"id": personal["id"], "title": personal["title"]},
+                "legacy_english_id": legacy_english["id"],
                 "hr_session": {"id": hr_session["id"], "title": hr_session["rounds"][0]["questions"][0]["title"]},
             }, ensure_ascii=False),
             text=True, check=True,
