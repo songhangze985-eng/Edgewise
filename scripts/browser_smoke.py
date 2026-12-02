@@ -47,6 +47,10 @@ class Proxy(BaseHTTPRequestHandler):
             conn.request(self.command, self.path, body, headers)
             response = conn.getresponse()
             data = response.read()
+            if self.path == self.server.delayed_session:
+                self.server.session_read.set()
+                if not self.server.release_session.wait(timeout=20):
+                    raise RuntimeError("Timed out waiting to release the session")
             self.send_response(response.status)
             for key, value in response.getheaders():
                 if key.lower() not in {"transfer-encoding", "connection", "content-length", "content-encoding"}:
@@ -67,6 +71,7 @@ class BrowserProxyServer(ThreadingHTTPServer):
     request_queue_size = 128
     catalog_status = None
     catalog_requests = 0
+    delayed_session = None
 
 
 proxy = BrowserProxyServer(("127.0.0.1", 0), Proxy)
@@ -293,9 +298,44 @@ async def exercise(websocket_url):
         }}).then(r => r.json())""")
         assert saved["metadata"]["question_ids"] == [question["id"]], saved["metadata"]["question_ids"]
 
+        async def open_room_in_document(room_id):
+            path = json.dumps(f"/interview/room/{room_id}")
+            await evaluate(f"""history.pushState(history.state, '', {path});
+                dispatchEvent(new PopStateEvent('popstate', {{state: history.state}}))""")
+
+        await evaluate("document.querySelector('textarea').focus()")
+        await call("Input.insertText", {"text": "本场未提交的回答"})
+        assert await evaluate("document.querySelector('textarea').value") == "本场未提交的回答"
         hr = config["hr_session"]
-        await call("Page.navigate", {"url": f"http://127.0.0.1:{proxy.server_port}/interview/room/{hr['id']}"})
+        await open_room_in_document(hr["id"])
         await start_question(hr["title"])
+        draft = await evaluate("document.querySelector('textarea').value")
+        assert draft == "", draft
+        await evaluate("history.back()")
+        await start_question(question["title"])
+        assert await evaluate("document.querySelector('textarea').value") == ""
+
+        structured_id = config["structured_id"]
+        proxy.delayed_session = f"/api/v1/interview/sessions/{structured_id}"
+        proxy.session_read = threading.Event()
+        proxy.release_session = threading.Event()
+        try:
+            await open_room_in_document(structured_id)
+            assert await asyncio.to_thread(proxy.session_read.wait, 5), "Structured session was not requested"
+            await evaluate("history.back()")
+            await start_question(question["title"])
+        finally:
+            proxy.release_session.set()
+            proxy.delayed_session = None
+        for _ in range(100):
+            if await evaluate(f"""performance.getEntriesByName(location.origin +
+                    '/api/v1/interview/sessions/{structured_id}').length > 0"""):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise RuntimeError("Delayed response did not reach the browser")
+        await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        assert await evaluate("location.pathname") == f"/interview/room/{session_id}"
 
         try:
             for catalog_status in (200, 503):

@@ -126,8 +126,12 @@ function isHighPressureDifficulty(sessionMeta) {
 }
 
 export default function InterviewRoom() {
-  const navigate = useNavigate()
   const { id: sessionId } = useParams()
+  return <InterviewSession key={sessionId} sessionId={sessionId} />
+}
+
+function InterviewSession({ sessionId }) {
+  const navigate = useNavigate()
   const completePractice = useSessionStore((s) => s.completePractice)
   const token = useAuthStore((s) => s.accessToken)
   const [sessionMeta, setSessionMeta] = useState(null)
@@ -456,7 +460,7 @@ export default function InterviewRoom() {
     [speak, wrapTtsOpts],
   )
 
-  const loadQuestions = useCallback(async () => {
+  const loadQuestions = useCallback(async (signal) => {
     if (!sessionId || sessionId === 'new') {
       setQuestions([])
       setQuestionsLoading(false)
@@ -464,7 +468,9 @@ export default function InterviewRoom() {
     }
     setQuestionsLoading(true)
     try {
-      const session = await getSession(sessionId, { skipErrorToast: true })
+      const config = { signal, skipErrorToast: true }
+      const session = await getSession(sessionId, config)
+      if (signal.aborted) return
       if (session.metadata?.mode === 'structured') {
         navigate(`/interview/structured/${sessionId}`, { replace: true })
         return
@@ -500,13 +506,15 @@ export default function InterviewRoom() {
 
       if (session.rounds?.length) return
 
-      const savedTitles = await getSavedQuestionTitles(session.metadata?.question_ids)
+      const savedTitles = await getSavedQuestionTitles(session.metadata?.question_ids, config)
+      if (signal.aborted) return
       if (savedTitles.length) {
         setQuestions(savedTitles)
         return
       }
 
-      const allQuestions = await listQuestions()
+      const allQuestions = await listQuestions({}, config)
+      if (signal.aborted) return
       const { picked, notice } = pickInterviewQuestions(allQuestions, session, 5)
       setQuestionFilterNotice(notice || '')
       if (notice) {
@@ -522,15 +530,18 @@ export default function InterviewRoom() {
         setQuestions([])
       }
     } catch (err) {
+      if (signal.aborted) return
       setQuestions([])
       showToast(getErrorMessage(err, '加载面试题目失败，已使用默认题库'), 'error')
     } finally {
-      setQuestionsLoading(false)
+      if (!signal.aborted) setQuestionsLoading(false)
     }
-  }, [sessionId])
+  }, [navigate, sessionId])
 
   useEffect(() => {
-    loadQuestions()
+    const controller = new AbortController()
+    loadQuestions(controller.signal)
+    return () => controller.abort()
   }, [loadQuestions])
 
   useEffect(() => {

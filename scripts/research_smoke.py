@@ -2441,6 +2441,9 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
         hr_session = request(api_port, base + "/interview/sessions", {
             "type": "interview", "rounds": [{"name": "HR 面", "type": "hr", "question_count": 1}],
         }, practice["access_token"])
+        structured_session = request(api_port, base + "/interview/sessions", {
+            "type": "interview", "metadata": {"mode": "structured"},
+        }, practice["access_token"])
         legacy_english = request(api_port, base + "/interview/sessions", {
             "type": "interview", "metadata": {"lang": "en-US", "question_ids": ["removed-question"]},
         }, practice["access_token"])
@@ -2451,6 +2454,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                 "practice_account": practice,
                 "practice_question": {"id": personal["id"], "title": personal["title"]},
                 "legacy_english_id": legacy_english["id"],
+                "structured_id": structured_session["id"],
                 "hr_session": {"id": hr_session["id"], "title": hr_session["rounds"][0]["questions"][0]["title"]},
             }, ensure_ascii=False),
             text=True, check=True,
