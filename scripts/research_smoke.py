@@ -2444,6 +2444,16 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
         structured_session = request(api_port, base + "/interview/sessions", {
             "type": "interview", "metadata": {"mode": "structured"},
         }, practice["access_token"])
+        other_structured = request(api_port, base + "/interview/sessions", {
+            "type": "interview", "metadata": {"mode": "structured", "structured": {"kind": "soe"}},
+        }, practice["access_token"])
+        legacy_oneway = request(api_port, base + "/interview/sessions", {
+            "type": "interview", "metadata": {"interview_mode": "one_way", "one_way_formal_started": True},
+            "rounds": [{"name": "正式面试", "question_count": 2}],
+        }, practice["access_token"])
+        request(api_port, base + f"/interview/sessions/{legacy_oneway['id']}/score-answer", {
+            "round_index": 0, "question_index": 0, "answer_text": "我整理了需求，安排团队复核，并按时完成项目。",
+        }, practice["access_token"])
         legacy_english = request(api_port, base + "/interview/sessions", {
             "type": "interview", "metadata": {"lang": "en-US", "question_ids": ["removed-question"]},
         }, practice["access_token"])
@@ -2455,6 +2465,8 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                 "practice_question": {"id": personal["id"], "title": personal["title"]},
                 "legacy_english_id": legacy_english["id"],
                 "structured_id": structured_session["id"],
+                "other_structured_id": other_structured["id"],
+                "legacy_oneway": {"id": legacy_oneway["id"], "title": legacy_oneway["rounds"][0]["questions"][1]["title"]},
                 "hr_session": {"id": hr_session["id"], "title": hr_session["rounds"][0]["questions"][0]["title"]},
             }, ensure_ascii=False),
             text=True, check=True,

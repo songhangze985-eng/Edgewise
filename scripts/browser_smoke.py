@@ -29,6 +29,10 @@ class Proxy(BaseHTTPRequestHandler):
         pass
 
     def proxy(self):
+        if self.path == self.server.fail_next_session:
+            self.server.fail_next_session = None
+            self.send_error(503)
+            return
         if self.path == "/api/v1/questions" and self.server.catalog_status is not None:
             self.server.catalog_requests += 1
             self.send_response(self.server.catalog_status)
@@ -72,6 +76,7 @@ class BrowserProxyServer(ThreadingHTTPServer):
     catalog_status = None
     catalog_requests = 0
     delayed_session = None
+    fail_next_session = None
 
 
 proxy = BrowserProxyServer(("127.0.0.1", 0), Proxy)
@@ -298,8 +303,8 @@ async def exercise(websocket_url):
         }}).then(r => r.json())""")
         assert saved["metadata"]["question_ids"] == [question["id"]], saved["metadata"]["question_ids"]
 
-        async def open_room_in_document(room_id):
-            path = json.dumps(f"/interview/room/{room_id}")
+        async def open_room_in_document(room_id, mode="room"):
+            path = json.dumps(f"/interview/{mode}/{room_id}")
             await evaluate(f"""history.pushState(history.state, '', {path});
                 dispatchEvent(new PopStateEvent('popstate', {{state: history.state}}))""")
 
@@ -316,26 +321,61 @@ async def exercise(websocket_url):
         assert await evaluate("document.querySelector('textarea').value") == ""
 
         structured_id = config["structured_id"]
-        proxy.delayed_session = f"/api/v1/interview/sessions/{structured_id}"
-        proxy.session_read = threading.Event()
-        proxy.release_session = threading.Event()
-        try:
-            await open_room_in_document(structured_id)
-            assert await asyncio.to_thread(proxy.session_read.wait, 5), "Structured session was not requested"
-            await evaluate("history.back()")
-            await start_question(question["title"])
-        finally:
-            proxy.release_session.set()
-            proxy.delayed_session = None
-        for _ in range(100):
-            if await evaluate(f"""performance.getEntriesByName(location.origin +
-                    '/api/v1/interview/sessions/{structured_id}').length > 0"""):
+        async def check_late_room_redirect(target_id, mode, expected_id):
+            path = f"/api/v1/interview/sessions/{target_id}"
+            timing = f"performance.getEntriesByName(location.origin + {json.dumps(path)}).length"
+            previous_reads = await evaluate(timing)
+            proxy.delayed_session = path
+            proxy.session_read = threading.Event()
+            proxy.release_session = threading.Event()
+            try:
+                await open_room_in_document(target_id, mode)
+                assert await asyncio.to_thread(proxy.session_read.wait, 5), path
+                await evaluate("history.back()")
+                await start_question(question["title"])
+            finally:
+                proxy.release_session.set()
+                proxy.delayed_session = None
+            for _ in range(100):
+                if await evaluate(timing) > previous_reads:
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                raise RuntimeError(f"Delayed request did not finish: {path}")
+            await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+            assert await evaluate("location.pathname") == f"/interview/room/{expected_id}"
+
+        await check_late_room_redirect(structured_id, "room", session_id)
+        for mode in ("structured", "oneway"):
+            await check_late_room_redirect(hr["id"], mode, session_id)
+
+        await open_room_in_document(structured_id, "structured")
+        await click_button("进入考场")
+        await evaluate("document.querySelector('textarea').focus()")
+        await call("Input.insertText", {"text": "结构化面试第一场草稿"})
+        assert await evaluate("document.querySelector('textarea').value") == "结构化面试第一场草稿"
+        second = config["other_structured_id"]
+        proxy.fail_next_session = f"/api/v1/interview/sessions/{second}"
+        await open_room_in_document(second, "structured")
+        await click_button("重试")
+        await click_button("进入考场")
+        assert await evaluate("document.querySelector('textarea').value") == ""
+
+        oneway = config["legacy_oneway"]
+        proxy.fail_next_session = f"/api/v1/interview/sessions/{oneway['id']}"
+        await open_room_in_document(oneway["id"], "oneway")
+        await click_button("重试")
+        for _ in range(50):
+            text = await evaluate("document.body.innerText")
+            if oneway["title"] in text and "正式题 2 /" in text:
                 break
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.1)
         else:
-            raise RuntimeError("Delayed response did not reach the browser")
-        await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
-        assert await evaluate("location.pathname") == f"/interview/room/{session_id}"
+            raise RuntimeError("One-way room did not restore the saved formal question")
+
+        await open_room_in_document(hr["id"], "oneway")
+        await start_question(hr["title"])
+        assert await evaluate("location.pathname") == f"/interview/room/{hr['id']}"
 
         try:
             for catalog_status in (200, 503):

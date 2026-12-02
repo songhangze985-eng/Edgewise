@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import useSessionStore from '../../stores/sessionStore'
 import {
   getSession,
@@ -125,12 +125,7 @@ function isHighPressureDifficulty(sessionMeta) {
   )
 }
 
-export default function InterviewRoom() {
-  const { id: sessionId } = useParams()
-  return <InterviewSession key={sessionId} sessionId={sessionId} />
-}
-
-function InterviewSession({ sessionId }) {
+export default function InterviewRoom({ sessionId }) {
   const navigate = useNavigate()
   const completePractice = useSessionStore((s) => s.completePractice)
   const token = useAuthStore((s) => s.accessToken)

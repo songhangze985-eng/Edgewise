@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import PageBar from '../../components/ui/PageBar'
 import {
   getSession,
@@ -19,6 +19,7 @@ import { trackResearchEvent } from '../../research/track'
 import { computeWeightedRoundScore } from '../../utils/interviewRounds'
 import { aggregateSessionScore } from '../../utils/ruleScoring'
 import { computeDeliveryMetrics } from './speechMetrics'
+import { useSpecializedRoomSession } from './useSpecializedRoomSession'
 import styles from './StructuredRoom.module.css'
 
 function isStructuredSession(session) {
@@ -39,15 +40,12 @@ function firstUnansweredIndex(questions) {
   return questions.findIndex((q) => !String(q.answer || '').trim())
 }
 
-export default function StructuredRoom() {
-  const { id: sessionId } = useParams()
+export default function StructuredRoom({ sessionId }) {
   const navigate = useNavigate()
   const completePractice = useSessionStore((s) => s.completePractice)
   const token = useAuthStore((s) => s.accessToken)
 
   const [session, setSession] = useState(null)
-  const [loading, setLoading] = useState(true)
-  const [loadError, setLoadError] = useState('')
   const [qIndex, setQIndex] = useState(0)
   const [answerText, setAnswerText] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -110,36 +108,19 @@ export default function StructuredRoom() {
     },
   })
 
-  const loadSession = useCallback(async () => {
-    if (!sessionId) return
-    setLoading(true)
-    setLoadError('')
-    try {
-      const data = await getSession(sessionId, { skipErrorToast: true })
-      if (!isStructuredSession(data)) {
-        navigate(`/interview/room/${sessionId}`, { replace: true })
-        return
-      }
-      setSession(data)
-      const flat = flattenQuestions(data)
-      const next = firstUnansweredIndex(flat)
-      setQIndex(next >= 0 ? next : 0)
-      const mins = Number(data.metadata?.structured?.total_minutes) || 20
-      setSessionRemaining(mins * 60)
-      if (data.metadata?.structured?.kind === 'soe') {
-        const pq = Number(data.metadata.structured.per_question_minutes) || 4
-        setQuestionRemaining(pq * 60)
-      }
-    } catch (err) {
-      setLoadError(getErrorMessage(err, '加载会话失败'))
-    } finally {
-      setLoading(false)
+  const restoreSession = useCallback((data) => {
+    setSession(data)
+    const flat = flattenQuestions(data)
+    const next = firstUnansweredIndex(flat)
+    setQIndex(next >= 0 ? next : 0)
+    const mins = Number(data.metadata?.structured?.total_minutes) || 20
+    setSessionRemaining(mins * 60)
+    if (data.metadata?.structured?.kind === 'soe') {
+      const pq = Number(data.metadata.structured.per_question_minutes) || 4
+      setQuestionRemaining(pq * 60)
     }
-  }, [navigate, sessionId])
-
-  useEffect(() => {
-    loadSession()
-  }, [loadSession])
+  }, [])
+  const { loading, loadError, retry } = useSpecializedRoomSession(sessionId, isStructuredSession, restoreSession)
 
   useEffect(() => {
     const tick = setInterval(() => setElapsed((s) => s + 1), 1000)
@@ -366,7 +347,7 @@ export default function StructuredRoom() {
     return (
       <div className={styles.error}>
         {loadError}
-        <button type="button" onClick={loadSession}>
+        <button type="button" onClick={retry}>
           重试
         </button>
       </div>

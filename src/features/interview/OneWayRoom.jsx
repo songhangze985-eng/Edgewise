@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import PageBar from '../../components/ui/PageBar'
 import {
   getSession,
@@ -28,6 +28,7 @@ import {
   computeWeightedRoundScore,
 } from '../../utils/interviewRounds'
 import { aggregateSessionScore } from '../../utils/ruleScoring'
+import { useSpecializedRoomSession } from './useSpecializedRoomSession'
 import styles from './OneWayRoom.module.css'
 
 const PRACTICE_QUESTION =
@@ -70,15 +71,12 @@ function transcriptFromSession(sessionSnap) {
   return lines
 }
 
-export default function OneWayRoom() {
-  const { id: sessionId } = useParams()
+export default function OneWayRoom({ sessionId }) {
   const navigate = useNavigate()
   const completePractice = useSessionStore((s) => s.completePractice)
   const token = useAuthStore((s) => s.accessToken)
 
   const [session, setSession] = useState(null)
-  const [loadError, setLoadError] = useState('')
-  const [loading, setLoading] = useState(true)
 
   const [formalStarted, setFormalStarted] = useState(false)
   const [phase, setPhase] = useState('idle')
@@ -198,40 +196,23 @@ export default function OneWayRoom() {
     },
   })
 
-  const loadSession = useCallback(async () => {
-    if (!sessionId) return
-    setLoading(true)
-    setLoadError('')
-    try {
-      const data = await getSession(sessionId, { skipErrorToast: true })
-      if (!isOneWaySession(data)) {
-        navigate(`/interview/room/${sessionId}`, { replace: true })
-        return
-      }
-      setSession(data)
-      const started = Boolean(data.metadata?.one_way_formal_started)
-      setFormalStarted(started)
-      setIsPractice(!started)
-      const flat = flattenQuestions(data)
-      const nextIdx = firstUnansweredIndex(flat)
-      setFormalQIndex(nextIdx >= 0 ? nextIdx : flat.length)
-      if (started && nextIdx < 0 && flat.length) {
-        setPhase('complete')
-      } else if (started) {
-        setPhase('question')
-      } else {
-        setPhase('practice')
-      }
-    } catch (err) {
-      setLoadError(getErrorMessage(err, '加载会话失败'))
-    } finally {
-      setLoading(false)
+  const restoreSession = useCallback((data) => {
+    setSession(data)
+    const started = Boolean(data.metadata?.one_way_formal_started)
+    setFormalStarted(started)
+    setIsPractice(!started)
+    const flat = flattenQuestions(data)
+    const nextIdx = firstUnansweredIndex(flat)
+    setFormalQIndex(nextIdx >= 0 ? nextIdx : flat.length)
+    if (started && nextIdx < 0 && flat.length) {
+      setPhase('complete')
+    } else if (started) {
+      setPhase('question')
+    } else {
+      setPhase('practice')
     }
-  }, [navigate, sessionId])
-
-  useEffect(() => {
-    loadSession()
-  }, [loadSession])
+  }, [])
+  const { loading, loadError, retry } = useSpecializedRoomSession(sessionId, isOneWaySession, restoreSession)
 
   useEffect(() => {
     const tick = setInterval(() => setElapsed((s) => s + 1), 1000)
@@ -521,7 +502,7 @@ export default function OneWayRoom() {
       <div className={styles.error}>
         {loadError}
         <div>
-          <button type="button" className={styles['btn-secondary']} onClick={loadSession}>
+          <button type="button" className={styles['btn-secondary']} onClick={retry}>
             重试
           </button>
         </div>

@@ -1,5 +1,5 @@
 import { Fragment, lazy, Suspense, useEffect } from 'react'
-import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
+import { Routes, Route, Navigate, useLocation, useParams } from 'react-router-dom'
 import Layout from './components/Layout/Layout'
 import Login from './features/auth/Login'
 import LGDLobby from './features/lgd/LGDLobby'
@@ -62,6 +62,15 @@ const LoadingFallback = (
     Loading...
   </div>
 )
+
+function InterviewRoomRoute({ room: Room }) {
+  const { id } = useParams()
+  return (
+    <Suspense fallback={LoadingFallback}>
+      <Room key={id} sessionId={id} />
+    </Suspense>
+  )
+}
 
 function ProtectedRoute({ children }) {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
@@ -194,30 +203,9 @@ export default function App() {
               </Suspense>
             }
           />
-          <Route
-            path="/interview/structured/:id"
-            element={
-              <Suspense fallback={LoadingFallback}>
-                <StructuredRoom />
-              </Suspense>
-            }
-          />
-          <Route
-            path="/interview/room/:id"
-            element={
-              <Suspense fallback={LoadingFallback}>
-                <InterviewRoom />
-              </Suspense>
-            }
-          />
-          <Route
-            path="/interview/oneway/:id"
-            element={
-              <Suspense fallback={LoadingFallback}>
-                <OneWayRoom />
-              </Suspense>
-            }
-          />
+          <Route path="/interview/structured/:id" element={<InterviewRoomRoute room={StructuredRoom} />} />
+          <Route path="/interview/room/:id" element={<InterviewRoomRoute room={InterviewRoom} />} />
+          <Route path="/interview/oneway/:id" element={<InterviewRoomRoute room={OneWayRoom} />} />
           <Route path="/questions" element={<QuestionBank />} />
           <Route
             path="/questions/:id"
