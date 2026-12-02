@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import re
 
+from app.data.question_difficulty import DIFFICULTY_LABELS
+
 QUESTION_START = re.compile(
     r"^\s*(?:"
     r"(?:(?:Q|q)\s*\d+\s*[:：.\-]?\s*)"
@@ -18,9 +20,9 @@ STAR_LINES = {
 }
 
 KNOWN_CATEGORIES = {"行为题", "逻辑题", "案例分析", "专业知识", "压力题", "创意题", "自定义"}
-KNOWN_DIFFICULTIES = {"简单", "中等", "困难"}
+KNOWN_DIFFICULTIES = set(DIFFICULTY_LABELS.values())
 DEFAULT_CATEGORY = "自定义"
-DEFAULT_DIFFICULTY = "中等"
+DEFAULT_DIFFICULTY = DIFFICULTY_LABELS["medium"]
 MIN_TITLE_LEN = 4
 
 

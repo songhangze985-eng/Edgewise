@@ -65,7 +65,8 @@ RANK_LC = re.compile(
 SECTION_ALG = re.compile(r"^[一二三四五六七八九十]+、\s*(.+)$", re.M)
 MODULE_BAGU = re.compile(r"^模块[一二三四五六七八九十\d]+：\s*(.+)$", re.M)
 Q_START = re.compile(r"^Q(\d+)\.\s*(.+)$", re.M)
-DIFFICULTY = {"简单", "中等", "困难"}
+DIFFICULTY_LABELS = json.loads((OUT_PATH.parent / "question_difficulty.json").read_text(encoding="utf-8"))
+DIFFICULTY_PATTERN = re.compile("|".join(re.escape(label) for label in DIFFICULTY_LABELS.values()))
 
 
 def read_pdf_text(path: Path) -> str:
@@ -118,10 +119,10 @@ def parse_alg_top30(text: str) -> list[dict]:
         chunk_end = matches[i + 1].start() if i + 1 < len(matches) else len(block)
         body = block[m.end() : chunk_end]
         chunk = clean_ws(f"{title_start} {body}")
-        diff = "中等"
-        diff_m = re.search(r"(简单|中等|困难)", chunk)
+        diff = DIFFICULTY_LABELS["medium"]
+        diff_m = DIFFICULTY_PATTERN.search(chunk)
         if diff_m:
-            diff = diff_m.group(1)
+            diff = diff_m.group(0)
             title_part = chunk[: diff_m.start()].strip()
             reference = chunk[diff_m.start() :].strip()
         else:
@@ -176,7 +177,7 @@ def parse_alg_templates(text: str) -> list[dict]:
                 "lang": "zh-CN",
                 "title": truncate(f"手撕模板：{heading}", 280),
                 "category": "编程题",
-                "difficulty": "中等",
+                "difficulty": DIFFICULTY_LABELS["medium"],
                 "type": "coding",
                 "coding_language": "python",
                 "entry_point": "solution",
@@ -217,7 +218,7 @@ def parse_alg_leetcode150_topics(text: str) -> list[dict]:
                 "lang": "zh-CN",
                 "title": truncate(title, 280),
                 "category": "专业知识",
-                "difficulty": "中等",
+                "difficulty": DIFFICULTY_LABELS["medium"],
                 "type": "professional",
                 "ideal": truncate(f"代表题目：{reps}\n\n通法：{method}", 4800),
                 "tags": ["LeetCode150", topic.strip()],
@@ -238,7 +239,7 @@ def parse_alg_acm(text: str) -> list[dict]:
             "lang": "zh-CN",
             "title": "ACM 模式：大厂笔试输入输出与 C++/Python 模板要点",
             "category": "编程题",
-            "difficulty": "中等",
+            "difficulty": DIFFICULTY_LABELS["medium"],
             "type": "professional",
             "ideal": truncate(block, 4800),
             "tags": ["KamaCoder", "ACM", "笔试"],
@@ -307,12 +308,12 @@ def infer_category(module: str, title: str) -> str:
 
 def infer_difficulty(title: str, body: str) -> str:
     if "开放" in title or "设计" in title or "手撕" in title:
-        return "困难"
+        return DIFFICULTY_LABELS["hard"]
     if len(body) > 1200:
-        return "困难"
+        return DIFFICULTY_LABELS["hard"]
     if len(body) < 400:
-        return "简单"
-    return "中等"
+        return DIFFICULTY_LABELS["easy"]
+    return DIFFICULTY_LABELS["medium"]
 
 
 def _is_coding_question(title: str, body: str) -> bool:
@@ -354,7 +355,7 @@ def parse_bagu_tables(text: str) -> list[dict]:
                 "lang": "zh-CN",
                 "title": title,
                 "category": "专业知识",
-                "difficulty": "困难",
+                "difficulty": DIFFICULTY_LABELS["hard"],
                 "type": "professional",
                 "ideal": _extract_table_row(text, title.split("（")[0][:8]),
                 "tags": ["八股文", "JVM", mod],
@@ -374,7 +375,7 @@ def parse_bagu_tables(text: str) -> list[dict]:
                 "lang": "zh-CN",
                 "title": title,
                 "category": "专业知识",
-                "difficulty": "困难",
+                "difficulty": DIFFICULTY_LABELS["hard"],
                 "type": "professional",
                 "ideal": _extract_table_row(text, title[:12]),
                 "tags": ["八股文", "Redis", mod],
@@ -391,7 +392,7 @@ def parse_bagu_tables(text: str) -> list[dict]:
                 "lang": "zh-CN",
                 "title": "如何设计一个百万 QPS 秒杀系统？",
                 "category": "案例分析",
-                "difficulty": "困难",
+                "difficulty": DIFFICULTY_LABELS["hard"],
                 "type": "professional",
                 "ideal": truncate(body, 4800),
                 "tags": ["八股文", "系统设计", "高并发"],
@@ -424,7 +425,7 @@ def parse_ai_tables(text: str) -> list[dict]:
                 "lang": "zh-CN",
                 "title": title,
                 "category": "专业知识",
-                "difficulty": "困难",
+                "difficulty": DIFFICULTY_LABELS["hard"],
                 "type": "professional",
                 "ideal": _extract_table_row(text, needle),
                 "tags": ["AI大模型", "后训练", "推理"],

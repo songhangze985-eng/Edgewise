@@ -5,10 +5,9 @@ import { createSession } from '../../api/interview'
 import { createCodingSession } from '../../api/coding'
 import { getErrorMessage } from '../../api/client'
 import { showToast } from '../../stores/toastStore'
+import { questionDifficultyCode } from '../../utils/questionDifficulty'
 import PageBar from '../../components/ui/PageBar'
 import styles from './QuestionDetail.module.css'
-
-const diffColorMap = { '简单': 'easy', '中等': 'medium', '困难': 'hard' }
 
 export default function QuestionDetail() {
   const { id } = useParams()
@@ -72,7 +71,7 @@ export default function QuestionDetail() {
         type: 'interview',
         topic: `题库单题 · ${question.title.slice(0, 24)}`,
         position: '题库练习',
-        difficulty: { 简单: 'easy', 中等: 'medium', 困难: 'hard' }[question.difficulty] || 'medium',
+        difficulty: questionDifficultyCode(question.difficulty) || 'medium',
         metadata: {
           interview_type: 'structured',
           question_ids: [question.id],

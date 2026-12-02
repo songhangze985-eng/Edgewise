@@ -36,6 +36,7 @@ import {
   INTERVIEW_LANG_ZH,
   normalizeInterviewLang,
 } from '../../utils/interviewLang'
+import { questionDifficultyCode } from '../../utils/questionDifficulty'
 import PageBar from '../../components/ui/PageBar'
 import styles from './InterviewLobby.module.css'
 
@@ -81,12 +82,6 @@ const positions = [
   '产品经理', '软件工程师', '数据分析师', '市场营销',
   '战略咨询', '投资银行', '人力资源', '运营管理',
 ]
-
-const DIFFICULTY_MAP = {
-  简单: 'easy',
-  中等: 'medium',
-  困难: 'hard',
-}
 
 const STEPS = ['面试类型', '难度与岗位', '面试轮数', '确认开始']
 
@@ -263,14 +258,14 @@ export default function InterviewLobby() {
       .then((ctx) => {
         setExperimentCtx(ctx)
         if (ctx?.continuity_prefill?.difficulty) {
-          const mapped = DIFFICULTY_MAP[ctx.continuity_prefill.difficulty] || ctx.continuity_prefill.difficulty
+          const mapped = questionDifficultyCode(ctx.continuity_prefill.difficulty) || ctx.continuity_prefill.difficulty
           if (mapped) setDifficulty(mapped)
         }
         if (ctx?.continuity_prefill?.position) {
           setPosition(ctx.continuity_prefill.position)
         }
         if (ctx?.experiment_arm && !ctx?.experiment_practice_completed && ctx?.assigned_difficulty) {
-          const mapped = DIFFICULTY_MAP[ctx.assigned_difficulty] || ctx.assigned_difficulty
+          const mapped = questionDifficultyCode(ctx.assigned_difficulty) || ctx.assigned_difficulty
           if (mapped) setDifficulty(mapped)
         }
         if (continuityPrompt && ctx?.task_continuity === 'linked') {

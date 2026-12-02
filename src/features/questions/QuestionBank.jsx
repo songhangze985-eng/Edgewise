@@ -4,16 +4,15 @@ import { listQuestions, uploadQuestionsFile } from '../../api/questions'
 import useResumeStore from '../../stores/resumeStore'
 import { getErrorMessage } from '../../api/client'
 import { showToast } from '../../stores/toastStore'
+import { QUESTION_DIFFICULTY_LABELS, questionDifficultyCode } from '../../utils/questionDifficulty'
 import PageBar from '../../components/ui/PageBar'
 import styles from './QuestionBank.module.css'
 import searchIcon from '../../assets/icons/search.svg'
 
 const CATEGORIES = ['全部', '通用题', '结构化', '编程题', '行为题', '逻辑题', '案例分析', '专业知识', '压力题', '创意题', '自定义']
 const GENERAL_TABS = ['通用题库', '我的专属题']
-const DIFFICULTIES = ['全部', '简单', '中等', '困难']
+const DIFFICULTIES = ['全部', ...Object.values(QUESTION_DIFFICULTY_LABELS)]
 const COLLECT_KEY = 'edgewise-question-collections'
-
-const diffColorMap = { '简单': 'easy', '中等': 'medium', '困难': 'hard' }
 
 const ACCEPTED_EXT = ['.pdf', '.docx', '.txt', '.md']
 const MAX_FILE_SIZE = 10 * 1024 * 1024
@@ -280,7 +279,7 @@ export default function QuestionBank() {
           >
             <div className={styles['card-top']}>
               <span className={styles['card-id']}>[{q.id}]</span>
-              <span className={`${styles.badge} ${styles[`diff-${diffColorMap[q.difficulty]}`]}`}>
+              <span className={`${styles.badge} ${styles[`diff-${questionDifficultyCode(q.difficulty)}`]}`}>
                 {q.difficulty}
               </span>
             </div>

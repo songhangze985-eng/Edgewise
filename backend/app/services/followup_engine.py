@@ -10,6 +10,7 @@ from typing import Any
 
 import yaml
 
+from app.data.question_difficulty import DIFFICULTY_LABELS
 from app.services.logic_scorer import score_logic_answer
 from app.services.revision_feedback import (  # noqa: F401 — re-export for services
     GAP_LABELS,
@@ -222,7 +223,7 @@ def effective_max_layers(
     if raw in (3, "3"):
         return 3
     diff = (difficulty or "").lower()
-    if diff in ("hard", "困难", "高压"):
+    if diff in ("hard", DIFFICULTY_LABELS["hard"], "高压"):
         return 3
     return 1
 

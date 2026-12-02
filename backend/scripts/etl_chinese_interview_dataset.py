@@ -27,6 +27,8 @@ DATASET_PATH = ROOT / "面试数据集" / "Chinese_interview_large.json"
 OUT_PY_PATH = ROOT / "backend" / "app" / "data" / "dataset_import_seed.py"
 OUT_JSON_PATH = ROOT / "backend" / "app" / "data" / "dataset_questions_seed.json"
 
+DIFFICULTY_LABELS = json.loads((OUT_JSON_PATH.parent / "question_difficulty.json").read_text(encoding="utf-8"))
+
 CATEGORY_RULES: list[dict[str, Any]] = [
     {
         "category": "后端与架构",
@@ -109,10 +111,10 @@ def _clean_title(raw_q: str) -> str:
 def _infer_difficulty(title: str, answer: str) -> str:
     length = len(answer)
     if any(k in title for k in ("分布式", "高并发", "底层原理", "架构设计", "死锁", "A/B测试", "过拟合")):
-        return "困难"
+        return DIFFICULTY_LABELS["hard"]
     if length > 260:
-        return "中等"
-    return "简单"
+        return DIFFICULTY_LABELS["medium"]
+    return DIFFICULTY_LABELS["easy"]
 
 
 def _iter_dataset_objects(path: Path, max_lines: int = 250000):

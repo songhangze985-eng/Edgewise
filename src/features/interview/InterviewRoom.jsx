@@ -50,6 +50,7 @@ import {
   normalizeInterviewLang,
   shouldWarnEnglishStt,
 } from '../../utils/interviewLang'
+import { QUESTION_DIFFICULTY_LABELS } from '../../utils/questionDifficulty'
 import styles from './InterviewRoom.module.css'
 
 const mockQuestions = [
@@ -75,12 +76,6 @@ const englishMockMessages = [
     text: 'Hello, welcome to today’s interview. Take a moment to relax — let me know when you’re ready to begin.',
   },
 ]
-
-const DIFFICULTY_MAP = {
-  easy: '简单',
-  medium: '中等',
-  hard: '困难',
-}
 
 const HARD_ANSWER_SECONDS = 120
 /** 高压模式 120s 作答计时是否在 TTS 朗读结束后才开始 */
@@ -125,8 +120,7 @@ function isHighPressureDifficulty(sessionMeta) {
   const normalized = String(raw).toLowerCase()
   return (
     normalized === 'hard'
-    || raw === '困难'
-    || raw === '高压'
+    || normalized === QUESTION_DIFFICULTY_LABELS.hard
     || normalized === '高压'
   )
 }

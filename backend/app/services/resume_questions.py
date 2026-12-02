@@ -10,6 +10,7 @@ from redis.asyncio import Redis
 
 from app.core.redis_client import get_json, load_question_catalog
 from app.core.resume_question_store import active_resume_questions, replace_resume_questions
+from app.data.question_difficulty import DIFFICULTY_LABELS
 from app.models.schemas import ResumeParsedData
 from app.services.question_record import build_question_record, can_read_question
 from app.services.resume_access import load_owned_resume
@@ -132,7 +133,7 @@ async def regenerate_user_resume_questions(
                 "id": question_id,
                 "title": payload["title"],
                 "category": "通用题",
-                "difficulty": "中等",
+                "difficulty": DIFFICULTY_LABELS["medium"],
                 "type": "resume_specific",
                 "user_id": user_id,
                 "source_project": payload["source_project"],

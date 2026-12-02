@@ -8,6 +8,7 @@ from typing import Any
 
 from redis.asyncio import Redis
 
+from app.data.question_difficulty import DIFFICULTY_LABELS
 from app.services.resume_questions import visible_question_catalog
 from app.services.hr_questions import hr_question_session_item, pick_hr_questions
 from app.data.interview_rounds import (
@@ -24,12 +25,6 @@ INTERVIEW_TYPE_CATEGORIES: dict[str, list[str]] = {
     "semi": ["行为题", "压力题", "案例分析"],
     "behavioral": ["行为题"],
     "pressure": ["压力题"],
-}
-
-DIFFICULTY_TO_LABEL: dict[str, str] = {
-    "easy": "简单",
-    "medium": "中等",
-    "hard": "困难",
 }
 
 ROLE_SPECIFIC_TERMS = (
@@ -50,7 +45,7 @@ ROLE_SPECIFIC_TERMS = (
 def _difficulty_label(difficulty: str | None) -> str | None:
     if not difficulty:
         return None
-    return DIFFICULTY_TO_LABEL.get(difficulty, difficulty)
+    return DIFFICULTY_LABELS.get(difficulty, difficulty)
 
 
 def _is_general_position(position: str | None) -> bool:

@@ -10,6 +10,7 @@ from app.core.document_updates import update_cached_document
 from app.core.mongo_client import mongo_store
 from app.core.redis_client import get_durable_json, get_json, refresh_json_cache
 from app.core.storage_keys import EXPERIENCE_KEY_PREFIX
+from app.data.question_difficulty import DIFFICULTY_LABELS
 from app.research.events import append_research_event
 from app.services.experience_sanitize import strip_private_contact, validate_experience_payload
 
@@ -204,7 +205,7 @@ def build_experience_practice_rounds(prompts: list[str]) -> list[dict[str, Any]]
                 "title": title,
                 "type": "general",
                 "category": "面经",
-                "difficulty": "中等",
+                "difficulty": DIFFICULTY_LABELS["medium"],
             }
         )
     if not questions:

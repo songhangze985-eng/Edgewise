@@ -10,6 +10,7 @@ from redis.asyncio import Redis
 
 from app.core.redis_client import load_question_catalog
 from app.data.coding_seed import CODING_FOLLOWUP_TEMPLATES, SEED_CODING_QUESTIONS
+from app.data.question_difficulty import DIFFICULTY_LABELS
 from app.models.schemas import (
     CodingAttemptRecord,
     CodingExplainUpdate,
@@ -29,7 +30,7 @@ def _question_to_round_item(q: dict) -> dict:
         "id": q["id"],
         "title": q["title"],
         "category": q.get("category") or "编程题",
-        "difficulty": q.get("difficulty") or "中等",
+        "difficulty": q.get("difficulty") or DIFFICULTY_LABELS["medium"],
         "type": "coding",
         "coding_language": q.get("coding_language") or "javascript",
         "entry_point": q.get("entry_point") or "solution",

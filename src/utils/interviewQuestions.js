@@ -1,14 +1,10 @@
+import { QUESTION_DIFFICULTY_LABELS as DIFFICULTY_MAP } from './questionDifficulty.js'
+
 const INTERVIEW_TYPE_CATEGORIES = {
   structured: ['行为题', '专业知识', '逻辑题'],
   semi: ['行为题', '压力题', '案例分析'],
   behavioral: ['行为题'],
   pressure: ['压力题'],
-}
-
-const DIFFICULTY_MAP = {
-  easy: '简单',
-  medium: '中等',
-  hard: '困难',
 }
 
 function normalizePosition(position) {

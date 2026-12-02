@@ -27,6 +27,7 @@ import {
 import { getErrorMessage } from '../../api/client'
 import { showToast } from '../../stores/toastStore'
 import { Link } from 'react-router-dom'
+import { questionDifficultyCode } from '../../utils/questionDifficulty'
 import PageBar from '../../components/ui/PageBar'
 import styles from './Management.module.css'
 
@@ -85,7 +86,6 @@ const sessionTypeStats = [
 const TABS = ['总览', '用户管理', '练习数据', '题库管理', '面经审核', '创作者内容', '机构管理', '系统设置']
 
 const tierColorMap = { Free: '', Plus: 'blue', Pro: 'purple', Unlimited: 'red' }
-const diffColorMap = { '简单': 'easy', '中等': 'medium', '困难': 'hard' }
 const logLevelMap = { info: 'log-info', warn: 'log-warn', error: 'log-error' }
 
 export default function Management() {
@@ -665,7 +665,7 @@ export default function Management() {
                     <td className={styles['cell-id']} data-label="ID">{q.id}</td>
                     <td className={styles['cell-topic']} data-label="题目">{q.title}</td>
                     <td data-label="分类"><span className={styles['cat-tag']}>{q.category}</span></td>
-                    <td data-label="难度"><span className={`${styles['diff-tag']} ${styles[`diff-${diffColorMap[q.difficulty]}`]}`}>{q.difficulty}</span></td>
+                    <td data-label="难度"><span className={`${styles['diff-tag']} ${styles[`diff-${questionDifficultyCode(q.difficulty)}`]}`}>{q.difficulty}</span></td>
                     <td className={styles['cell-num']} data-label="使用次数">{q.usageCount}</td>
                     <td className={styles['cell-num']} data-label="平均分">{q.avgScore}</td>
                     <td data-label="状态"><span className={`${styles['status-dot']} ${styles.active}`} />启用</td>
