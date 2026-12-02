@@ -8,7 +8,7 @@ from document_update_fixture import overlap_document_writes
 from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.models.schemas import InterviewSessionComplete
 from app.models.session_records import SESSION_FIRST_VALID_ANSWER
-from app.services import case_service, interview_completion, revision_service, session_research_delivery, session_service
+from app.services import case_service, interview_answers, interview_completion, revision_service, session_research_delivery, session_service
 
 
 class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
@@ -66,7 +66,7 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_negotiation_turn_uses_the_committed_state_after_conflict(self):
         def turn(message):
-            return session_service.post_negotiation_turn(
+            return interview_answers.post_negotiation_turn(
                 self.redis, "rounds", self.user, round_index=1, message=message,
             )
 
@@ -83,12 +83,12 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_reverse_qa_and_negotiation_both_survive(self):
         def reverse():
-            return session_service.submit_reverse_qa(
+            return interview_answers.submit_reverse_qa(
                 self.redis, "rounds", self.user, round_index=1, questions=[],
             )
 
         def negotiate():
-            return session_service.post_negotiation_turn(
+            return interview_answers.post_negotiation_turn(
                 self.redis, "rounds", self.user, round_index=1, message="我想了解总包结构。",
             )
 
@@ -109,7 +109,7 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
             )
 
         async def write_evidence():
-            await session_service.post_negotiation_turn(
+            await interview_answers.post_negotiation_turn(
                 self.redis, "rounds", self.user, round_index=1, message="我想了解总包结构。",
             )
             await session_service.patch_interview_session_metadata(
@@ -183,7 +183,7 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
         )
 
         def score(index):
-            return session_service.score_interview_answer(
+            return interview_answers.score_interview_answer(
                 self.redis, "rounds", self.user, round_index=0, question_index=index,
                 answer_text=answers[index],
             )
@@ -206,7 +206,7 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
         await mongo_store.upsert_by_cache_key(self.key, self.record)
 
         with patch.object(session_research_delivery, "deliver_research_event", return_value={"status": "accepted"}):
-            await session_service.score_interview_answer(
+            await interview_answers.score_interview_answer(
                 self.redis, "rounds", self.user, round_index=0, question_index=0,
                 answer_text="", declined_personal=True,
             )
@@ -238,7 +238,7 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
             patch.object(session_research_delivery, "deliver_research_event", new_callable=AsyncMock) as emit,
         ):
             with self.assertRaisesRegex(OSError, "write interrupted"):
-                await session_service.score_interview_answer(
+                await interview_answers.score_interview_answer(
                     self.redis, "rounds", self.user, round_index=0, question_index=0,
                     answer_text="短", stt_failed=True,
                 )

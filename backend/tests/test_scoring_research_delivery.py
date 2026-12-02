@@ -9,7 +9,7 @@ from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.core.redis_client import set_json
 from app.models.session_records import SESSION_FIRST_VALID_ANSWER
 from app.research import event_delivery, events
-from app.services import research_service, session_service
+from app.services import research_service, interview_answers
 from app.services.research_survey_service import run_daily_derive
 
 
@@ -39,7 +39,7 @@ class TestScoringResearchDelivery(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch("app.core.document_updates.refresh_json_cache", side_effect=publish))
 
     async def score(self, index=0, *, text="我先和团队确认截止时间及影响，再重新排定每项任务的负责人和执行顺序。", user=None):
-        return await session_service.score_interview_answer(
+        return await interview_answers.score_interview_answer(
             self.redis, "scoring", user or self.user, round_index=0, question_index=index, answer_text=text,
         )
 
@@ -103,7 +103,7 @@ class TestScoringResearchDelivery(unittest.IsolatedAsyncioTestCase):
         session = await mongo_store.find_by_cache_key(self.key)
         session["rounds"][0]["questions"][0].update(type="hr", declinable=True)
         await set_json(self.redis, self.key, session)
-        response = await session_service.score_interview_answer(
+        response = await interview_answers.score_interview_answer(
             self.redis, "scoring", self.user, round_index=0, question_index=0,
             answer_text="", declined_personal=True,
         )

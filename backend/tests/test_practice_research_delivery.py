@@ -10,7 +10,7 @@ from app.core.redis_client import set_json
 from app.models.session_records import SESSION_RESEARCH_DELIVERIES
 from app.research import event_delivery, events
 from app.research.auto_fields import get_auto_fields, set_auto_field
-from app.services import case_service, revision_service, session_service
+from app.services import case_service, revision_service, interview_answers
 from app.services.research_survey_service import run_daily_derive
 
 
@@ -121,11 +121,11 @@ class TestPracticeResearchDelivery(unittest.IsolatedAsyncioTestCase):
     async def test_in_progress_practice_preserves_all_committed_events_after_storage_failure(self):
         with patch.object(events, "persist_stream_event", side_effect=OSError("event storage unavailable")):
             self.assertEqual((await self.complete_step())["step_id"], "data")
-            result = await session_service.post_negotiation_turn(
+            result = await interview_answers.post_negotiation_turn(
                 self.redis, "practice", self.user, round_index=1, message="我可以接受",
             )
             self.assertTrue(result["done"])
-            result = await session_service.submit_reverse_qa(
+            result = await interview_answers.submit_reverse_qa(
                 self.redis, "practice", self.user, round_index=1, questions=["团队如何衡量成功？"],
             )
             self.assertFalse(result["skipped"])

@@ -619,7 +619,7 @@ async def check_practice_event_recovery(redis):
     from app.research import events
     from app.services.case_service import handle_case_step_complete
     from app.services.research_survey_service import run_daily_derive
-    from app.services.session_service import post_negotiation_turn, submit_reverse_qa
+    from app.services.interview_answers import post_negotiation_turn, submit_reverse_qa
 
     user = SimpleNamespace(id="practice-events-smoke", is_admin=False)
     session_id = "practice-round-events-smoke"
@@ -713,7 +713,7 @@ async def check_scoring_event_recovery(redis):
     from app.models.session_records import SESSION_FIRST_VALID_ANSWER
     from app.research import events
     from app.services.research_survey_service import run_daily_derive
-    from app.services.session_service import score_interview_answer
+    from app.services.interview_answers import score_interview_answer
 
     user = SimpleNamespace(id="scoring-event-owner", is_admin=False)
     session_id = "scoring-events-smoke"

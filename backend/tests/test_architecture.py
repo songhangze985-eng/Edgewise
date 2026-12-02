@@ -35,8 +35,9 @@ assert mongo_store.fallback_reason == "driver_not_installed"
         graphlib.TopologicalSorter(graph).prepare()
         sessions = "backend/app/services/session_service.py"
         completion = "backend/app/services/interview_completion.py"
-        self.assertNotIn(completion, graph[sessions])
-        self.assertNotIn(sessions, graph[completion])
+        answers = "backend/app/services/interview_answers.py"
+        for operation in (sessions, completion, answers):
+            self.assertTrue({sessions, completion, answers}.isdisjoint(graph[operation]), operation)
 
     def test_import_graph_keeps_relative_and_deferred_imports_and_flags_cross_layer_cycles(self):
         with tempfile.TemporaryDirectory() as directory:
