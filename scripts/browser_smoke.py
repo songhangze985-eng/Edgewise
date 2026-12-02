@@ -52,6 +52,7 @@ class Proxy(BaseHTTPRequestHandler):
 
     do_GET = proxy
     do_POST = proxy
+    do_PATCH = proxy
 
 
 class BrowserProxyServer(ThreadingHTTPServer):
@@ -92,9 +93,13 @@ async def exercise(websocket_url):
         await call("Page.enable")
         await call("Runtime.enable")
         await call("Network.enable")
-        auth = json.dumps({"state": {"user": config["user"], "accessToken": config["token"], "isAuthenticated": True}, "version": 0}, ensure_ascii=False)
-        script = f"localStorage.setItem('edgewise-auth', {json.dumps(auth, ensure_ascii=False)});"
-        await call("Page.addScriptToEvaluateOnNewDocument", {"source": script})
+        async def login_on_navigation(user, token):
+            auth = json.dumps({"state": {"user": user, "accessToken": token, "isAuthenticated": True}, "version": 0})
+            return await call("Page.addScriptToEvaluateOnNewDocument", {
+                "source": f"localStorage.setItem('edgewise-auth', {json.dumps(auth)});",
+            })
+
+        login_script = await login_on_navigation(config["user"], config["token"])
         await call("Page.navigate", {"url": f"http://127.0.0.1:{proxy.server_port}/"})
         for _ in range(150):
             found = await evaluate("Boolean(document.querySelector('[aria-labelledby=\"micro-survey-modal-title\"] button[role=radio]'))")
@@ -241,6 +246,33 @@ async def exercise(websocket_url):
                     break
                 await asyncio.sleep(0.1)
             assert state == {"kinds": ["hr"] + ["standard"] * (count - 1), "reverse": True}, state
+
+        await call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": login_script["identifier"]})
+        await login_on_navigation(config["practice_account"]["user"], config["practice_account"]["access_token"])
+        question = config["practice_question"]
+        await call("Page.navigate", {"url": f"http://127.0.0.1:{proxy.server_port}/questions/{question['id']}"})
+        for button in ("用这题练习", "开始面试"):
+            for _ in range(100):
+                clicked = await evaluate(f"""(() => {{
+                    const button = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === {json.dumps(button)});
+                    if (!button) return false;
+                    button.click();
+                    return true;
+                }})()""")
+                if clicked:
+                    break
+                await asyncio.sleep(0.1)
+            else:
+                observed = await evaluate("({path: location.pathname, text: document.body.innerText.slice(0, 900)})")
+                raise RuntimeError(f"Question practice button {button} missing: {observed}")
+        shown = await evaluate("""(document.querySelector('[aria-label="题目字幕"]') ||
+            document.querySelector('#interview-hero-heading')).textContent.trim()""")
+        assert question["title"] in shown, (question["title"], shown)
+        session_id = await evaluate("location.pathname.split('/').pop()")
+        saved = await evaluate(f"""fetch('/api/v1/interview/sessions/{session_id}', {{
+            headers: {{Authorization: 'Bearer ' + JSON.parse(localStorage.getItem('edgewise-auth')).state.accessToken}}
+        }}).then(r => r.json())""")
+        assert saved["metadata"]["question_ids"] == [question["id"]], saved["metadata"]["question_ids"]
 
 
 try:

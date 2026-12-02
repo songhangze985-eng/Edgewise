@@ -1,11 +1,28 @@
-import api from './client'
+import api from './client.js'
 
 export function listQuestions(params = {}) {
   return api.get('/questions', { params }).then((r) => r.data)
 }
 
-export function getQuestion(questionId) {
-  return api.get(`/questions/${questionId}`).then((r) => r.data)
+export function getQuestion(questionId, config = {}) {
+  return api.get(`/questions/${encodeURIComponent(questionId)}`, config).then((r) => r.data)
+}
+
+export async function getSavedQuestionTitles(ids) {
+  if (!Array.isArray(ids) || !ids.length) return []
+  if (ids.length === 1) {
+    try {
+      const question = await getQuestion(ids[0], { skipErrorToast: true })
+      return question.title ? [question.title] : []
+    } catch (error) {
+      if (error.response?.status === 404) return []
+      throw error
+    }
+  }
+
+  const catalog = await listQuestions({ scope: 'mine' })
+  const titles = new Map(catalog.map(question => [question.id, question.title]))
+  return ids.map(id => titles.get(id)).filter(Boolean)
 }
 
 export function uploadQuestionsFile(file) {

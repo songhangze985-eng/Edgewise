@@ -38,30 +38,31 @@ def request(port, path, body=None, token=None, *, method=None):
         return json.load(response)
 
 
+def upload_smoke_resume(port, token, project):
+    boundary = uuid4().hex
+    body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="sample.txt"\r\n'
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        f"测试候选人\n{project}\r\n--{boundary}--\r\n"
+    ).encode()
+    submit = Request(f"http://127.0.0.1:{port}/api/v1/resume/upload", body, {
+        "Content-Type": f"multipart/form-data; boundary={boundary}", "Authorization": f"Bearer {token}",
+    })
+    with urlopen(submit, timeout=10) as response:
+        assert response.status == 201
+        return json.load(response)
+
+
 async def check_resume_questions(port, token, env):
     from redis.asyncio import Redis
 
-    def upload(project):
-        boundary = uuid4().hex
-        body = (
-            f"--{boundary}\r\n"
-            'Content-Disposition: form-data; name="file"; filename="sample.txt"\r\n'
-            "Content-Type: text/plain; charset=utf-8\r\n\r\n"
-            f"测试候选人\n{project}\r\n--{boundary}--\r\n"
-        ).encode()
-        submit = Request(f"http://127.0.0.1:{port}/api/v1/resume/upload", body, {
-            "Content-Type": f"multipart/form-data; boundary={boundary}", "Authorization": f"Bearer {token}",
-        })
-        with urlopen(submit, timeout=10) as response:
-            assert response.status == 201
-            return json.load(response)
-
-    first = upload("Python 数据项目")
+    first = upload_smoke_resume(port, token, "Python 数据项目")
     prefix = "/api/v1/questions"
     personal = prefix + "?scope=mine&type=resume_specific"
     first_ids = {q["id"] for q in request(port, personal, token=token)}
     assert len(first_ids) == 2
-    uploads = await asyncio.gather(*(asyncio.to_thread(upload, name) for name in ("Python 甲项目", "SQL 乙项目")))
+    uploads = await asyncio.gather(*(asyncio.to_thread(upload_smoke_resume, port, token, name) for name in ("Python 甲项目", "SQL 乙项目")))
     latest = max(uploads, key=lambda r: (r["uploaded_at"], r["id"]))
     project = latest["parsed_data"]["projects"][0]["name"]
     async with Redis.from_url(env["REDIS_URL"], decode_responses=True) as redis:
@@ -74,7 +75,7 @@ async def check_resume_questions(port, token, env):
     public = request(port, prefix, token=token)
     assert public and all(q["type"] != "resume_specific" for q in public)
     assert request(port, f"{prefix}/{public[0]['id']}")["title"] == public[0]["title"]
-    upload("本次无相关经历")
+    upload_smoke_resume(port, token, "本次无相关经历")
     assert request(port, personal, token=token) == []
     print("PASS: concurrent resume uploads selected one complete question batch after index loss; an empty batch retired it")
 
@@ -2432,9 +2433,15 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
         browser_user = browser_login["user"]
         browser_consent = request(api_port, base + "/research/consent", {"accepted": True}, browser_token)
         browser_user = {**browser_user, "isAdmin": False, "researchConsent": {"accepted": True, "acceptedAt": browser_consent["accepted_at"]}}
+        practice_login = {"email": "question-practice@example.test", "password": "Testing123!"}
+        request(api_port, base + "/auth/register", {**practice_login, "name": "Practice"})
+        practice = request(api_port, base + "/auth/login", practice_login)
+        upload_smoke_resume(api_port, practice["access_token"], "Python 浏览器项目")
+        personal = request(api_port, base + "/questions?scope=mine&type=resume_specific", token=practice["access_token"])[0]
         subprocess.run(
             [python, str(Path(__file__).with_name("browser_smoke.py"))],
-            input=json.dumps({"api_port": api_port, "token": browser_token, "user": browser_user}, ensure_ascii=False),
+            input=json.dumps({"api_port": api_port, "token": browser_token, "user": browser_user,
+                              "practice_account": practice, "practice_question": {"id": personal["id"], "title": personal["title"]}}, ensure_ascii=False),
             text=True, check=True,
         )
 

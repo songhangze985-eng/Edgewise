@@ -17,7 +17,7 @@ import {
   generateLocalPostDeepDiveProbes,
   loadLgdReportHandoff,
 } from '../../utils/singleInterviewTaxonomy'
-import { listQuestions } from '../../api/questions'
+import { getSavedQuestionTitles, listQuestions } from '../../api/questions'
 import { getErrorMessage } from '../../api/client'
 import { showToast } from '../../stores/toastStore'
 import useSpeechToText from '../../hooks/useSpeechToText'
@@ -503,16 +503,10 @@ export default function InterviewRoom() {
         return
       }
 
-      const cachedIds = session.metadata?.question_ids
-      if (cachedIds?.length) {
-        const all = await listQuestions()
-        const byId = new Map(all.map((q) => [q.id, q]))
-        const titles = cachedIds.map((id) => byId.get(id)?.title).filter(Boolean)
-        if (titles.length) {
-          setQuestions(titles)
-          setQuestionsLoading(false)
-          return
-        }
+      const savedTitles = await getSavedQuestionTitles(session.metadata?.question_ids)
+      if (savedTitles.length) {
+        setQuestions(savedTitles)
+        return
       }
 
       const allQuestions = await listQuestions()
