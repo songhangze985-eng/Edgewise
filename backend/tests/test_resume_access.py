@@ -12,7 +12,8 @@ from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.core.redis_client import set_json
 from app.models.schemas import InterviewSessionComplete
 from app.services.dashboard_service import get_recent_sessions
-from app.services.session_service import complete_interview_session, patch_interview_session_metadata
+from app.services.interview_completion import complete_interview_session
+from app.services.session_service import patch_interview_session_metadata
 from app.services.followup_service import _resume_snippet
 from app.services.job_service import match_job_to_resume
 
@@ -83,8 +84,8 @@ class TestResumeAccess(unittest.IsolatedAsyncioTestCase):
         await self.save_session("owner", previous)
         await self.save_session("other", previous)
         with patch("app.core.document_updates.refresh_json_cache"), \
-             patch("app.services.session_service.record_session_completion"), \
-             patch("app.services.session_service.emit_server_event") as emit:
+             patch("app.services.interview_completion.record_session_completion"), \
+             patch("app.services.interview_completion.emit_server_event") as emit:
             await patch_interview_session_metadata(self.redis, "owner", admin, {"resume_id": None})
             await complete_interview_session(
                 self.redis, "other", admin, InterviewSessionComplete(metadata={"resume_id": "sample"}),

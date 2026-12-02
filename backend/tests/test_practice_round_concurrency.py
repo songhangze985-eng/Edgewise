@@ -8,7 +8,7 @@ from document_update_fixture import overlap_document_writes
 from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.models.schemas import InterviewSessionComplete
 from app.models.session_records import SESSION_FIRST_VALID_ANSWER
-from app.services import case_service, revision_service, session_research_delivery, session_service
+from app.services import case_service, interview_completion, revision_service, session_research_delivery, session_service
 
 
 class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
@@ -102,7 +102,7 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_completion_preserves_recently_committed_rounds_and_metadata(self):
         async def complete():
-            return await session_service.complete_interview_session(
+            return await interview_completion.complete_interview_session(
                 self.redis, "rounds", self.user, InterviewSessionComplete(
                     score=85, metadata={"score_status": "ok"},
                 ),
@@ -132,8 +132,8 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
             published.append(event)
 
         with (
-            patch.object(session_service, "record_session_completion", new_callable=AsyncMock),
-            patch.object(session_service, "emit_server_event", side_effect=publish_other),
+            patch.object(interview_completion, "record_session_completion", new_callable=AsyncMock),
+            patch.object(interview_completion, "emit_server_event", side_effect=publish_other),
             patch.object(session_research_delivery, "deliver_research_event", side_effect=publish_practice),
         ):
             saved = await overlap_document_writes(self.collection, complete, write_evidence)
@@ -150,14 +150,14 @@ class TestPracticeRoundConcurrency(unittest.IsolatedAsyncioTestCase):
         await mongo_store.upsert_by_cache_key(self.key, self.record)
         with (
             patch.object(self.collection, "update_one", side_effect=OSError("write interrupted")),
-            patch.object(session_service, "set_json", wraps=session_service.set_json) as handoff,
-            patch.object(session_service, "emit_server_event", new_callable=AsyncMock) as emit,
-            patch.object(session_service, "score_lgd_discussion", return_value={
+            patch.object(interview_completion, "set_json", wraps=interview_completion.set_json) as handoff,
+            patch.object(interview_completion, "emit_server_event", new_callable=AsyncMock) as emit,
+            patch.object(interview_completion, "score_lgd_discussion", return_value={
                 "spoke": True, "lgd_report": {"summary": "handoff"},
             }),
         ):
             with self.assertRaisesRegex(OSError, "write interrupted"):
-                await session_service.complete_interview_session(
+                await interview_completion.complete_interview_session(
                     self.redis, "rounds", self.user, InterviewSessionComplete(
                         transcript=[{"role": "user", "text": "我建议先根据用户反馈验证需求，再比较成本。"}],
                     ),

@@ -33,6 +33,10 @@ assert mongo_store.fallback_reason == "driver_not_installed"
         graph, violations = backend_dependencies(root)
         self.assertEqual(violations, [])
         graphlib.TopologicalSorter(graph).prepare()
+        sessions = "backend/app/services/session_service.py"
+        completion = "backend/app/services/interview_completion.py"
+        self.assertNotIn(completion, graph[sessions])
+        self.assertNotIn(sessions, graph[completion])
 
     def test_import_graph_keeps_relative_and_deferred_imports_and_flags_cross_layer_cycles(self):
         with tempfile.TemporaryDirectory() as directory:

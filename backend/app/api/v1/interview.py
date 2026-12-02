@@ -35,8 +35,8 @@ from app.services.recruiting_dossier_service import (
 from app.services.research_followup import apply_research_followup
 from app.services.resume_access import load_resume_handoff_context
 from app.services.revision_service import apply_revision_decision, record_question_attempt
+from app.services.interview_completion import complete_interview_session
 from app.services.session_service import (
-    complete_interview_session,
     create_interview_session,
     patch_interview_session_metadata,
     post_negotiation_turn,

@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 from app.core.mongo_client import LocalMongoCollection, mongo_store
 from app.models.schemas import InterviewSessionComplete
-from app.services import coding_session, session_service
+from app.services import coding_session, interview_completion
 
 FIRST = datetime(2026, 1, 1, 23, 59, tzinfo=timezone.utc).isoformat()
 RETRY = datetime(2026, 1, 2, 0, 1, tzinfo=timezone.utc).isoformat()
@@ -50,18 +50,18 @@ class TestPracticeCompletion(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(mongo_store, "collection", return_value=LocalMongoCollection("sessions")),
             patch("app.core.document_updates.refresh_json_cache", new_callable=AsyncMock),
-            patch.object(session_service, "record_session_completion", new_callable=AsyncMock) as record_completion,
-            patch.object(session_service, "emit_server_event", new_callable=AsyncMock) as emit,
-            patch.object(session_service, "datetime") as clock,
+            patch.object(interview_completion, "record_session_completion", new_callable=AsyncMock) as record_completion,
+            patch.object(interview_completion, "emit_server_event", new_callable=AsyncMock) as emit,
+            patch.object(interview_completion, "datetime") as clock,
         ):
             clock.now.side_effect = [datetime.fromisoformat(FIRST), datetime.fromisoformat(RETRY)]
             await mongo_store.upsert_by_cache_key("session:practice", self.record)
             emit.side_effect = [RuntimeError("event store unavailable"), None]
             with self.assertRaisesRegex(RuntimeError, "event store unavailable"):
-                await session_service.complete_interview_session(self.redis, "practice", self.user, payload)
+                await interview_completion.complete_interview_session(self.redis, "practice", self.user, payload)
             saved = await mongo_store.find_by_cache_key("session:practice")
             self.assertEqual(saved["completed_at"], FIRST)
-            retry = await session_service.complete_interview_session(self.redis, "practice", self.user, payload)
+            retry = await interview_completion.complete_interview_session(self.redis, "practice", self.user, payload)
 
         self.assertEqual((retry.completed_at, retry.updated_at, retry.score), (FIRST, RETRY, 85))
         self.assertEqual(record_completion.await_count, 2)
