@@ -16,7 +16,6 @@ from app.research.pipeline import emit_server_event
 from app.services.session_access import update_accessible_session
 from app.services.answer_validity import assess_answer
 from app.services.followup_engine import (
-    OPEN_TYPES,
     _build_context_text,
     default_followup_provider,
     effective_max_layers,
@@ -27,7 +26,7 @@ from app.services.followup_engine import (
     revision_probe_gap,
     revision_probe_text,
 )
-from app.services.session_questions import find_session_question, is_assigned_practice
+from app.services.session_questions import OPEN_TYPES, find_session_question, is_assigned_practice
 from app.services.resume_access import load_owned_resume
 
 

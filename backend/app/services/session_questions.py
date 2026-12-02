@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+OPEN_TYPES = frozenset({"general", "resume_specific"})
+
 
 def find_session_question(
     session: dict[str, Any],

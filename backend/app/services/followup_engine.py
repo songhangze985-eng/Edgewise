@@ -12,9 +12,8 @@ import yaml
 
 from app.data.question_difficulty import DIFFICULTY_LABELS
 from app.services.logic_scorer import score_logic_answer
-from app.services.revision_feedback import (  # noqa: F401 — re-export for services
+from app.services.revision_feedback import (
     GAP_LABELS,
-    OPEN_TYPES,
     _pick_weakest_gap,
     _quote_for_gap,
 )

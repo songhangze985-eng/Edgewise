@@ -13,11 +13,10 @@ from app.core.storage_keys import USER_REVISION_STATS_SUFFIX
 from app.models.schemas import UserInDB
 from app.services.round_scoring import recompute_round_score
 from app.services.session_access import update_accessible_session
-from app.services.session_questions import find_session_question, is_assigned_practice
+from app.services.session_questions import OPEN_TYPES, find_session_question, is_assigned_practice
+from app.services.answer_scoring import apply_standard_answer_score
 from app.services.answer_validity import assess_answer
-from app.services.logic_scorer import score_logic_answer
-from app.services.professional_scorer import score_professional_answer
-from app.services.revision_feedback import OPEN_TYPES, default_feedback_provider
+from app.services.revision_feedback import default_feedback_provider
 from app.services.session_research_delivery import update_practice_with_events
 
 
@@ -38,46 +37,12 @@ async def _bump_revision_stats(
 
 
 def _apply_answer_score(question: dict, answer_text: str, *, stt_failed: bool = False) -> None:
-    qtype = question.get("type") or "professional"
     validity = assess_answer(answer_text, stt_failed=stt_failed)
     question["answer"] = answer_text
     question["answer_valid"] = validity["answer_valid"]
     question["invalid_reason"] = validity["invalid_reason"]
 
-    if not validity["answer_valid"]:
-        if validity["score"] is None:
-            question["score"] = None
-            question["logic_score"] = None
-            question["logic_rule_version"] = None
-        elif qtype in OPEN_TYPES:
-            logic = score_logic_answer(
-                answer_text,
-                question_title=question.get("title") or "",
-                keywords=question.get("keywords") or [],
-                lang=question.get("lang"),
-            )
-            question["logic_score"] = logic
-            question["logic_rule_version"] = logic["logic_rule_version"]
-            question["score"] = float(logic["total"])
-        else:
-            question["score"] = float(validity["score"])
-            question["logic_score"] = None
-            question["logic_rule_version"] = None
-    elif qtype in OPEN_TYPES:
-        logic = score_logic_answer(
-            answer_text,
-            question_title=question.get("title") or "",
-            keywords=question.get("keywords") or [],
-            lang=question.get("lang"),
-        )
-        question["logic_score"] = logic
-        question["logic_rule_version"] = logic["logic_rule_version"]
-        question["score"] = float(logic["total"])
-    else:
-        score, _reason = score_professional_answer(answer_text)
-        question["score"] = score
-        question["logic_score"] = None
-        question["logic_rule_version"] = None
+    apply_standard_answer_score(question, answer_text, validity, lang=question.get("lang"))
 
 
 async def record_question_attempt(

@@ -7,8 +7,7 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 from app.services.logic_scorer import score_logic_answer
-
-OPEN_TYPES = frozenset({"general", "resume_specific"})
+from app.services.session_questions import OPEN_TYPES
 
 PROBE_BY_GAP: dict[str, str] = {
     "contribution": "在这段经历里，你个人具体负责哪一部分、采取了哪些行动？",

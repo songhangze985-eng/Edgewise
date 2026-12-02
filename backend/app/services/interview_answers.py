@@ -7,11 +7,11 @@ from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
 from app.models.schemas import UserInDB
+from app.services.answer_scoring import apply_standard_answer_score
 from app.services.answer_validity import assess_answer
 from app.services.hr_scorer import apply_hr_consistency, score_hr_answer
 from app.services.logic_scorer import score_logic_answer
 from app.services.negotiation_engine import load_negotiation_script, process_negotiation_turn
-from app.services.professional_scorer import score_professional_answer
 from app.services.research_service import stage_first_valid_answer
 from app.services.reverse_question_scorer import score_reverse_batch
 from app.services.round_scoring import recompute_round_score
@@ -129,35 +129,18 @@ async def score_interview_answer(
                 "panel_final": structured_result.get("panel_final"),
                 "simulated": True,
             }))
-        elif not validity["answer_valid"]:
-            if validity["score"] is None:
-                question["score"] = None
-                question["logic_score"] = None
-                question["logic_rule_version"] = None
-            elif qtype in ("general", "resume_specific", "hr"):
-                logic = score_logic_answer(
-                    answer_text,
-                    question_title=question.get("title") or "",
-                    keywords=question.get("keywords") or [],
-                    lang=interview_lang,
-                )
-                question["logic_score"] = logic
-                question["logic_rule_version"] = logic["logic_rule_version"]
-                question["score"] = float(logic["total"])
-                if qtype == "hr":
-                    meta = session.setdefault("metadata", {})
-                    signals = meta.setdefault("hr_consistency_signals", {})
-                    adj = apply_hr_consistency(
-                        {"theme": question.get("theme"), "answer": answer_text},
-                        signals,
-                    )
-                    question["score"] = max(0.0, min(100.0, float(logic["total"]) + adj))
-                    meta["hr_consistency_signals"] = signals
-            else:
-                question["score"] = float(validity["score"])
-                question["logic_score"] = None
-                question["logic_rule_version"] = None
-        elif qtype == "hr":
+        elif qtype == "hr" and not validity["answer_valid"] and validity["score"] is not None:
+            logic = score_logic_answer(
+                answer_text, question_title=question.get("title") or "",
+                keywords=question.get("keywords") or [], lang=interview_lang,
+            )
+            question["logic_score"] = logic
+            question["logic_rule_version"] = logic["logic_rule_version"]
+            meta = session.setdefault("metadata", {})
+            signals = meta.setdefault("hr_consistency_signals", {})
+            adjustment = apply_hr_consistency({"theme": question.get("theme"), "answer": answer_text}, signals)
+            question["score"] = max(0.0, min(100.0, float(logic["total"]) + adjustment))
+        elif qtype == "hr" and validity["answer_valid"]:
             meta = session.setdefault("metadata", {})
             signals = meta.setdefault("hr_consistency_signals", {})
             hr_result = score_hr_answer(
@@ -172,21 +155,8 @@ async def score_interview_answer(
             question["logic_rule_version"] = hr_result.get("logic_rule_version")
             question["score"] = hr_result.get("score")
             meta["hr_consistency_signals"] = signals
-        elif qtype in ("general", "resume_specific"):
-            logic = score_logic_answer(
-                answer_text,
-                question_title=question.get("title") or "",
-                keywords=question.get("keywords") or [],
-                lang=interview_lang,
-            )
-            question["logic_score"] = logic
-            question["logic_rule_version"] = logic["logic_rule_version"]
-            question["score"] = float(logic["total"])
         else:
-            score, _reason = score_professional_answer(answer_text)
-            question["score"] = score
-            question["logic_score"] = None
-            question["logic_rule_version"] = None
+            apply_standard_answer_score(question, answer_text, validity, lang=interview_lang)
 
         from app.services.single_interview_taxonomy import evaluate_subtype_answer_signals
 
