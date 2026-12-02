@@ -268,6 +268,9 @@ async def exercise(websocket_url):
 
         await call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": login_script["identifier"]})
         await login_on_navigation(config["practice_account"]["user"], config["practice_account"]["access_token"])
+        await call("Page.addScriptToEvaluateOnNewDocument", {
+            "source": """localStorage.setItem('edgewise-settings', JSON.stringify({state: {ttsEnabled: false}, version: 0}));""",
+        })
         question = config["practice_question"]
         await call("Page.navigate", {"url": f"http://127.0.0.1:{proxy.server_port}/questions/{question['id']}"})
         async def click_button(label):
@@ -372,6 +375,50 @@ async def exercise(websocket_url):
             await asyncio.sleep(0.1)
         else:
             raise RuntimeError("One-way room did not restore the saved formal question")
+
+        async def wait_for_report(room_id):
+            for _ in range(100):
+                if await evaluate("location.pathname") == f"/analytics/report/{room_id}":
+                    return
+                await asyncio.sleep(0.1)
+            raise RuntimeError(f"One-way report did not open: {await evaluate('document.body.innerText')}")
+
+        for _ in range(100):
+            if await evaluate("Boolean(document.querySelector('textarea'))"):
+                break
+            await asyncio.sleep(0.1)
+        else:
+            raise RuntimeError(f"One-way text review did not open: {await evaluate('document.body.innerText')}")
+        await evaluate("document.querySelector('textarea').focus()")
+        final_answer = "我对照验收标准逐项复查，修复了剩余问题并完成交付。"
+        await call("Input.insertText", {"text": final_answer})
+        await click_button("提交本题")
+        await wait_for_report(oneway["id"])
+        saved = await evaluate(f"""fetch('/api/v1/interview/sessions/{oneway['id']}', {{
+            headers: {{Authorization: 'Bearer ' + JSON.parse(localStorage.getItem('edgewise-auth')).state.accessToken}}
+        }}).then(r => r.json())""")
+        questions = saved["rounds"][0]["questions"]
+        expected = [message for q in questions for message in (
+            {"role": "interviewer", "text": q["title"]}, {"role": "user", "text": q["answer"]},
+        )]
+        assert len(questions) == 2 and questions[1]["answer"] == final_answer, questions
+        assert saved["metadata"]["transcript"] == expected, saved["metadata"]["transcript"]
+        assert saved["metadata"]["messages"] == expected, saved["metadata"]["messages"]
+
+        interrupted = config["interrupted_oneway_id"]
+        completion_path = f"/api/v1/interview/sessions/{interrupted}/complete"
+        await open_room_in_document(interrupted, "oneway")
+        proxy.fail_next_session = completion_path
+        await click_button("生成报告")
+        await click_button("重试生成报告")
+        await wait_for_report(interrupted)
+        assert proxy.fail_next_session is None
+        # Reopening a completed interview should read its report without writing it again.
+        proxy.fail_next_session = completion_path
+        await open_room_in_document(interrupted, "oneway")
+        await wait_for_report(interrupted)
+        assert proxy.fail_next_session == completion_path
+        proxy.fail_next_session = None
 
         await open_room_in_document(hr["id"], "oneway")
         await start_question(hr["title"])

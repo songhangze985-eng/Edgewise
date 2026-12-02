@@ -2448,12 +2448,21 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
             "type": "interview", "metadata": {"mode": "structured", "structured": {"kind": "soe"}},
         }, practice["access_token"])
         legacy_oneway = request(api_port, base + "/interview/sessions", {
-            "type": "interview", "metadata": {"interview_mode": "one_way", "one_way_formal_started": True},
+            "type": "interview", "metadata": {"interview_mode": "one_way", "one_way_formal_started": True,
+                "one_way": {"prep_sec": 1, "answer_sec": 1}},
             "rounds": [{"name": "正式面试", "question_count": 2}],
         }, practice["access_token"])
         request(api_port, base + f"/interview/sessions/{legacy_oneway['id']}/score-answer", {
             "round_index": 0, "question_index": 0, "answer_text": "我整理了需求，安排团队复核，并按时完成项目。",
         }, practice["access_token"])
+        interrupted_oneway = request(api_port, base + "/interview/sessions", {
+            "type": "interview", "metadata": {"mode": "one_way", "one_way_formal_started": True},
+            "rounds": [{"name": "正式面试", "question_count": 1}],
+        }, practice["access_token"])
+        for index, _ in enumerate(interrupted_oneway["rounds"][0]["questions"]):
+            request(api_port, base + f"/interview/sessions/{interrupted_oneway['id']}/score-answer", {
+                "round_index": 0, "question_index": index, "answer_text": "我核对了原始记录，并请同事一起验证处理结果。",
+            }, practice["access_token"])
         legacy_english = request(api_port, base + "/interview/sessions", {
             "type": "interview", "metadata": {"lang": "en-US", "question_ids": ["removed-question"]},
         }, practice["access_token"])
@@ -2463,6 +2472,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                 "api_port": api_port, "token": browser_token, "user": browser_user,
                 "practice_account": practice,
                 "practice_question": {"id": personal["id"], "title": personal["title"]},
+                "interrupted_oneway_id": interrupted_oneway["id"],
                 "legacy_english_id": legacy_english["id"],
                 "structured_id": structured_session["id"],
                 "other_structured_id": other_structured["id"],

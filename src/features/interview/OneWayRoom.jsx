@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Navigate, useNavigate } from 'react-router-dom'
 import PageBar from '../../components/ui/PageBar'
 import {
   getSession,
@@ -87,6 +87,7 @@ export default function OneWayRoom({ sessionId }) {
   const [answerText, setAnswerText] = useState('')
   const [playbackUrl, setPlaybackUrl] = useState(null)
   const [submitting, setSubmitting] = useState(false)
+  const [reportError, setReportError] = useState('')
   const [elapsed, setElapsed] = useState(0)
   const [textOnly, setTextOnly] = useState(false)
 
@@ -98,7 +99,6 @@ export default function OneWayRoom({ sessionId }) {
   const ttsMutexRef = useRef(false)
   const lastSttFailedRef = useRef(false)
   const cameraTrackedRef = useRef(false)
-  const transcriptRef = useRef([])
   const spokenFormalRef = useRef(-1)
 
   const oneWayConfig = session?.metadata?.one_way || {}
@@ -198,6 +198,7 @@ export default function OneWayRoom({ sessionId }) {
 
   const restoreSession = useCallback((data) => {
     setSession(data)
+    if (data.status === 'completed') return
     const started = Boolean(data.metadata?.one_way_formal_started)
     setFormalStarted(started)
     setIsPractice(!started)
@@ -205,7 +206,7 @@ export default function OneWayRoom({ sessionId }) {
     const nextIdx = firstUnansweredIndex(flat)
     setFormalQIndex(nextIdx >= 0 ? nextIdx : flat.length)
     if (started && nextIdx < 0 && flat.length) {
-      setPhase('complete')
+      setPhase('report_ready')
     } else if (started) {
       setPhase('question')
     } else {
@@ -416,11 +417,6 @@ export default function OneWayRoom({ sessionId }) {
         take_no: takeNo,
         takes_used: takeNo,
       })
-      transcriptRef.current = [
-        ...transcriptRef.current,
-        { role: 'interviewer', text: currentFormalQ.title },
-        { role: 'user', text: trimmed || '（未识别到有效作答）' },
-      ]
       const updated = await getSession(sessionId, { skipErrorToast: true })
       setSession(updated)
       const flat = flattenQuestions(updated)
@@ -441,11 +437,10 @@ export default function OneWayRoom({ sessionId }) {
   }
 
   const finishSession = async (sessionSnap) => {
-    setPhase('complete')
+    setPhase('finishing')
     const rounds = sessionSnap?.rounds || []
     const logicality = averageLogicalityFromRounds(rounds)
-    const transcript =
-      transcriptRef.current.length > 0 ? transcriptRef.current : transcriptFromSession(sessionSnap)
+    const transcript = transcriptFromSession(sessionSnap)
     const userTexts = transcript.filter((m) => m.role === 'user').map((m) => m.text)
     const scored = aggregateSessionScore(userTexts)
     let score = computeWeightedRoundScore(rounds)
@@ -474,15 +469,19 @@ export default function OneWayRoom({ sessionId }) {
         },
         token,
       )
-      if (!completed) return
+      if (!completed) {
+        setPhase('report_ready')
+        return
+      }
       trackResearchEvent('oneway.completed', {
         session_id: sessionId,
         question_count: formalQuestions.length,
       })
       showToast('单向面试已完成', 'success')
-      navigate(`/analytics/report/${sessionId}`)
+      setPhase('reported')
     } catch (err) {
-      showToast(getErrorMessage(err, '保存结果失败'), 'error')
+      setReportError(getErrorMessage(err, '保存结果失败'))
+      setPhase('report_ready')
     }
   }
 
@@ -510,7 +509,22 @@ export default function OneWayRoom({ sessionId }) {
     )
   }
 
-  if (phase === 'complete') {
+  if (session?.status === 'completed' || phase === 'reported') {
+    return <Navigate to={`/analytics/report/${sessionId}`} replace={session?.status === 'completed'} />
+  }
+
+  if (phase === 'report_ready') {
+    return (
+      <div className={styles.loading}>
+        <p>{reportError || '全部正式题已提交。'}</p>
+        <button type="button" className={styles['btn-primary']} onClick={() => finishSession(session)}>
+          {reportError ? '重试生成报告' : '生成报告'}
+        </button>
+      </div>
+    )
+  }
+
+  if (phase === 'finishing') {
     return (
       <div className={styles.loading}>
         正在生成报告…
