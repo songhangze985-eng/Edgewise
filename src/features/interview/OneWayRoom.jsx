@@ -26,6 +26,8 @@ import { trackResearchEvent } from '../../research/track'
 import {
   averageLogicalityFromRounds,
   computeWeightedRoundScore,
+  firstUnansweredIndex,
+  indexedRoundQuestions,
 } from '../../utils/interviewRounds'
 import { aggregateSessionScore } from '../../utils/ruleScoring'
 import { useSpecializedRoomSession } from './useSpecializedRoomSession'
@@ -37,26 +39,6 @@ const PRACTICE_QUESTION =
 function isOneWaySession(session) {
   const meta = session?.metadata || {}
   return meta.mode === 'one_way' || meta.interview_mode === 'one_way'
-}
-
-function flattenQuestions(session) {
-  const rounds = session?.rounds || []
-  const list = []
-  rounds.forEach((round, roundIndex) => {
-    ;(round.questions || []).forEach((q, questionIndex) => {
-      list.push({
-        ...q,
-        roundIndex,
-        questionIndex,
-        title: q.title || '',
-      })
-    })
-  })
-  return list
-}
-
-function firstUnansweredIndex(questions) {
-  return questions.findIndex((q) => !String(q.answer || '').trim())
 }
 
 function transcriptFromSession(sessionSnap) {
@@ -106,7 +88,7 @@ export default function OneWayRoom({ sessionId }) {
   const answerSec = Number(oneWayConfig.answer_sec ?? 120)
   const maxRetakes = oneWayConfig.max_retakes
 
-  const formalQuestions = useMemo(() => flattenQuestions(session), [session])
+  const formalQuestions = useMemo(() => indexedRoundQuestions(session?.rounds), [session])
   const currentFormalQ = formalQuestions[formalQIndex] || null
   const activeQuestionText = isPractice
     ? PRACTICE_QUESTION
@@ -202,7 +184,7 @@ export default function OneWayRoom({ sessionId }) {
     const started = Boolean(data.metadata?.one_way_formal_started)
     setFormalStarted(started)
     setIsPractice(!started)
-    const flat = flattenQuestions(data)
+    const flat = indexedRoundQuestions(data.rounds)
     const nextIdx = firstUnansweredIndex(flat)
     setFormalQIndex(nextIdx >= 0 ? nextIdx : flat.length)
     if (started && nextIdx < 0 && flat.length) {
@@ -419,7 +401,7 @@ export default function OneWayRoom({ sessionId }) {
       })
       const updated = await getSession(sessionId, { skipErrorToast: true })
       setSession(updated)
-      const flat = flattenQuestions(updated)
+      const flat = indexedRoundQuestions(updated.rounds)
       const nextIdx = firstUnansweredIndex(flat)
       if (nextIdx < 0) {
         await finishSession(updated)

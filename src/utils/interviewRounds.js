@@ -8,6 +8,16 @@ export const DEFAULT_ROUND_TYPE = rules.default_type
 export const MAX_QUESTIONS_PER_ROUND = rules.max_questions_per_round
 export const MAX_MIX_WEIGHT = rules.max_mix_weight
 
+export function indexedRoundQuestions(rounds) {
+  return (rounds || []).flatMap((round, roundIndex) =>
+    (round.questions || []).map((question, questionIndex) => ({ ...question, roundIndex, questionIndex })),
+  )
+}
+
+export function firstUnansweredIndex(questions) {
+  return questions.findIndex((question) => !String(question.answer || '').trim())
+}
+
 export function isCaseOnlyRounds(rounds) {
   if (!rounds?.length) return false
   return rounds.every((r) => r.type === 'case' || r.type === 'system_design')

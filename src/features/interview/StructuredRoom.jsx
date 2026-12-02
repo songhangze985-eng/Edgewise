@@ -16,7 +16,7 @@ import useAuthStore from '../../stores/authStore'
 import useSessionStore from '../../stores/sessionStore'
 import { showToast } from '../../stores/toastStore'
 import { trackResearchEvent } from '../../research/track'
-import { computeWeightedRoundScore } from '../../utils/interviewRounds'
+import { computeWeightedRoundScore, firstUnansweredIndex, indexedRoundQuestions } from '../../utils/interviewRounds'
 import { aggregateSessionScore } from '../../utils/ruleScoring'
 import { computeDeliveryMetrics } from './speechMetrics'
 import { useSpecializedRoomSession } from './useSpecializedRoomSession'
@@ -24,20 +24,6 @@ import styles from './StructuredRoom.module.css'
 
 function isStructuredSession(session) {
   return session?.metadata?.mode === 'structured'
-}
-
-function flattenQuestions(session) {
-  const list = []
-  for (const [roundIndex, round] of (session?.rounds || []).entries()) {
-    for (const [questionIndex, q] of (round.questions || []).entries()) {
-      list.push({ ...q, roundIndex, questionIndex })
-    }
-  }
-  return list
-}
-
-function firstUnansweredIndex(questions) {
-  return questions.findIndex((q) => !String(q.answer || '').trim())
 }
 
 export default function StructuredRoom({ sessionId }) {
@@ -71,7 +57,7 @@ export default function StructuredRoom({ sessionId }) {
   const kind = structured.kind || 'civil'
   const showAll = kind === 'civil' && structured.show_all_questions !== false
 
-  const questions = useMemo(() => flattenQuestions(session), [session])
+  const questions = useMemo(() => indexedRoundQuestions(session?.rounds), [session])
   const currentQ = questions[qIndex] || null
 
   const { speak, stop: stopTts, isSpeaking, supported: ttsSupported } = useTTS()
@@ -110,7 +96,7 @@ export default function StructuredRoom({ sessionId }) {
 
   const restoreSession = useCallback((data) => {
     setSession(data)
-    const flat = flattenQuestions(data)
+    const flat = indexedRoundQuestions(data.rounds)
     const next = firstUnansweredIndex(flat)
     setQIndex(next >= 0 ? next : 0)
     const mins = Number(data.metadata?.structured?.total_minutes) || 20
@@ -258,7 +244,7 @@ export default function StructuredRoom({ sessionId }) {
   }
 
   const advanceAfterPanel = async (updatedSession) => {
-    const flat = flattenQuestions(updatedSession)
+    const flat = indexedRoundQuestions(updatedSession.rounds)
     const next = firstUnansweredIndex(flat)
     if (next < 0) {
       await finishSession(updatedSession)
