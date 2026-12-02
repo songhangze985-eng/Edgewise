@@ -4,7 +4,6 @@ export const DEFAULT_ROUND_NAMES = rules.default_names
 export const DEFAULT_MIX = rules.default_mix
 export const ROUND_TYPE_OPTIONS = rules.types
 export const ROUND_COUNT_OPTIONS = Array.from({ length: rules.max_rounds }, (_, i) => i + 1)
-export const DEFAULT_ROUND_COUNT = rules.default_round_count
 export const DEFAULT_ROUND_TYPE = rules.default_type
 export const MAX_QUESTIONS_PER_ROUND = rules.max_questions_per_round
 export const MAX_MIX_WEIGHT = rules.max_mix_weight
@@ -14,7 +13,7 @@ export function isCaseOnlyRounds(rounds) {
   return rounds.every((r) => r.type === 'case' || r.type === 'system_design')
 }
 
-export function buildDefaultRounds(count = DEFAULT_ROUND_COUNT) {
+export function buildDefaultRounds(count = rules.default_round_count) {
   return Array.from({ length: count }, (_, i) => ({
     name: DEFAULT_ROUND_NAMES[i] || `第 ${i + 1} 轮`,
     question_count: rules.default_question_count,

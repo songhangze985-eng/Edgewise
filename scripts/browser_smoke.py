@@ -208,6 +208,41 @@ async def exercise(websocket_url):
             raise RuntimeError("Creator task click did not reach the lobby or finish uploading")
 
 
+        await call("Page.navigate", {"url": f"http://127.0.0.1:{proxy.server_port}/interview/lobby?type=semi"})
+        for _ in range(100):
+            if await evaluate("""(() => {
+                const step = [...document.querySelectorAll('button')].find(b => b.textContent.includes('3. 面试轮数'));
+                if (!step) return false;
+                step.click();
+                return true;
+            })()"""):
+                break
+            await asyncio.sleep(0.1)
+        else:
+            raise RuntimeError("Interview round settings did not load")
+
+        await evaluate("""(() => {
+            const kind = document.querySelector('option[value="hr"]').parentElement;
+            kind.value = 'hr';
+            kind.dispatchEvent(new Event('change', {bubbles: true}));
+            const reverse = [...document.querySelectorAll('label')].find(l => l.textContent.includes('结尾反问'));
+            reverse.querySelector('input').click();
+        })()""")
+        for count in (4, 2):
+            await evaluate(f"""[...document.querySelectorAll('button')]
+                .find(b => b.textContent.trim() === '{count} 轮').click()""")
+            for _ in range(100):
+                state = await evaluate("""(() => {
+                    const kinds = [...document.querySelectorAll('option[value="hr"]')].map(o => o.parentElement.value);
+                    const reverse = [...document.querySelectorAll('label')].find(l => l.textContent.includes('结尾反问'));
+                    return {kinds, reverse: reverse.querySelector('input').checked};
+                })()""")
+                if len(state["kinds"]) == count:
+                    break
+                await asyncio.sleep(0.1)
+            assert state == {"kinds": ["hr"] + ["standard"] * (count - 1), "reverse": True}, state
+
+
 try:
     with tempfile.TemporaryDirectory(prefix="edgewise-browser-") as directory:
         chrome = subprocess.Popen([

@@ -23,7 +23,6 @@ import {
 import {
   buildDefaultRounds,
   DEFAULT_ROUND_NAMES,
-  DEFAULT_ROUND_COUNT,
   DEFAULT_ROUND_TYPE,
   DEFAULT_MIX,
   MAX_MIX_WEIGHT,
@@ -127,8 +126,7 @@ export default function InterviewLobby() {
   const [experimentCtx, setExperimentCtx] = useState(null)
   const [continuityNote, setContinuityNote] = useState('')
   const [taskEntryNote, setTaskEntryNote] = useState('')
-  const [roundCount, setRoundCount] = useState(DEFAULT_ROUND_COUNT)
-  const [rounds, setRounds] = useState(() => buildDefaultRounds())
+  const [rounds, setRounds] = useState(buildDefaultRounds)
   const [resumeTip, setResumeTip] = useState('')
   const [followupIntensity, setFollowupIntensity] = useState(null)
   const [jdSkipped, setJdSkipped] = useState(false)
@@ -347,18 +345,6 @@ export default function InterviewLobby() {
       setJdSaving(false)
     }
   }
-
-  useEffect(() => {
-    setRounds((prev) => {
-      const next = buildDefaultRounds(roundCount)
-      return next.map((r, i) => ({
-        ...r,
-        name: prev[i]?.name || r.name,
-        question_count: prev[i]?.question_count ?? r.question_count,
-        mix: prev[i]?.mix ? { ...prev[i].mix } : r.mix,
-      }))
-    })
-  }, [roundCount])
 
   useEffect(() => {
     if (!effectiveResumeId && linkResume) {
@@ -1002,8 +988,8 @@ export default function InterviewLobby() {
                 <button
                   key={n}
                   type="button"
-                  className={`${styles['diff-btn']} ${roundCount === n ? styles.selected : ''}`}
-                  onClick={() => setRoundCount(n)}
+                  className={`${styles['diff-btn']} ${rounds.length === n ? styles.selected : ''}`}
+                  onClick={() => setRounds((prev) => buildDefaultRounds(n).map((round, i) => prev[i] ?? round))}
                 >
                   <span className={styles['diff-label']}>{n} 轮</span>
                 </button>
@@ -1254,7 +1240,7 @@ export default function InterviewLobby() {
               <span className={styles['summary-value']}>
                 {selectedType === 'one_way'
                   ? `1 轮 · ${oneWayQuestionCount} 题（含练习题）`
-                  : `${roundCount} 轮 · 共 ${rounds.reduce((s, r) => s + r.question_count, 0)} 题`}
+                  : `${rounds.length} 轮 · 共 ${rounds.reduce((s, r) => s + r.question_count, 0)} 题`}
               </span>
             </div>
             {selectedType === 'one_way' && (
