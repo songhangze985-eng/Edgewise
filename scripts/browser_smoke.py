@@ -301,9 +301,12 @@ async def exercise(websocket_url):
         await click_button("用这题练习")
         await start_question(question["title"])
         session_id = await evaluate("location.pathname.split('/').pop()")
-        saved = await evaluate(f"""fetch('/api/v1/interview/sessions/{session_id}', {{
-            headers: {{Authorization: 'Bearer ' + JSON.parse(localStorage.getItem('edgewise-auth')).state.accessToken}}
-        }}).then(r => r.json())""")
+        async def read_session(room_id):
+            return await evaluate(f"""fetch('/api/v1/interview/sessions/{room_id}', {{
+                headers: {{Authorization: 'Bearer ' + JSON.parse(localStorage.getItem('edgewise-auth')).state.accessToken}}
+            }}).then(r => r.json())""")
+
+        saved = await read_session(session_id)
         assert saved["metadata"]["question_ids"] == [question["id"]], saved["metadata"]["question_ids"]
 
         async def open_room_in_document(room_id, mode="room"):
@@ -394,9 +397,7 @@ async def exercise(websocket_url):
         await call("Input.insertText", {"text": final_answer})
         await click_button("提交本题")
         await wait_for_report(oneway["id"])
-        saved = await evaluate(f"""fetch('/api/v1/interview/sessions/{oneway['id']}', {{
-            headers: {{Authorization: 'Bearer ' + JSON.parse(localStorage.getItem('edgewise-auth')).state.accessToken}}
-        }}).then(r => r.json())""")
+        saved = await read_session(oneway["id"])
         questions = saved["rounds"][0]["questions"]
         expected = [message for q in questions for message in (
             {"role": "interviewer", "text": q["title"]}, {"role": "user", "text": q["answer"]},
@@ -423,6 +424,50 @@ async def exercise(websocket_url):
         await open_room_in_document(hr["id"], "oneway")
         await start_question(hr["title"])
         assert await evaluate("location.pathname") == f"/interview/room/{hr['id']}"
+
+        demo, retry_demo = config["demo_ids"]
+        complete_path = f"/api/v1/interview/sessions/{demo}/complete"
+        # Compress only the room's one-second intervals in this browser document.
+        await evaluate("""window.originalInterval = window.setInterval;
+            window.setInterval = (fn, ms, ...args) => originalInterval(fn, ms === 1000 ? 8 : ms, ...args)""")
+        proxy.delayed_session = complete_path
+        proxy.session_read = threading.Event()
+        proxy.release_session = threading.Event()
+        try:
+            await open_room_in_document(demo)
+            assert await asyncio.to_thread(proxy.session_read.wait, 10), complete_path
+            await open_room_in_document(hr["id"])
+            await start_question(hr["title"])
+        finally:
+            proxy.release_session.set()
+            proxy.delayed_session = None
+        for _ in range(100):
+            if await evaluate(f"performance.getEntriesByName(location.origin + {json.dumps(complete_path)}).length"):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise RuntimeError("Demo completion response did not reach the browser")
+        await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        assert await evaluate("location.pathname") == f"/interview/room/{hr['id']}", await evaluate("location.pathname")
+
+        saved = await read_session(demo)
+        assert saved["status"] == "completed" and saved["duration_minutes"] == 3
+        assert saved["metadata"]["transcript"] == saved["metadata"]["messages"]
+        assert any(item["role"] == "user" for item in saved["metadata"]["transcript"])
+
+        proxy.fail_next_session = f"/api/v1/interview/sessions/{retry_demo}/complete"
+        await open_room_in_document(retry_demo)
+        await click_button("重试保存")
+        for _ in range(100):
+            if await evaluate("location.pathname + location.search") == "/interview/lobby?continuity=1":
+                break
+            await asyncio.sleep(0.1)
+        else:
+            raise RuntimeError("Acknowledged demo retry did not open the linked lobby")
+        saved = await read_session(retry_demo)
+        assert saved["status"] == "completed" and saved["duration_minutes"] == 3
+        assert proxy.fail_next_session is None
+        await evaluate("window.setInterval = window.originalInterval")
 
         try:
             for catalog_status in (200, 503):

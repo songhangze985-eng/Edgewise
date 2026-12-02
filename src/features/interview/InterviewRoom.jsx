@@ -96,6 +96,59 @@ const DEMO_SCRIPT = [
   { role: 'system', text: '示范观看结束。本次不计入合格激活指标。' },
 ]
 
+function formatTime(seconds) {
+  const minutes = Math.floor(seconds / 60)
+  return `${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
+}
+
+function DemoWatch({ session, elapsed, token }) {
+  const navigate = useNavigate()
+  const completePractice = useSessionStore((state) => state.completePractice)
+  const [startedAt] = useState(elapsed)
+  const [attempt, setAttempt] = useState(0)
+  const [error, setError] = useState('')
+  const remaining = Math.max(0, DEMO_WATCH_SECONDS - (elapsed - startedAt))
+  const watched = remaining === 0
+  const linked = session.metadata?.task_continuity === 'linked'
+
+  useEffect(() => {
+    if (!watched) return
+    let active = true
+    async function save() {
+      setError('')
+      try {
+        const saved = await completePractice(session.id, {
+          score: 0,
+          duration_minutes: DEMO_WATCH_SECONDS / 60,
+          dimensions: { expression: 0, logic: 0, leadership: 0, teamwork: 0, adaptability: 0 },
+          messages: DEMO_SCRIPT,
+          transcript: DEMO_SCRIPT,
+        }, token)
+        if (active && saved) {
+          showToast('示范观看已完成', 'success')
+          navigate(linked ? '/interview/lobby?continuity=1' : '/interview/lobby')
+        }
+      } catch (err) {
+        if (active) setError(getErrorMessage(err, '保存示范观看结果失败'))
+      }
+    }
+    save()
+    return () => { active = false }
+  }, [attempt, completePractice, linked, navigate, session.id, token, watched])
+
+  return (
+    <div className={styles['demo-strip']}>
+      <span className={styles['demo-tag']}>DEMO</span>
+      {error ? (
+        <>
+          <span role="alert">{error}</span>
+          <button type="button" onClick={() => setAttempt(n => n + 1)}>重试保存</button>
+        </>
+      ) : watched ? '正在保存示范观看结果…' : `示范观看 · 剩余 ${formatTime(remaining)}（无需输入）`}
+    </div>
+  )
+}
+
 function followupIntensityOff(sessionMeta) {
   const raw = sessionMeta?.metadata?.followup_intensity
   return raw === 'off' || raw === 0 || raw === '0'
@@ -153,9 +206,7 @@ export default function InterviewRoom({ sessionId }) {
   const pendingAfterReverseQaRef = useRef(null)
   const negotiationIntroRef = useRef('')
   const sessionRoundsRef = useRef(null)
-  const [demoMode, setDemoMode] = useState(false)
-  const [demoRemaining, setDemoRemaining] = useState(DEMO_WATCH_SECONDS)
-  const demoFinishedRef = useRef(false)
+  const demoMode = sessionMeta?.metadata?.participation_mode === 'demo'
   const messagesRef = useRef(mockMessages)
   const messagesEndRef = useRef(null)
   const timerRef = useRef(null)
@@ -492,7 +543,6 @@ export default function InterviewRoom({ sessionId }) {
         }
       }
       if (session.metadata?.participation_mode === 'demo') {
-        setDemoMode(true)
         setMessages(DEMO_SCRIPT)
         messagesRef.current = DEMO_SCRIPT
         setFinished(false)
@@ -609,12 +659,6 @@ export default function InterviewRoom({ sessionId }) {
       return next
     })
   }, [isNegotiationRound, interviewStarted, demoMode, roundIndex, currentRound?.negotiation])
-
-  const formatTime = (s) => {
-    const m = Math.floor(s / 60)
-    const sec = s % 60
-    return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
-  }
 
   const persistScore = async (score, dimensions, transcript, extraMetadata = {}) => {
     if (!sessionId || sessionId === 'new') return
@@ -1424,42 +1468,6 @@ export default function InterviewRoom({ sessionId }) {
     return () => clearInterval(tick)
   }, [pressureActive, answerTimerReady, isThinking, finished, qIndex])
 
-  useEffect(() => {
-    if (!demoMode || demoFinishedRef.current) return undefined
-    const tick = setInterval(() => {
-      setDemoRemaining((prev) => {
-        if (prev <= 1) {
-          clearInterval(tick)
-          if (!demoFinishedRef.current) {
-            demoFinishedRef.current = true
-            setFinished(true)
-            const dimensions = {
-              expression: 0,
-              logic: 0,
-              leadership: 0,
-              teamwork: 0,
-              adaptability: 0,
-            }
-            persistScore(0, dimensions, messagesRef.current).then(() => {
-              if (!ownsSession(token)) return
-              setShowResearchFollowup(false)
-              showToast('示范观看已完成', 'success')
-              const linked = sessionMeta?.metadata?.task_continuity === 'linked'
-              if (linked) {
-                navigate('/interview/lobby?continuity=1')
-              } else {
-                navigate('/interview/lobby')
-              }
-            })
-          }
-          return 0
-        }
-        return prev - 1
-      })
-    }, 1000)
-    return () => clearInterval(tick)
-  }, [demoMode, navigate, sessionMeta, token])
-
   const handleSend = () => {
     if (isSpeaking) stopTts()
     if (isNegotiationRound && interviewStarted && !negotiationDone) {
@@ -1632,12 +1640,7 @@ export default function InterviewRoom({ sessionId }) {
           </div>
         )}
 
-        {demoMode && (
-          <div className={styles['demo-strip']}>
-            <span className={styles['demo-tag']}>DEMO</span>
-            示范观看 · 剩余 {formatTime(demoRemaining)}（无需输入）
-          </div>
-        )}
+        {demoMode && <DemoWatch session={sessionMeta} elapsed={elapsed} token={token} />}
 
         {!demoMode && (
           <section className={styles['hero-question']} aria-labelledby="interview-hero-heading">

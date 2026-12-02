@@ -2463,6 +2463,9 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
             request(api_port, base + f"/interview/sessions/{interrupted_oneway['id']}/score-answer", {
                 "round_index": 0, "question_index": index, "answer_text": "我核对了原始记录，并请同事一起验证处理结果。",
             }, practice["access_token"])
+        demos = [request(api_port, base + "/interview/sessions", {
+            "type": "interview", "metadata": {"participation_mode": "demo", "task_continuity": continuity},
+        }, practice["access_token"])["id"] for continuity in ("independent", "linked")]
         legacy_english = request(api_port, base + "/interview/sessions", {
             "type": "interview", "metadata": {"lang": "en-US", "question_ids": ["removed-question"]},
         }, practice["access_token"])
@@ -2473,6 +2476,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                 "practice_account": practice,
                 "practice_question": {"id": personal["id"], "title": personal["title"]},
                 "interrupted_oneway_id": interrupted_oneway["id"],
+                "demo_ids": demos,
                 "legacy_english_id": legacy_english["id"],
                 "structured_id": structured_session["id"],
                 "other_structured_id": other_structured["id"],
