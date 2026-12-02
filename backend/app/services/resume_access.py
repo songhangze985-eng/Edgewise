@@ -66,3 +66,11 @@ async def checked_resume_metadata(
         if metadata.get("resume_id") != old_id:
             reusable = False
     return metadata if reusable else _without_resume_handoff(metadata)
+
+
+async def session_with_checked_resume(
+    redis: Redis, session: dict[str, Any], owner_id: str | None,
+) -> dict[str, Any]:
+    metadata = session.get("metadata") or {}
+    checked = await checked_resume_metadata(redis, owner_id, metadata)
+    return session if checked is metadata else {**session, "metadata": checked}

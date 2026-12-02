@@ -38,6 +38,7 @@ from app.research.pipeline import emit_server_event
 from app.research.survey_retirement import clear_survey_on_withdraw
 from app.services.referral_reward_service import apply_experiment_referral_incentive
 from app.services.research_consent_events import deliver_pending_consent_events, stage_consent_event
+from app.services.resume_access import session_with_checked_resume
 from app.services.research_posttest_events import POSTTEST_SUBMISSION_DOC_TYPE, deliver_posttest_open, posttest_submission_key
 from app.services.referral_service import ensure_user_invite_code
 
@@ -896,8 +897,17 @@ async def export_research_jsonl(redis: Redis, *, anonymize: bool) -> str:
         touchpoint = metadata.get("touchpoint") or {}
         consent = user_data.get("research_consent") or {}
         assignment = user_data.get("experiment_assignment") or {}
+        if anonymize:
+            exported_session = {
+                key: session.get(key)
+                for key in ("id", "type", "score", "duration_minutes", "status", "created_at", "completed_at")
+            }
+            exported_session["user_id"] = export_user_pseudonym(user_data["id"])
+        else:
+            checked = await session_with_checked_resume(redis, session, user_data["id"])
+            exported_session = session_without_research_internals(checked)
         document = {
-            "session": session_without_research_internals(session),
+            "session": exported_session,
             "research_export": {
                 "user_id": export_user_pseudonym(user_data["id"]) if anonymize else user_data["id"],
                 "consent_version": consent.get("version"),
@@ -931,12 +941,6 @@ async def export_research_jsonl(redis: Redis, *, anonymize: bool) -> str:
             },
         }
         if anonymize:
-            # The complete session and free-form metadata can contain direct identifiers.
-            document["session"] = {
-                key: session.get(key)
-                for key in ("id", "type", "score", "duration_minutes", "status", "created_at", "completed_at")
-            }
-            document["session"]["user_id"] = export_user_pseudonym(user_data["id"])
             research_export = document["research_export"]
             referred_by = research_export.get("referred_by")
             research_export["referred_by"] = export_user_pseudonym(str(referred_by)) if referred_by else None

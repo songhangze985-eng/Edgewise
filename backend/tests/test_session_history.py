@@ -73,3 +73,28 @@ class TestSessionHistory(unittest.IsolatedAsyncioTestCase):
         await set_json(self.redis, "session:mine", self.session("mine"))
         await mongo_store.upsert_by_cache_key("user:owner", {**owner, "research_consent": {"accepted": False}})
         self.assertEqual(await export_research_jsonl(self.redis, anonymize=False), "")
+
+    async def test_raw_export_checks_saved_resume_against_the_proven_session_owner(self):
+        await set_json(self.redis, "user:owner", {
+            "id": "owner", "research_consent": {"accepted": True, "accepted_at": "2026-01-01T00:00:00Z"},
+        })
+        for sid, resume_owner in (("mine", "owner"), ("retired", "other"), ("legacy", "owner")):
+            await set_json(self.redis, f"resume:{sid}", {"id": sid, "user_id": resume_owner})
+            session = {**self.session(sid), "legacy_extension": 1}
+            if sid == "legacy":
+                del session["user_id"]
+            session["metadata"].update({
+                "resume_id": sid,
+                "context_handoff": {"resume_json": {"resume_id": sid}, "lgd_report_json": {"topic": "复盘"}},
+            })
+            await set_json(self.redis, f"session:{sid}", session)
+            await index_add_user_session(self.redis, "owner", sid, 1)
+        lines = (await export_research_jsonl(self.redis, anonymize=False)).splitlines()
+        rows = {r["id"]: r for r in (json.loads(line)["session"] for line in lines)}
+        for sid in ("mine", "legacy"):
+            self.assertEqual(rows[sid]["metadata"]["context_handoff"]["resume_json"]["resume_id"], sid)
+        self.assertIsNone(rows["retired"]["metadata"]["resume_id"])
+        self.assertEqual(rows["retired"]["metadata"]["context_handoff"], {"lgd_report_json": {"topic": "复盘"}})
+        self.assertEqual(rows["retired"]["legacy_extension"], 1)
+        saved = await mongo_store.find_by_cache_key("session:retired")
+        self.assertEqual(saved["metadata"]["resume_id"], "retired")
