@@ -3,9 +3,11 @@ import graphlib
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
-from importlib.util import resolve_name
 from pathlib import Path
+
+from scripts.module_dependencies import backend_dependencies
 
 
 class TestArchitecture(unittest.TestCase):
@@ -28,35 +30,24 @@ assert mongo_store.fallback_reason == "driver_not_installed"
 
     def test_backend_import_boundaries(self):
         root = Path(__file__).resolve().parents[1]
-        graph = {}
-        for source in (root / "app").rglob("*.py"):
-            module = ".".join(source.relative_to(root).with_suffix("").parts)
-            package = module.rpartition(".")[0]
-            module = module.removesuffix(".__init__")
-            imports = set()
-            graph[module] = imports
+        graph, violations = backend_dependencies(root)
+        self.assertEqual(violations, [])
+        graphlib.TopologicalSorter(graph).prepare()
 
-            def collect(node):
-                if isinstance(node, ast.ImportFrom):
-                    base = resolve_name("." * node.level + (node.module or ""), package)
-                    targets = [base, *(f"{base}.{alias.name}" for alias in node.names)]
-                elif isinstance(node, ast.Import):
-                    targets = [alias.name for alias in node.names]
-                else:
-                    for child in ast.iter_child_nodes(node):
-                        collect(child)
-                    return
-                for target in targets:
-                    if module.startswith("app.services."):
-                        self.assertFalse(target == "app.api" or target.startswith("app.api."),
-                                         f"{module}:{node.lineno} imports {target}")
-                    if target != module:
-                        imports.add(target)
+    def test_import_graph_keeps_relative_and_deferred_imports_and_flags_cross_layer_cycles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backend = Path(directory) / "backend"
+            services = backend / "app/services"
+            services.mkdir(parents=True)
+            (backend / "app/api.py").write_text("from app.services import first\n")
+            (services / "first.py").write_text("def load():\n    from . import second\n")
+            (services / "second.py").write_text("from app import api\n")
+            graph, violations = backend_dependencies(backend)
 
-            collect(ast.parse(source.read_text(encoding="utf-8")))
-
-        resolved = {module: edges.intersection(graph) for module, edges in graph.items()}
-        graphlib.TopologicalSorter(resolved).prepare()
+        self.assertEqual(graph["backend/app/services/first.py"], ["backend/app/services/second.py"])
+        self.assertEqual(violations, ["backend/app/services/second.py:1 imports app.api"])
+        with self.assertRaises(graphlib.CycleError):
+            graphlib.TopologicalSorter(graph).prepare()
 
     def test_session_responses_use_the_shared_projection(self):
         root = Path(__file__).resolve().parents[1] / "app"

@@ -1,35 +1,12 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { parseSync } from 'vite'
+import { frontendDependencies } from '../scripts/module-dependencies.mjs'
 
 test('local JavaScript modules form an acyclic graph including lazy imports', () => {
-  const root = new URL('../src/', import.meta.url)
-  const files = new Set(fs.readdirSync(root, { recursive: true }).filter(file => /\.jsx?$/.test(file)))
-  const graph = new Map()
-  for (const file of files) {
-    const code = fs.readFileSync(new URL(file, root), 'utf8')
-    const parsed = parseSync(file, code)
-    assert.equal(parsed.errors.length, 0, file)
-    const edges = []
-    function collect(node) {
-      if (!node || typeof node !== 'object') return
-      if (['ImportDeclaration', 'ExportNamedDeclaration', 'ExportAllDeclaration', 'ImportExpression'].includes(node.type)) {
-        const request = node.source?.value
-        if (typeof request === 'string' && request.startsWith('.')) {
-          const base = path.join(path.dirname(file), request)
-          const target = [base, base + '.js', base + '.jsx', path.join(base, 'index.js'), path.join(base, 'index.jsx')]
-            .find(candidate => files.has(candidate))
-          if (target) edges.push(target)
-        }
-      }
-      Object.values(node).forEach(collect)
-    }
-    collect(parsed.program)
-    graph.set(file, edges)
-  }
-
+  const graph = frontendDependencies()
   const visited = new Set()
   const active = new Set()
   function visit(file) {
@@ -40,5 +17,24 @@ test('local JavaScript modules form an acyclic graph including lazy imports', ()
     active.delete(file)
     visited.add(file)
   }
-  for (const file of files) visit(file)
+  for (const file of graph.keys()) visit(file)
+})
+
+test('local imports include lazy loads, re-exports and shared JSON exactly once', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'edgewise-imports-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'src/lib'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'settings.json'), '{}')
+  fs.writeFileSync(path.join(root, 'src/lib/index.jsx'), 'export const value = 1')
+  fs.writeFileSync(path.join(root, 'src/lazy.js'), 'export default 1')
+  fs.writeFileSync(path.join(root, 'src/view.js'), `
+    export { value } from './lib'
+    import './lib/index.jsx'
+    export async function load() { return import('./lazy') }
+    import settings from '../settings.json' with { type: 'json' }
+  `)
+  const graph = frontendDependencies(root)
+  assert.deepEqual(graph.get('src/view.js'), ['settings.json', 'src/lazy.js', 'src/lib/index.jsx'])
+  assert.deepEqual(graph.get('settings.json'), [])
+  assert.deepEqual(graph.get('src/lib/index.jsx'), [])
 })
