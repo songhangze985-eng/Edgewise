@@ -1,0 +1,18 @@
+{
+  "default_round_count": 3,
+  "max_rounds": 5,
+  "default_names": ["初面 · 综合", "二面 · 专业", "终面 · 综合", "加面 · 深度", "终面 · 决策"],
+  "score_weights": [1, 1, 1, 1, 1],
+  "default_question_count": 3,
+  "max_questions_per_round": 8,
+  "default_mix": {"general": 1, "resume_specific": 1, "professional": 1},
+  "max_mix_weight": 8,
+  "default_type": "standard",
+  "types": [
+    {"id": "standard", "label": "综合/专业题"},
+    {"id": "hr", "label": "HR 面"},
+    {"id": "negotiation", "label": "谈薪模拟"},
+    {"id": "case", "label": "Case 分析"},
+    {"id": "system_design", "label": "系统设计"}
+  ]
+}

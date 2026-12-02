@@ -23,6 +23,12 @@ import {
 import {
   buildDefaultRounds,
   DEFAULT_ROUND_NAMES,
+  DEFAULT_ROUND_COUNT,
+  DEFAULT_ROUND_TYPE,
+  DEFAULT_MIX,
+  MAX_MIX_WEIGHT,
+  MAX_QUESTIONS_PER_ROUND,
+  ROUND_COUNT_OPTIONS,
   isCaseOnlyRounds,
   ROUND_TYPE_OPTIONS,
 } from '../../utils/interviewRounds'
@@ -121,8 +127,8 @@ export default function InterviewLobby() {
   const [experimentCtx, setExperimentCtx] = useState(null)
   const [continuityNote, setContinuityNote] = useState('')
   const [taskEntryNote, setTaskEntryNote] = useState('')
-  const [roundCount, setRoundCount] = useState(3)
-  const [rounds, setRounds] = useState(() => buildDefaultRounds(3))
+  const [roundCount, setRoundCount] = useState(DEFAULT_ROUND_COUNT)
+  const [rounds, setRounds] = useState(() => buildDefaultRounds())
   const [resumeTip, setResumeTip] = useState('')
   const [followupIntensity, setFollowupIntensity] = useState(null)
   const [jdSkipped, setJdSkipped] = useState(false)
@@ -370,7 +376,7 @@ export default function InterviewLobby() {
     setRounds((prev) =>
       prev.map((r, i) =>
         i === index
-          ? { ...r, mix: { ...r.mix, [key]: Math.max(0, Math.min(8, Number(value) || 0)) } }
+          ? { ...r, mix: { ...r.mix, [key]: Math.max(0, Math.min(MAX_MIX_WEIGHT, Number(value) || 0)) } }
           : r,
       ),
     )
@@ -489,7 +495,7 @@ export default function InterviewLobby() {
           ? [
               {
                 name: 'AI 初面',
-                question_count: Math.max(1, Math.min(8, oneWayQuestionCount)),
+                question_count: Math.max(1, Math.min(MAX_QUESTIONS_PER_ROUND, oneWayQuestionCount)),
                 mix: { general: 2, resume_specific: 1, professional: 0 },
                 type: 'standard',
                 reverse_qa: false,
@@ -499,7 +505,7 @@ export default function InterviewLobby() {
               name: r.name,
               question_count: r.type === 'negotiation' ? 1 : r.question_count,
               mix: { ...r.mix },
-              type: r.type || 'standard',
+              type: r.type || DEFAULT_ROUND_TYPE,
               reverse_qa: Boolean(r.reverse_qa),
             }))
       trackResearchEvent('interview.rounds.configured', {
@@ -971,11 +977,11 @@ export default function InterviewLobby() {
               <input
                 type="number"
                 min={1}
-                max={8}
+                max={MAX_QUESTIONS_PER_ROUND}
                 className={styles['round-num']}
                 value={oneWayQuestionCount}
                 onChange={(e) =>
-                  setOneWayQuestionCount(Math.max(1, Math.min(8, Number(e.target.value) || 3)))
+                  setOneWayQuestionCount(Math.max(1, Math.min(MAX_QUESTIONS_PER_ROUND, Number(e.target.value) || 3)))
                 }
               />
             </div>
@@ -992,7 +998,7 @@ export default function InterviewLobby() {
           <div className={styles.section}>
             <div className={styles['section-label']}>Step 3 · 面试轮数</div>
             <div className={styles['diff-row']}>
-              {[1, 2, 3, 4, 5].map((n) => (
+              {ROUND_COUNT_OPTIONS.map((n) => (
                 <button
                   key={n}
                   type="button"
@@ -1074,7 +1080,7 @@ export default function InterviewLobby() {
                   <span className={styles['round-field-label']}>轮次类型</span>
                   <select
                     className={styles['pos-input']}
-                    value={round.type || 'standard'}
+                    value={round.type || DEFAULT_ROUND_TYPE}
                     disabled={experimentPracticeLocked}
                     onChange={(e) => {
                       const type = e.target.value
@@ -1122,22 +1128,22 @@ export default function InterviewLobby() {
                   <input
                     type="number"
                     min={1}
-                    max={8}
+                    max={MAX_QUESTIONS_PER_ROUND}
                     className={styles['round-num']}
                     value={round.question_count}
                     onChange={(e) =>
                       updateRound(idx, {
-                        question_count: Math.max(1, Math.min(8, Number(e.target.value) || 1)),
+                        question_count: Math.max(1, Math.min(MAX_QUESTIONS_PER_ROUND, Number(e.target.value) || 1)),
                       })
                     }
                   />
                   · 比例 通用 : 简历 : 专业
-                  {(['general', 'resume_specific', 'professional']).map((k) => (
+                  {Object.keys(DEFAULT_MIX).map((k) => (
                     <input
                       key={k}
                       type="number"
                       min={0}
-                      max={8}
+                      max={MAX_MIX_WEIGHT}
                       className={styles['round-num']}
                       value={round.mix[k]}
                       onChange={(e) => updateRoundMix(idx, k, e.target.value)}
@@ -1160,12 +1166,12 @@ export default function InterviewLobby() {
                   <input
                     type="number"
                     min={1}
-                    max={8}
+                    max={MAX_QUESTIONS_PER_ROUND}
                     className={styles['round-num']}
                     value={round.question_count}
                     onChange={(e) =>
                       updateRound(idx, {
-                        question_count: Math.max(1, Math.min(8, Number(e.target.value) || 1)),
+                        question_count: Math.max(1, Math.min(MAX_QUESTIONS_PER_ROUND, Number(e.target.value) || 1)),
                       })
                     }
                   />

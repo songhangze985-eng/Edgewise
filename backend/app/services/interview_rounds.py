@@ -10,7 +10,11 @@ from redis.asyncio import Redis
 
 from app.services.resume_questions import visible_question_catalog
 from app.services.hr_questions import hr_question_session_item, pick_hr_questions
-from app.services.interview_config import DEFAULT_MIX, DEFAULT_ROUND_NAMES, ROUNDS_FORCED_BY_ARM
+from app.data.interview_rounds import (
+    DEFAULT_MIX, DEFAULT_QUESTION_COUNT, DEFAULT_ROUND_COUNT, DEFAULT_ROUND_NAMES, DEFAULT_ROUND_TYPE,
+    MAX_QUESTIONS_PER_ROUND, MAX_ROUNDS, ROUND_TYPES,
+)
+from app.services.interview_config import ROUNDS_FORCED_BY_ARM
 from app.services.job_service import annotate_overlap_deep_dig, build_gap_fill_session_question
 from app.services.negotiation_engine import init_negotiation_block
 from app.services.case_flow import build_case_question_item, get_case_definition, pick_default_case_id
@@ -126,36 +130,26 @@ def normalize_round_configs(
         ]
 
     if not rounds:
-        rounds = []
-        for i in range(3):
-            rounds.append(
-                {
-                    "name": DEFAULT_ROUND_NAMES[i],
-                    "question_count": 3,
-                    "mix": dict(DEFAULT_MIX),
-                }
-            )
+        rounds = [{} for _ in range(DEFAULT_ROUND_COUNT)]
 
     normalized: list[dict[str, Any]] = []
-    for i, raw in enumerate(rounds[:5]):
+    for i, raw in enumerate(rounds[:MAX_ROUNDS]):
         mix = raw.get("mix") or DEFAULT_MIX
-        round_type = raw.get("type") or "standard"
-        if round_type not in ("standard", "hr", "negotiation", "case", "system_design"):
-            round_type = "standard"
-        q_count = max(1, min(8, int(raw.get("question_count") or 3)))
+        round_type = raw.get("type") or DEFAULT_ROUND_TYPE
+        if round_type not in ROUND_TYPES:
+            round_type = DEFAULT_ROUND_TYPE
+        q_count = max(1, min(MAX_QUESTIONS_PER_ROUND, int(raw.get("question_count") or DEFAULT_QUESTION_COUNT)))
         if round_type == "negotiation":
             q_count = 0
         if round_type in ("case", "system_design"):
             q_count = 1
         entry: dict[str, Any] = {
-            "name": raw.get("name") or DEFAULT_ROUND_NAMES[min(i, len(DEFAULT_ROUND_NAMES) - 1)],
+            "name": raw.get("name") or (DEFAULT_ROUND_NAMES[i] if i < len(DEFAULT_ROUND_NAMES) else f"第 {i + 1} 轮"),
             "question_count": q_count,
             "type": round_type,
             "reverse_qa": bool(raw.get("reverse_qa")),
             "mix": {
-                "general": max(0, int(mix.get("general", 1))),
-                "resume_specific": max(0, int(mix.get("resume_specific", 1))),
-                "professional": max(0, int(mix.get("professional", 1))),
+                key: max(0, int(mix.get(key, default))) for key, default in DEFAULT_MIX.items()
             },
         }
         if raw.get("case_id"):
@@ -165,16 +159,12 @@ def normalize_round_configs(
 
 
 def _allocate_slots(question_count: int, mix: dict[str, int]) -> dict[str, int]:
-    total_ratio = mix["general"] + mix["resume_specific"] + mix["professional"]
+    total_ratio = sum(mix[key] for key in DEFAULT_MIX)
     if total_ratio <= 0:
-        mix = dict(DEFAULT_MIX)
-        total_ratio = 3
+        mix = DEFAULT_MIX
+        total_ratio = sum(mix.values())
 
-    raw = {
-        "general": question_count * mix["general"] / total_ratio,
-        "resume_specific": question_count * mix["resume_specific"] / total_ratio,
-        "professional": question_count * mix["professional"] / total_ratio,
-    }
+    raw = {key: question_count * mix[key] / total_ratio for key in DEFAULT_MIX}
     counts = {k: int(raw[k]) for k in raw}
     remainder = question_count - sum(counts.values())
     order = sorted(raw.keys(), key=lambda k: raw[k] - counts[k], reverse=True)
@@ -348,9 +338,9 @@ async def build_session_rounds(
         jd_only_terms = list(jd_match.get("jd_only") or [])
 
     for cfg in round_configs:
-        round_type = cfg.get("type") or "standard"
+        round_type = cfg.get("type") or DEFAULT_ROUND_TYPE
         if round_type == "hr":
-            hr_picks = pick_hr_questions(cfg.get("question_count") or 3)
+            hr_picks = pick_hr_questions(cfg.get("question_count") or DEFAULT_QUESTION_COUNT)
             question_items = [hr_question_session_item(q) for q in hr_picks]
             session_rounds.append(
                 {

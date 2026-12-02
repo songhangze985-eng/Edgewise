@@ -9,6 +9,8 @@ from typing import Any
 
 import yaml
 
+from app.data.interview_rounds import MAX_QUESTIONS_PER_ROUND
+
 HR_QUESTIONS_PATH = Path(__file__).resolve().parent.parent / "data" / "hr_questions.yaml"
 
 THEME_ORDER = ("motivation", "stability", "city", "salary_expectation", "personal")
@@ -27,7 +29,7 @@ def load_hr_catalog() -> dict[str, list[dict[str, Any]]]:
 def pick_hr_questions(question_count: int) -> list[dict[str, Any]]:
     """Pick HR questions covering core themes; personal items optional."""
     catalog = load_hr_catalog()
-    count = max(1, min(8, question_count))
+    count = max(1, min(MAX_QUESTIONS_PER_ROUND, question_count))
     picked: list[dict[str, Any]] = []
     used_ids: set[str] = set()
 

@@ -4,6 +4,10 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.data.interview_rounds import (
+    DEFAULT_MIX, DEFAULT_QUESTION_COUNT, DEFAULT_ROUND_TYPE, MAX_MIX_WEIGHT, MAX_QUESTIONS_PER_ROUND,
+    MAX_ROUNDS, ROUND_TYPES,
+)
 from app.models.session_records import session_without_research_internals
 
 
@@ -312,18 +316,18 @@ class LgdRoomResponse(APIModel):
 
 
 class InterviewRoundMix(APIModel):
-    general: int = Field(default=1, ge=0, le=8)
-    resume_specific: int = Field(default=1, ge=0, le=8)
-    professional: int = Field(default=1, ge=0, le=8)
+    general: int = Field(default=DEFAULT_MIX["general"], ge=0, le=MAX_MIX_WEIGHT)
+    resume_specific: int = Field(default=DEFAULT_MIX["resume_specific"], ge=0, le=MAX_MIX_WEIGHT)
+    professional: int = Field(default=DEFAULT_MIX["professional"], ge=0, le=MAX_MIX_WEIGHT)
 
 
 class InterviewRoundConfig(APIModel):
     name: str = Field(min_length=1, max_length=80)
-    question_count: int = Field(default=3, ge=1, le=8)
+    question_count: int = Field(default=DEFAULT_QUESTION_COUNT, ge=1, le=MAX_QUESTIONS_PER_ROUND)
     mix: InterviewRoundMix = Field(default_factory=InterviewRoundMix)
     type: str = Field(
-        default="standard",
-        pattern=r"^(standard|hr|negotiation|case|system_design)$",
+        default=DEFAULT_ROUND_TYPE,
+        pattern=rf"^({'|'.join(ROUND_TYPES)})$",
     )
     reverse_qa: bool = False
     case_id: str | None = Field(default=None, max_length=80)
@@ -339,24 +343,24 @@ class CaseSessionCreate(APIModel):
 
 
 class CaseClarifyRequest(APIModel):
-    round_index: int = Field(ge=0, le=4)
+    round_index: int = Field(ge=0, le=MAX_ROUNDS - 1)
     text: str = Field(min_length=1, max_length=2000)
 
 
 class CaseStepCompleteRequest(APIModel):
-    round_index: int = Field(ge=0, le=4)
+    round_index: int = Field(ge=0, le=MAX_ROUNDS - 1)
     step_id: str = Field(min_length=2, max_length=40)
     answer: str = Field(max_length=12000)
     whiteboard_snapshot: dict[str, Any] | None = None
 
 
 class NegotiationTurnRequest(APIModel):
-    round_index: int = Field(ge=0, le=4)
+    round_index: int = Field(ge=0, le=MAX_ROUNDS - 1)
     message: str = Field(min_length=1, max_length=4000)
 
 
 class ReverseQaSubmit(APIModel):
-    round_index: int = Field(ge=0, le=4)
+    round_index: int = Field(ge=0, le=MAX_ROUNDS - 1)
     questions: list[str] = Field(default_factory=list, max_length=3)
 
 
@@ -416,13 +420,13 @@ class InterviewSessionCreate(APIModel):
     topic: str | None = Field(default=None, max_length=200)
     question_id: str | None = Field(default=None, max_length=50)
     job_id: str | None = Field(default=None, max_length=64)
-    rounds: list[InterviewRoundConfig] | None = Field(default=None, max_length=5)
+    rounds: list[InterviewRoundConfig] | None = Field(default=None, max_length=MAX_ROUNDS)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class InterviewAnswerScoreRequest(APIModel):
-    round_index: int = Field(ge=0, le=4)
-    question_index: int = Field(ge=0, le=7)
+    round_index: int = Field(ge=0, le=MAX_ROUNDS - 1)
+    question_index: int = Field(ge=0, le=MAX_QUESTIONS_PER_ROUND - 1)
     answer_text: str = Field(max_length=8000)
     stt_failed: bool = False
     declined_personal: bool = False
@@ -434,8 +438,8 @@ class InterviewAnswerScoreRequest(APIModel):
 
 
 class QuestionAttemptRequest(APIModel):
-    round_index: int = Field(ge=0, le=4)
-    question_index: int = Field(ge=0, le=7)
+    round_index: int = Field(ge=0, le=MAX_ROUNDS - 1)
+    question_index: int = Field(ge=0, le=MAX_QUESTIONS_PER_ROUND - 1)
     answer_text: str = Field(max_length=8000)
     stt_failed: bool = False
     speech: dict[str, Any] | None = None
@@ -443,8 +447,8 @@ class QuestionAttemptRequest(APIModel):
 
 
 class RevisionDecisionRequest(APIModel):
-    round_index: int = Field(ge=0, le=4)
-    question_index: int = Field(ge=0, le=7)
+    round_index: int = Field(ge=0, le=MAX_ROUNDS - 1)
+    question_index: int = Field(ge=0, le=MAX_QUESTIONS_PER_ROUND - 1)
     decision: str = Field(pattern=r"^(revise|decline|skip)$")
     revised_text: str | None = Field(default=None, max_length=8000)
     decline_reason: str | None = Field(default=None, max_length=500)
@@ -453,8 +457,8 @@ class RevisionDecisionRequest(APIModel):
 
 
 class FollowupRequest(APIModel):
-    round_index: int = Field(ge=0, le=4)
-    question_index: int = Field(ge=0, le=7)
+    round_index: int = Field(ge=0, le=MAX_ROUNDS - 1)
+    question_index: int = Field(ge=0, le=MAX_QUESTIONS_PER_ROUND - 1)
     answer_text: str | None = Field(default=None, max_length=8000)
     layer: int | None = Field(default=None, ge=1, le=3)
     stt_failed: bool = False

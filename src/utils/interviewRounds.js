@@ -1,38 +1,31 @@
-export const DEFAULT_ROUND_NAMES = [
-  '初面 · 综合',
-  '二面 · 专业',
-  '终面 · 综合',
-  '加面 · 深度',
-  '终面 · 决策',
-]
+import rules from '../../backend/app/data/interview_rounds.json' with { type: 'json' }
 
-export const DEFAULT_MIX = { general: 1, resume_specific: 1, professional: 1 }
-
-export const ROUND_TYPE_OPTIONS = [
-  { id: 'standard', label: '综合/专业题' },
-  { id: 'hr', label: 'HR 面' },
-  { id: 'negotiation', label: '谈薪模拟' },
-  { id: 'case', label: 'Case 分析' },
-  { id: 'system_design', label: '系统设计' },
-]
+export const DEFAULT_ROUND_NAMES = rules.default_names
+export const DEFAULT_MIX = rules.default_mix
+export const ROUND_TYPE_OPTIONS = rules.types
+export const ROUND_COUNT_OPTIONS = Array.from({ length: rules.max_rounds }, (_, i) => i + 1)
+export const DEFAULT_ROUND_COUNT = rules.default_round_count
+export const DEFAULT_ROUND_TYPE = rules.default_type
+export const MAX_QUESTIONS_PER_ROUND = rules.max_questions_per_round
+export const MAX_MIX_WEIGHT = rules.max_mix_weight
 
 export function isCaseOnlyRounds(rounds) {
   if (!rounds?.length) return false
   return rounds.every((r) => r.type === 'case' || r.type === 'system_design')
 }
 
-export function buildDefaultRounds(count = 3) {
+export function buildDefaultRounds(count = DEFAULT_ROUND_COUNT) {
   return Array.from({ length: count }, (_, i) => ({
     name: DEFAULT_ROUND_NAMES[i] || `第 ${i + 1} 轮`,
-    question_count: 3,
+    question_count: rules.default_question_count,
     mix: { ...DEFAULT_MIX },
-    type: 'standard',
+    type: DEFAULT_ROUND_TYPE,
     reverse_qa: false,
   }))
 }
 
 /** Weighted final score from completed rounds (equal weights by default). */
-export function computeWeightedRoundScore(rounds, weights = [1, 1, 1, 1, 1]) {
+export function computeWeightedRoundScore(rounds, weights = rules.score_weights) {
   if (!rounds?.length) return null
   let totalW = 0
   let weighted = 0

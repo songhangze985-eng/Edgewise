@@ -16,7 +16,7 @@ from app.services.session_access import build_session_response, require_accessib
 from app.services.session_research_delivery import update_practice_with_events
 from app.services.answer_validity import assess_answer
 from app.services.copilot_triage import get_copilot_practice_attribution
-from app.services.interview_config import ROUND_WEIGHTS
+from app.data.interview_rounds import ROUND_WEIGHTS
 from app.services.interview_rounds import build_session_rounds, normalize_round_configs
 from app.services.job_service import build_job_resume_match, get_job_for_user
 from app.services.logic_scorer import score_logic_answer
