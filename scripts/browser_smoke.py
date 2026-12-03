@@ -122,6 +122,26 @@ async def exercise(websocket_url):
             await evaluate(f"""history.pushState(history.state, '', {json.dumps(path)});
                 dispatchEvent(new PopStateEvent('popstate', {{state: history.state}}))""")
 
+        async def click_button(label):
+            for _ in range(100):
+                clicked = await evaluate(f"""(() => {{
+                    const button = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === {json.dumps(label)});
+                    if (!button) return false;
+                    button.click();
+                    return true;
+                }})()""")
+                if clicked:
+                    return
+                await asyncio.sleep(0.1)
+            observed = await evaluate("({path: location.pathname, text: document.body.innerText.slice(0, 900)})")
+            exceptions = [e["exceptionDetails"]["text"] for e in errors if "exceptionDetails" in e]
+            raise RuntimeError(f"Button {label} missing: {observed}, {exceptions[-1:]}")
+
+        async def read_session(room_id):
+            return await evaluate(f"""fetch('/api/v1/interview/sessions/{room_id}', {{
+                headers: {{Authorization: 'Bearer ' + JSON.parse(localStorage.getItem('edgewise-auth')).state.accessToken}}
+            }}).then(r => r.json())""")
+
         login_script = await login_on_navigation(config["user"], config["token"])
         await call("Page.navigate", {"url": f"http://127.0.0.1:{proxy.server_port}/interview/room/new"})
         for _ in range(150):
@@ -281,6 +301,30 @@ async def exercise(websocket_url):
                 await asyncio.sleep(0.1)
             assert state == {"kinds": ["hr"] + ["standard"] * (count - 1), "reverse": True}, state
 
+        await evaluate("performance.clearResourceTimings()")
+        await open_path_in_document("/challenge")
+        await click_button("投递入场 · 开始一血通关")
+        await click_button("释放简历 · 进入 LGD 群面")
+        for _ in range(100):
+            completed_path = await evaluate(r"""performance.getEntriesByType('resource')
+                .map(entry => new URL(entry.name).pathname)
+                .find(path => /^\/api\/v1\/interview\/sessions\/[^/]+\/complete$/.test(path))""")
+            if completed_path:
+                break
+            await asyncio.sleep(0.1)
+        else:
+            raise AssertionError("The challenge failed to save the first-stage result")
+        challenge = await read_session(completed_path.split("/")[-2])
+        assert challenge["metadata"]["permadeath_outcome"] == "gameover"
+        for _ in range(100):
+            if await evaluate("""performance.getEntriesByType('resource')
+                .map(entry => new URL(entry.name))
+                .some(url => url.pathname.endsWith('/research/survey/pending') && url.searchParams.get('context') === 'challenge')"""):
+                break
+            await asyncio.sleep(0.1)
+        else:
+            raise AssertionError("A saved challenge outcome did not trigger the survey check")
+
         await call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": login_script["identifier"]})
         await login_on_navigation(config["practice_account"]["user"], config["practice_account"]["access_token"])
         await call("Page.addScriptToEvaluateOnNewDocument", {
@@ -288,21 +332,6 @@ async def exercise(websocket_url):
         })
         question = config["practice_question"]
         await call("Page.navigate", {"url": f"http://127.0.0.1:{proxy.server_port}/questions/{question['id']}"})
-        async def click_button(label):
-            for _ in range(100):
-                clicked = await evaluate(f"""(() => {{
-                    const button = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === {json.dumps(label)});
-                    if (!button) return false;
-                    button.click();
-                    return true;
-                }})()""")
-                if clicked:
-                    return
-                await asyncio.sleep(0.1)
-            observed = await evaluate("({path: location.pathname, text: document.body.innerText.slice(0, 900)})")
-            exceptions = [e["exceptionDetails"]["text"] for e in errors if "exceptionDetails" in e]
-            raise RuntimeError(f"Button {label} missing: {observed}, {exceptions[-1:]}")
-
         async def start_question(title):
             await click_button("开始面试")
             for _ in range(30):
@@ -316,11 +345,6 @@ async def exercise(websocket_url):
         await click_button("用这题练习")
         await start_question(question["title"])
         session_id = await evaluate("location.pathname.split('/').pop()")
-        async def read_session(room_id):
-            return await evaluate(f"""fetch('/api/v1/interview/sessions/{room_id}', {{
-                headers: {{Authorization: 'Bearer ' + JSON.parse(localStorage.getItem('edgewise-auth')).state.accessToken}}
-            }}).then(r => r.json())""")
-
         saved = await read_session(session_id)
         assert saved["metadata"]["question_ids"] == [question["id"]], saved["metadata"]["question_ids"]
 

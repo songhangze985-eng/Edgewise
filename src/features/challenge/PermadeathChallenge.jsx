@@ -23,7 +23,7 @@ import { getErrorMessage } from '../../api/client'
 import useResumeStore from '../../stores/resumeStore'
 import useAuthStore, { ownsSession, requestForSession } from '../../stores/authStore'
 import useSessionStore from '../../stores/sessionStore'
-import useSurveyStore from '../../stores/surveyStore'
+import { triggerSurveyCheck } from '../../stores/surveyStore'
 import useSettingsStore from '../../stores/settingsStore'
 import useSpeechToText from '../../hooks/useSpeechToText'
 import useTTS from '../../hooks/useTTS'
@@ -367,7 +367,7 @@ export default function PermadeathChallenge() {
           score: avgScore,
           pass_line: passLine,
         })
-        useSurveyStore.getState().checkPending('challenge')
+        triggerSurveyCheck('challenge')
       } catch {
         /* ignore completion errors */
       }
@@ -404,7 +404,6 @@ export default function PermadeathChallenge() {
         },
         {
           name: 'HR 终面 · 稳定性/实习时长/薪资/文化综合核验',
-          question_count: 0,
           type: 'negotiation',
         },
       ]
