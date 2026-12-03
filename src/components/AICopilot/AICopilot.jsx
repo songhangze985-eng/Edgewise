@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useId } from 'react'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import styles from './AICopilot.module.css'
 import {
   clearCopilotMemory,
@@ -117,8 +117,7 @@ function microTaskGapNote(need, answer) {
   return '可以带着这句话进入完整练习，继续展开细节。'
 }
 
-export default function AICopilot() {
-  const location = useLocation()
+export default function AICopilot({ elevatedFab }) {
   const navigate = useNavigate()
   const [isOpen, setIsOpen] = useState(false)
   const [isClosing, setIsClosing] = useState(false)
@@ -134,17 +133,6 @@ export default function AICopilot() {
   const [memoryCtx, setMemoryCtx] = useState(null)
   const sessionNoRecommendRef = useRef(false)
   const messagesEndRef = useRef(null)
-
-  const elevatedFab = [
-    '/interview/room',
-    '/interview/oneway',
-    '/interview/structured/',
-    '/case/room',
-    '/lgd/room',
-    '/challenge',
-    '/studio',
-  ].some((prefix) => location.pathname.startsWith(prefix))
-    || location.pathname.includes('/questions/')
 
   const resetFlow = useCallback(() => {
     setStep('intake')

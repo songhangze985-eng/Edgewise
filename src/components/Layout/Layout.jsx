@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo, useRef } from 'react'
+import { useEffect, useState, useRef } from 'react'
 import { Outlet, useLocation } from 'react-router-dom'
 import Sidebar from './Sidebar'
 import LazyThreeBackground from '../ThreeBackground/LazyThreeBackground'
@@ -14,7 +14,7 @@ import useSurveyStore from '../../stores/surveyStore'
 import useSettingsStore from '../../stores/settingsStore'
 import MobileTabBar from './MobileTabBar'
 import OfflineNotice from '../OfflineNotice/OfflineNotice'
-import { isImmersiveRoute } from './navConfig'
+import { getRouteLayout } from './routeLayout'
 import { useIsMobileLayout } from '../../hooks/useMediaQuery'
 import { useEffectiveReduceMotion } from '../../hooks/useEffectiveReduceMotion'
 import styles from './Layout.module.css'
@@ -61,9 +61,8 @@ function ResearchExperimentGate() {
   )
 }
 
-function MicroSurveyGate() {
+function MicroSurveyGate({ isBlocked }) {
   const user = useAuthStore((s) => s.user)
-  const location = useLocation()
   const checkPending = useSurveyStore((s) => s.checkPending)
   const busy = useSurveyStore((s) => s.loading || s.submitting)
   const checkedScope = useRef(null)
@@ -71,11 +70,6 @@ function MicroSurveyGate() {
   const scope = user?.id && consent?.accepted && !consent.withdrawnAt && consent.acceptedAt
     ? `${user.id}:${consent.acceptedAt}`
     : null
-
-  const isBlocked =
-    location.pathname.startsWith('/interview/room')
-    || location.pathname.startsWith('/interview/oneway')
-    || location.pathname.startsWith('/lgd/room')
 
   useEffect(() => {
     if (!scope) checkedScope.current = null
@@ -98,22 +92,10 @@ export default function Layout() {
 
   const isMobileLayout = useIsMobileLayout()
 
-  const threeBackgroundMode = useMemo(() => {
-    const path = location.pathname
-    if (isMobileLayout) return 'off'
-    if (
-      path.startsWith('/interview/room')
-      || path.startsWith('/interview/oneway')
-      || path.startsWith('/interview/structured/')
-      || path.startsWith('/lgd/room')
-      || path.startsWith('/coding/')
-      || path.startsWith('/case/room')
-      || path.startsWith('/questions/')
-    ) {
-      return 'off'
-    }
-    return prefersReducedMotion ? 'static' : 'active'
-  }, [location.pathname, prefersReducedMotion, isMobileLayout])
+  const route = getRouteLayout(location.pathname)
+  const threeBackgroundMode = isMobileLayout || !route.allowBackground
+    ? 'off'
+    : prefersReducedMotion ? 'static' : 'active'
 
   const toggleSidebar = () => {
     setSidebarCollapsed((prev) => {
@@ -142,18 +124,12 @@ export default function Layout() {
           </ErrorBoundary>
         </div>
       </main>
-      {aiCopilotEnabled
-        && !location.pathname.startsWith('/interview/room')
-        && !location.pathname.startsWith('/interview/oneway')
-        && !location.pathname.startsWith('/interview/structured/')
-        && !location.pathname.startsWith('/coding/')
-        && !location.pathname.startsWith('/research/posttest')
-        && !location.pathname.startsWith('/management') && <AICopilot />}
+      {aiCopilotEnabled && route.copilot !== 'hidden' && <AICopilot elevatedFab={route.copilot === 'elevated'} />}
       <Toast />
       <ResearchConsentGate />
       <ResearchExperimentGate />
-      <MicroSurveyGate />
-      {!isImmersiveRoute(location.pathname) && <MobileTabBar />}
+      <MicroSurveyGate isBlocked={route.surveyBlocked} />
+      {!route.hideMobileTabs && <MobileTabBar />}
       <OfflineNotice />
     </div>
   )

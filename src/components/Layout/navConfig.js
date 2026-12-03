@@ -55,17 +55,6 @@ export function isPracticeRoute(pathname) {
   })
 }
 
-export function isImmersiveRoute(pathname) {
-  return (
-    pathname.startsWith('/interview/room/')
-    || pathname.startsWith('/interview/oneway/')
-    || (pathname.startsWith('/interview/structured/') && !pathname.includes('/lobby'))
-    || pathname.startsWith('/lgd/room/')
-    || (pathname.startsWith('/coding/') && !pathname.startsWith('/coding/lobby'))
-    || (pathname.startsWith('/case/room/'))
-  )
-}
-
 export function isMobileTabActive(tabId, pathname) {
   switch (tabId) {
     case 'overview':

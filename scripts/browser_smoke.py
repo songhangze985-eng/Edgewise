@@ -118,8 +118,23 @@ async def exercise(websocket_url):
                 "source": f"localStorage.setItem('edgewise-auth', {json.dumps(auth)});",
             })
 
+        async def open_path_in_document(path):
+            await evaluate(f"""history.pushState(history.state, '', {json.dumps(path)});
+                dispatchEvent(new PopStateEvent('popstate', {{state: history.state}}))""")
+
         login_script = await login_on_navigation(config["user"], config["token"])
-        await call("Page.navigate", {"url": f"http://127.0.0.1:{proxy.server_port}/"})
+        await call("Page.navigate", {"url": f"http://127.0.0.1:{proxy.server_port}/interview/room/new"})
+        for _ in range(150):
+            if await evaluate("""Boolean(document.querySelector('button[aria-label="开始面试"]'))"""):
+                break
+            await asyncio.sleep(0.1)
+        else:
+            raise RuntimeError("Interview room did not render before checking its layout")
+        assert not await evaluate("""Boolean(document.querySelector(
+            '[aria-labelledby="micro-survey-modal-title"], [aria-label="AI Copilot 准备诊断助手"], nav[aria-label="主导航"]'))""")
+        assert not await evaluate("""performance.getEntriesByType('resource')
+            .some(entry => new URL(entry.name).pathname.endsWith('/research/survey/pending'))""")
+        await open_path_in_document("/")
         for _ in range(150):
             found = await evaluate("Boolean(document.querySelector('[aria-labelledby=\"micro-survey-modal-title\"] button[role=radio]'))")
             if found:
@@ -310,9 +325,7 @@ async def exercise(websocket_url):
         assert saved["metadata"]["question_ids"] == [question["id"]], saved["metadata"]["question_ids"]
 
         async def open_room_in_document(room_id, mode="room"):
-            path = json.dumps(f"/interview/{mode}/{room_id}")
-            await evaluate(f"""history.pushState(history.state, '', {path});
-                dispatchEvent(new PopStateEvent('popstate', {{state: history.state}}))""")
+            await open_path_in_document(f"/interview/{mode}/{room_id}")
 
         await evaluate("document.querySelector('textarea').focus()")
         await call("Input.insertText", {"text": "本场未提交的回答"})

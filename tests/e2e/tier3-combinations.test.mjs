@@ -3,6 +3,7 @@
  * 20 discrete tests verifying multi-module interactions, route guards, modal triggers, and store coherence.
  */
 
+import { getRouteLayout } from '../../src/components/Layout/routeLayout.js'
 import { createSuite, readSource, parseAppRoutes, assert } from './harness.mjs'
 
 export const tier3Suite = createSuite('Tier 3: Cross-Feature Combinations', 3)
@@ -72,18 +73,12 @@ tier3Suite.test('T3.06: Modal state lifecycle resets cleanly upon navigation', (
 // 4. Global MicroSurveyGate Route Suppression Rules
 // ============================================================================
 tier3Suite.test('T3.07: MicroSurveyGate strictly suppresses survey in interview & LGD simulation rooms', () => {
-  const blockedPrefixes = ['/interview/room', '/interview/oneway', '/lgd/room']
-  function isRouteBlocked(pathname) {
-    return blockedPrefixes.some(p => pathname.startsWith(p))
+  for (const path of ['/interview/room/session-123', '/interview/oneway/456', '/lgd/room/room-789']) {
+    assert.strictEqual(getRouteLayout(path).surveyBlocked, true, path)
   }
-
-  assert.strictEqual(isRouteBlocked('/interview/room/session-123'), true, 'Blocked in 1v1 interview room')
-  assert.strictEqual(isRouteBlocked('/interview/oneway/456'), true, 'Blocked in one-way room')
-  assert.strictEqual(isRouteBlocked('/lgd/room/room-789'), true, 'Blocked in LGD room')
-  assert.strictEqual(isRouteBlocked('/'), false, 'Allowed on Workbench Dashboard')
-  assert.strictEqual(isRouteBlocked('/questions'), false, 'Allowed on Question Bank')
-  assert.strictEqual(isRouteBlocked('/profile'), false, 'Allowed on Profile')
-  assert.strictEqual(isRouteBlocked('/tasks'), false, 'Allowed on Task directory')
+  for (const path of ['/', '/questions', '/profile', '/tasks', '/interview/structured/session-123', '/case/room/456']) {
+    assert.strictEqual(getRouteLayout(path).surveyBlocked, false, path)
+  }
 })
 
 tier3Suite.test('T3.08: MicroSurveyGate requires user research consent acceptance', () => {
