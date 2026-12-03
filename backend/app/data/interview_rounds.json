@@ -5,6 +5,7 @@
   "score_weights": [1, 1, 1, 1, 1],
   "default_question_count": 3,
   "max_questions_per_round": 8,
+  "open_question_types": ["general", "resume_specific"],
   "default_mix": {"general": 1, "resume_specific": 1, "professional": 1},
   "max_mix_weight": 8,
   "default_type": "standard",

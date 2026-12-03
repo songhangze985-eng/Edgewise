@@ -6,8 +6,8 @@ import re
 from abc import ABC, abstractmethod
 from typing import Any
 
+from app.data.interview_rounds import OPEN_QUESTION_TYPES
 from app.services.logic_scorer import score_logic_answer
-from app.services.session_questions import OPEN_TYPES
 
 PROBE_BY_GAP: dict[str, str] = {
     "contribution": "在这段经历里，你个人具体负责哪一部分、采取了哪些行动？",
@@ -102,7 +102,7 @@ class RuleFeedbackProvider(FeedbackProvider):
         question_type: str,
     ) -> dict[str, Any] | None:
         trimmed = (answer_text or "").strip()
-        if not trimmed or question_type not in OPEN_TYPES:
+        if not trimmed or question_type not in OPEN_QUESTION_TYPES:
             return None
 
         logic = score_logic_answer(

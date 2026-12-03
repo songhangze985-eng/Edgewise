@@ -5,6 +5,7 @@ import { createSession } from '../../api/interview'
 import { createCodingSession } from '../../api/coding'
 import { getErrorMessage } from '../../api/client'
 import { showToast } from '../../stores/toastStore'
+import { isOpenQuestionType } from '../../utils/interviewRounds'
 import { questionDifficultyCode } from '../../utils/questionDifficulty'
 import PageBar from '../../components/ui/PageBar'
 import styles from './QuestionDetail.module.css'
@@ -89,7 +90,7 @@ export default function QuestionDetail() {
   const star = question.star || {}
   const history = question.history || []
   const related = question.related || []
-  const isOpenQuestion = question.type === 'general' || question.type === 'resume_specific'
+  const isOpenQuestion = isOpenQuestionType(question.type)
 
   return (
     <div className={styles.page}>

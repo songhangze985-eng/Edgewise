@@ -9,11 +9,12 @@ from uuid import uuid4
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
+from app.data.interview_rounds import OPEN_QUESTION_TYPES
 from app.core.storage_keys import USER_REVISION_STATS_SUFFIX
 from app.models.schemas import UserInDB
 from app.services.round_scoring import recompute_round_score
 from app.services.session_access import update_accessible_session
-from app.services.session_questions import OPEN_TYPES, find_session_question, is_assigned_practice
+from app.services.session_questions import find_session_question, is_assigned_practice
 from app.services.answer_scoring import apply_standard_answer_score
 from app.services.answer_validity import assess_answer
 from app.services.revision_feedback import default_feedback_provider
@@ -98,7 +99,7 @@ async def record_question_attempt(
 
         feedback = None
         revision: dict[str, Any] | None = question.get("revision")
-        if revision is None and qtype in OPEN_TYPES and (answer_text or "").strip() and not stt_failed:
+        if revision is None and qtype in OPEN_QUESTION_TYPES and (answer_text or "").strip() and not stt_failed:
             try:
                 feedback = default_feedback_provider.build(
                     answer_text=answer_text,

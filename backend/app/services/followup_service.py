@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 
+from app.data.interview_rounds import OPEN_QUESTION_TYPES
 from app.core.document_updates import Unchanged
 from app.core.redis_client import get_json
 from app.models.schemas import UserInDB
@@ -26,7 +27,7 @@ from app.services.followup_engine import (
     revision_probe_gap,
     revision_probe_text,
 )
-from app.services.session_questions import OPEN_TYPES, find_session_question, is_assigned_practice
+from app.services.session_questions import find_session_question, is_assigned_practice
 from app.services.resume_access import load_owned_resume
 
 
@@ -76,7 +77,7 @@ class _FollowupRound:
     def enabled(self) -> bool:
         return (
             self.max_layers > 0
-            and (self.question.get("type") or "professional") in OPEN_TYPES
+            and (self.question.get("type") or "professional") in OPEN_QUESTION_TYPES
             and bool(self.main_answer)
             and self.question.get("answer_valid") is not False
         )

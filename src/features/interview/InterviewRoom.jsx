@@ -35,6 +35,7 @@ import { trackResearchEvent } from '../../research/track'
 import { pickInterviewQuestions } from '../../utils/interviewQuestions'
 import { aggregateSessionScore } from '../../utils/ruleScoring'
 import {
+  isOpenQuestionType,
   averageLogicalityFromRounds,
   computeWeightedRoundScore,
 } from '../../utils/interviewRounds'
@@ -922,7 +923,7 @@ export default function InterviewRoom({ sessionId }) {
   const beginFollowupChain = useCallback(
     async (baseMessages, qMeta, ri, qi) => {
       if (!roomIsActive()) return
-      const openType = qMeta?.type === 'general' || qMeta?.type === 'resume_specific'
+      const openType = isOpenQuestionType(qMeta?.type)
       const maxLayers = followupDisplayMax(sessionMeta, armPolicy)
       if (!openType || !sessionId || sessionId === 'new' || demoMode ||
           !armPolicy.followupEnabled() || followupIntensityOff(sessionMeta) || maxLayers <= 0) {
@@ -1205,7 +1206,7 @@ export default function InterviewRoom({ sessionId }) {
     let revisionUi = null
     if (multi && sessionId && sessionId !== 'new' && trimmed) {
       const qMeta = roundsSnap[roundIndex]?.questions?.[qIndex]
-      const openType = qMeta?.type === 'general' || qMeta?.type === 'resume_specific'
+      const openType = isOpenQuestionType(qMeta?.type)
       if (qMeta) {
         try {
           const deliveryBody = buildDeliveryBody(trimmed)

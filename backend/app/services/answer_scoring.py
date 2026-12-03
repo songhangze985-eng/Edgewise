@@ -1,13 +1,13 @@
+from app.data.interview_rounds import OPEN_QUESTION_TYPES
 from app.services.logic_scorer import score_logic_answer
 from app.services.professional_scorer import score_professional_answer
-from app.services.session_questions import OPEN_TYPES
 
 
 def apply_standard_answer_score(question: dict, answer_text: str, validity: dict, *, lang: str | None) -> None:
     logic = None
     if not validity["answer_valid"] and validity["score"] is None:
         score = None
-    elif question.get("type") in OPEN_TYPES:
+    elif question.get("type") in OPEN_QUESTION_TYPES:
         logic = score_logic_answer(
             answer_text,
             question_title=question.get("title") or "",

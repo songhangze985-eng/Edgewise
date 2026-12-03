@@ -8,6 +8,10 @@ export const DEFAULT_ROUND_TYPE = rules.default_type
 export const MAX_QUESTIONS_PER_ROUND = rules.max_questions_per_round
 export const MAX_MIX_WEIGHT = rules.max_mix_weight
 
+export function isOpenQuestionType(type) {
+  return rules.open_question_types.includes(type)
+}
+
 export function indexedRoundQuestions(rounds) {
   return (rounds || []).flatMap((round, roundIndex) =>
     (round.questions || []).map((question, questionIndex) => ({ ...question, roundIndex, questionIndex })),

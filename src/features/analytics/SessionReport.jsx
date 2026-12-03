@@ -5,7 +5,7 @@ import { Radar, RadarChart, PolarGrid, PolarAngleAxis, ResponsiveContainer } fro
 import { getSession } from '../../api/interview'
 import { getErrorMessage } from '../../api/client'
 import { estimateAnswerScore } from '../../utils/ruleScoring'
-import { LOGIC_DIMENSION_LABELS } from '../../utils/interviewRounds'
+import { isOpenQuestionType, LOGIC_DIMENSION_LABELS } from '../../utils/interviewRounds'
 import { dimKeyFromAxisLabel, findWeakestDimension } from '../../utils/userStats'
 import useSessionStore from '../../stores/sessionStore'
 import PageBar from '../../components/ui/PageBar'
@@ -148,7 +148,7 @@ export default function SessionReport() {
       }
     }
     for (const q of rnd.questions || []) {
-      if ((q.type === 'general' || q.type === 'resume_specific') && q.logic_score) {
+      if (isOpenQuestionType(q.type) && q.logic_score) {
         openQuestions.push({ roundName: rnd.name, ...q })
       }
       if (q.revision && (q.revision.initial_answer || q.revision.revised_answer)) {

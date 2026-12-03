@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildDefaultRounds, computeWeightedRoundScore, firstUnansweredIndex, indexedRoundQuestions, ROUND_TYPE_OPTIONS } from '../src/utils/interviewRounds.js'
+import { buildDefaultRounds, computeWeightedRoundScore, firstUnansweredIndex, indexedRoundQuestions, isOpenQuestionType, ROUND_TYPE_OPTIONS } from '../src/utils/interviewRounds.js'
 
 test('lobby round defaults preserve individual mixes and server option IDs', () => {
   const rounds = buildDefaultRounds()
@@ -30,4 +30,11 @@ test('resumed questions retain their server coordinates across rounds with missi
   assert.deepEqual(indexedRoundQuestions(null), [])
   assert.equal(firstUnansweredIndex([]), -1)
   assert.equal(answer.roundIndex, undefined)
+})
+
+test('only general and resume-specific questions use open-answer scoring and feedback', () => {
+  for (const type of ['general', 'resume_specific']) assert.equal(isOpenQuestionType(type), true)
+  for (const type of ['professional', 'hr', 'structured', 'coding', 'unknown', null, undefined]) {
+    assert.equal(isOpenQuestionType(type), false)
+  }
 })
