@@ -87,7 +87,3 @@ export function trackResearchEvent(event, payload = {}) {
   queue.push(formatResearchEvent(event, { ...payload, _consent_accepted_at: account.consent.acceptedAt }))
   if (writeOfflineQueue(key, queue)) flushOfflineResearchEvents().catch(() => {})
 }
-
-export function getOfflineResearchQueueSize() {
-  return readOfflineQueue(researchQueueKey(currentAccount()?.id)).length
-}
