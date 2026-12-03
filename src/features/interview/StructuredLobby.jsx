@@ -61,15 +61,6 @@ export default function StructuredLobby() {
         difficulty: 'medium',
         position: kind === 'civil' ? '公考结构化练习' : '国企银行半结构化练习',
         topic: kind === 'civil' ? '公考结构化模拟' : '国企银行半结构化模拟',
-        rounds: [
-          {
-            name: kind === 'civil' ? '公考 · 结构化' : '国企银行 · 半结构化',
-            question_count: kind === 'civil' ? 5 : structured.question_count,
-            mix: { general: 0, resume_specific: 0, professional: 0 },
-            type: 'structured',
-            reverse_qa: false,
-          },
-        ],
         metadata: {
           mode: 'structured',
           interview_type: 'structured',

@@ -19,8 +19,6 @@ import {
 } from './speechMetrics'
 import { aggregatePresenceSummary } from './presenceMetrics'
 import useSettingsStore from '../../stores/settingsStore'
-import useAuthStore from '../../stores/authStore'
-import useSessionStore from '../../stores/sessionStore'
 import { showToast } from '../../stores/toastStore'
 import { trackResearchEvent } from '../../research/track'
 import {
@@ -31,6 +29,7 @@ import {
 } from '../../utils/interviewRounds'
 import { aggregateSessionScore } from '../../utils/ruleScoring'
 import { useSpecializedRoomSession } from './useSpecializedRoomSession'
+import { useInterviewReport } from './useInterviewReport'
 import styles from './OneWayRoom.module.css'
 
 const PRACTICE_QUESTION =
@@ -55,8 +54,7 @@ function transcriptFromSession(sessionSnap) {
 
 export default function OneWayRoom({ sessionId }) {
   const navigate = useNavigate()
-  const completePractice = useSessionStore((s) => s.completePractice)
-  const token = useAuthStore((s) => s.accessToken)
+  const { report, saveReport } = useInterviewReport(sessionId)
 
   const [session, setSession] = useState(null)
 
@@ -69,7 +67,6 @@ export default function OneWayRoom({ sessionId }) {
   const [answerText, setAnswerText] = useState('')
   const [playbackUrl, setPlaybackUrl] = useState(null)
   const [submitting, setSubmitting] = useState(false)
-  const [reportError, setReportError] = useState('')
   const [elapsed, setElapsed] = useState(0)
   const [textOnly, setTextOnly] = useState(false)
 
@@ -419,7 +416,7 @@ export default function OneWayRoom({ sessionId }) {
   }
 
   const finishSession = async (sessionSnap) => {
-    setPhase('finishing')
+    setPhase('report_ready')
     const rounds = sessionSnap?.rounds || []
     const logicality = averageLogicalityFromRounds(rounds)
     const transcript = transcriptFromSession(sessionSnap)
@@ -433,38 +430,28 @@ export default function OneWayRoom({ sessionId }) {
       logic: scored.dimensions.logic ?? logicality,
     }
     const durationMinutes = Math.max(1, Math.floor(elapsed / 60))
-    try {
-      const completed = await completePractice(
-        sessionId,
-        {
-          score,
-          duration_minutes: durationMinutes,
-          dimensions,
-          transcript,
-          messages: transcript,
-          metadata: {
-            rounds,
-            delivery_summary: aggregateDeliverySummary(rounds),
-            presence_summary: aggregatePresenceSummary(rounds),
-            score_status: scored.score_status,
-          },
-        },
-        token,
-      )
-      if (!completed) {
-        setPhase('report_ready')
-        return
-      }
-      trackResearchEvent('oneway.completed', {
-        session_id: sessionId,
-        question_count: formalQuestions.length,
-      })
-      showToast('单向面试已完成', 'success')
-      setPhase('reported')
-    } catch (err) {
-      setReportError(getErrorMessage(err, '保存结果失败'))
-      setPhase('report_ready')
-    }
+    await saveCompletion({
+      score,
+      duration_minutes: durationMinutes,
+      dimensions,
+      transcript,
+      messages: transcript,
+      metadata: {
+        rounds,
+        delivery_summary: aggregateDeliverySummary(rounds),
+        presence_summary: aggregatePresenceSummary(rounds),
+        score_status: scored.score_status,
+      },
+    })
+  }
+
+  const saveCompletion = async (payload) => {
+    if (!await saveReport(payload)) return
+    trackResearchEvent('oneway.completed', {
+      session_id: sessionId,
+      question_count: formalQuestions.length,
+    })
+    showToast('单向面试已完成', 'success')
   }
 
   const handleExit = () => {
@@ -491,25 +478,32 @@ export default function OneWayRoom({ sessionId }) {
     )
   }
 
-  if (session?.status === 'completed' || phase === 'reported') {
+  if (session?.status === 'completed' || report?.status === 'saved') {
     return <Navigate to={`/analytics/report/${sessionId}`} replace={session?.status === 'completed'} />
   }
 
-  if (phase === 'report_ready') {
+  if (report?.status === 'saving') {
+    return <div className={styles.loading} role="status">正在生成报告…</div>
+  }
+
+  if (report?.status === 'failed') {
     return (
       <div className={styles.loading}>
-        <p>{reportError || '全部正式题已提交。'}</p>
-        <button type="button" className={styles['btn-primary']} onClick={() => finishSession(session)}>
-          {reportError ? '重试生成报告' : '生成报告'}
+        <p role="alert">{report.error}</p>
+        <button type="button" className={styles['btn-primary']} onClick={() => saveCompletion(report.payload)}>
+          重试生成报告
         </button>
       </div>
     )
   }
 
-  if (phase === 'finishing') {
+  if (phase === 'report_ready') {
     return (
       <div className={styles.loading}>
-        正在生成报告…
+        <p>全部正式题已提交。</p>
+        <button type="button" className={styles['btn-primary']} onClick={() => finishSession(session)}>
+          生成报告
+        </button>
       </div>
     )
   }

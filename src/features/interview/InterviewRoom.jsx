@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react'
-import { Navigate, useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import useSessionStore from '../../stores/sessionStore'
 import {
   getSession,
@@ -52,6 +52,7 @@ import {
   shouldWarnEnglishStt,
 } from '../../utils/interviewLang'
 import { QUESTION_DIFFICULTY_LABELS } from '../../utils/questionDifficulty'
+import { useInterviewReport } from './useInterviewReport'
 import styles from './InterviewRoom.module.css'
 
 const mockQuestions = [
@@ -181,7 +182,6 @@ function isHighPressureDifficulty(sessionMeta) {
 
 export default function InterviewRoom({ sessionId }) {
   const navigate = useNavigate()
-  const completePractice = useSessionStore((s) => s.completePractice)
   const token = useAuthStore((s) => s.accessToken)
   const acceptingAnswers = useRef(false)
   const advanceTimer = useRef(null)
@@ -208,8 +208,8 @@ export default function InterviewRoom({ sessionId }) {
   const [elapsed, setElapsed] = useState(0)
   const [answerRemaining, setAnswerRemaining] = useState(HARD_ANSWER_SECONDS)
   const [showExit, setShowExit] = useState(false)
-  const [completion, setCompletion] = useState(null)
-  const finished = completion !== null
+  const { report, saveReport } = useInterviewReport(sessionId)
+  const finished = report !== null
   const [questionFilterNotice, setQuestionFilterNotice] = useState('')
   const [sessionRounds, setSessionRounds] = useState(null)
   const [roundIndex, setRoundIndex] = useState(0)
@@ -564,7 +564,6 @@ export default function InterviewRoom({ sessionId }) {
       if (session.metadata?.participation_mode === 'demo') {
         setMessages(DEMO_SCRIPT)
         messagesRef.current = DEMO_SCRIPT
-        setCompletion(null)
         setCurrentQ(0)
       }
 
@@ -678,20 +677,6 @@ export default function InterviewRoom({ sessionId }) {
       return next
     })
   }, [isNegotiationRound, interviewStarted, demoMode, roundIndex, currentRound?.negotiation])
-
-  const saveReport = useCallback(async (payload) => {
-    if (!sessionId || sessionId === 'new') {
-      setCompletion({ status: 'followup' })
-      return
-    }
-    setCompletion({ status: 'saving' })
-    try {
-      const saved = await completePractice(sessionId, payload, token)
-      if (saved) setCompletion({ status: 'followup' })
-    } catch (err) {
-      setCompletion({ status: 'failed', payload, error: getErrorMessage(err, '保存面试结果失败') })
-    }
-  }, [completePractice, sessionId, token])
 
   const finishInterview = useCallback((transcriptSnapshot) => {
     if (!roomIsActive()) return
@@ -1594,24 +1579,16 @@ export default function InterviewRoom({ sessionId }) {
     )
   }
 
-  if (completion?.status === 'done') {
-    const meta = sessionMeta?.metadata
-    const destination = meta?.task_continuity === 'linked' && meta?.source === 'experiment_assigned_practice'
-      ? '/interview/lobby?continuity=1'
-      : `/analytics/report/${sessionId}`
-    return <Navigate to={destination} />
-  }
-
   return (
     <div className={`${styles.room} ${highPressure ? styles['room-pressure'] : ''} ${isShaking ? styles['room-shake'] : ''}`}>
       <div className="sr-only" aria-live="polite">
         {answerCountdownAnnounce}
       </div>
       <div className={cardClass}>
-        {completion?.status === 'failed' && (
+        {report?.status === 'failed' && (
           <div className={styles['filter-notice']} role="alert">
-            <span>{completion.error}</span>
-            <button type="button" className={styles['modal-confirm']} onClick={() => saveReport(completion.payload)}>
+            <span>{report.error}</span>
+            <button type="button" className={styles['modal-confirm']} onClick={() => saveReport(report.payload)}>
               重试保存报告
             </button>
           </div>
@@ -2005,8 +1982,17 @@ export default function InterviewRoom({ sessionId }) {
         />
       )}
 
-      {completion?.status === 'followup' && !demoMode && (
-        <ResearchFollowupCard sessionId={sessionId} onDone={() => setCompletion({ status: 'done' })} />
+      {report?.status === 'saved' && !demoMode && (
+        <ResearchFollowupCard
+          sessionId={sessionId}
+          onDone={() => {
+            const meta = sessionMeta?.metadata
+            const destination = meta?.task_continuity === 'linked' && meta?.source === 'experiment_assigned_practice'
+              ? '/interview/lobby?continuity=1'
+              : `/analytics/report/${sessionId}`
+            navigate(destination)
+          }}
+        />
       )}
 
       <KeyboardShortcutsHelp open={showKeyboardHelp} onClose={() => setShowKeyboardHelp(false)} />

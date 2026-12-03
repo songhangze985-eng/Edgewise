@@ -2463,6 +2463,9 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
         other_structured = request(api_port, base + "/interview/sessions", {
             "type": "interview", "metadata": {"mode": "structured", "structured": {"kind": "soe"}},
         }, practice["access_token"])
+        timed_structured = request(api_port, base + "/interview/sessions", {
+            "type": "interview", "metadata": {"mode": "structured", "structured": {"kind": "civil", "total_minutes": 1 / 60}},
+        }, practice["access_token"])
         legacy_oneway = request(api_port, base + "/interview/sessions", {
             "type": "interview", "metadata": {"interview_mode": "one_way", "one_way_formal_started": True,
                 "one_way": {"prep_sec": 1, "answer_sec": 1}},
@@ -2496,6 +2499,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
                 "legacy_english_id": legacy_english["id"],
                 "structured_id": structured_session["id"],
                 "other_structured_id": other_structured["id"],
+                "timed_structured_id": timed_structured["id"],
                 "legacy_oneway": {"id": legacy_oneway["id"], "title": legacy_oneway["rounds"][0]["questions"][1]["title"]},
                 "hr_session": {"id": hr_session["id"], "title": hr_session["rounds"][0]["questions"][0]["title"]},
             }, ensure_ascii=False),

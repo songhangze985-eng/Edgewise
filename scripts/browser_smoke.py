@@ -454,6 +454,50 @@ async def exercise(websocket_url):
         await click_button("进入考场")
         assert await evaluate("document.querySelector('textarea').value") == ""
 
+        async def wait_for_report(room_id):
+            for _ in range(100):
+                if await evaluate("location.pathname") == f"/analytics/report/{room_id}":
+                    return
+                await asyncio.sleep(0.1)
+            raise RuntimeError(f"Report did not open: {await evaluate('document.body.innerText')}")
+
+        await open_path_in_document("/interview/structured/lobby")
+        await click_button("开始结构化练习")
+        await click_button("进入考场")
+        structured_session_id = await evaluate("location.pathname.split('/').pop()")
+        structured = await read_session(structured_session_id)
+        assert structured["metadata"]["mode"] == "structured" and structured["rounds"][0]["type"] == "structured"
+        structured_report = f"/api/v1/interview/sessions/{structured_session_id}/complete"
+        report_url = await evaluate("location.origin") + structured_report
+        report_submissions.clear()
+        proxy.fail_next_session = structured_report
+        questions = structured["rounds"][0]["questions"]
+        assert questions
+        for question_row in questions:
+            title = json.dumps(question_row["title"])
+            for _ in range(80):
+                if await evaluate(f"""document.querySelector('textarea') &&
+                    [...document.querySelectorAll('p')].some(p => p.textContent.trim() === {title})"""):
+                    break
+                await asyncio.sleep(0.1)
+            else:
+                raise AssertionError(f"Structured question did not advance: {title}")
+            await evaluate("document.querySelector('textarea').focus()")
+            await call("Input.insertText", {"text": answer})
+            await click_button("提交并模拟评分")
+            await click_button("下一题")
+        await click_button("重试保存报告")
+        await wait_for_report(structured_session_id)
+        assert len(report_submissions) == 2 and report_submissions[0] == report_submissions[1]
+        assert (await read_session(structured_session_id))["status"] == "completed"
+
+        timed_structured_id = config["timed_structured_id"]
+        await open_room_in_document(timed_structured_id, "structured")
+        await click_button("进入考场")
+        await wait_for_report(timed_structured_id)
+        timed = await read_session(timed_structured_id)
+        assert timed["metadata"]["structured_summary"]["reason"] == "time_up"
+
         oneway = config["legacy_oneway"]
         proxy.fail_next_session = f"/api/v1/interview/sessions/{oneway['id']}"
         await open_room_in_document(oneway["id"], "oneway")
@@ -465,13 +509,6 @@ async def exercise(websocket_url):
             await asyncio.sleep(0.1)
         else:
             raise RuntimeError("One-way room did not restore the saved formal question")
-
-        async def wait_for_report(room_id):
-            for _ in range(100):
-                if await evaluate("location.pathname") == f"/analytics/report/{room_id}":
-                    return
-                await asyncio.sleep(0.1)
-            raise RuntimeError(f"One-way report did not open: {await evaluate('document.body.innerText')}")
 
         for _ in range(100):
             if await evaluate("Boolean(document.querySelector('textarea'))"):
@@ -495,11 +532,14 @@ async def exercise(websocket_url):
 
         interrupted = config["interrupted_oneway_id"]
         completion_path = f"/api/v1/interview/sessions/{interrupted}/complete"
+        report_url = await evaluate("location.origin") + completion_path
+        report_submissions.clear()
         await open_room_in_document(interrupted, "oneway")
         proxy.fail_next_session = completion_path
         await click_button("生成报告")
         await click_button("重试生成报告")
         await wait_for_report(interrupted)
+        assert len(report_submissions) == 2 and report_submissions[0] == report_submissions[1]
         assert proxy.fail_next_session is None
         # Reopening a completed interview should read its report without writing it again.
         proxy.fail_next_session = completion_path

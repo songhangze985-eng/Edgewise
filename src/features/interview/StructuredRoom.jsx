@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Navigate, useNavigate } from 'react-router-dom'
 import PageBar from '../../components/ui/PageBar'
 import {
   getSession,
@@ -12,14 +12,13 @@ import WeChatSpeechTip from '../../components/ui/WeChatSpeechTip'
 import useAnswerSpeechCapture from '../../hooks/useAnswerSpeechCapture'
 import useTTS from '../../hooks/useTTS'
 import useSettingsStore from '../../stores/settingsStore'
-import useAuthStore from '../../stores/authStore'
-import useSessionStore from '../../stores/sessionStore'
 import { showToast } from '../../stores/toastStore'
 import { trackResearchEvent } from '../../research/track'
 import { computeWeightedRoundScore, firstUnansweredIndex, indexedRoundQuestions } from '../../utils/interviewRounds'
 import { aggregateSessionScore } from '../../utils/ruleScoring'
 import { computeDeliveryMetrics } from './speechMetrics'
 import { useSpecializedRoomSession } from './useSpecializedRoomSession'
+import { useInterviewReport } from './useInterviewReport'
 import styles from './StructuredRoom.module.css'
 
 function isStructuredSession(session) {
@@ -28,8 +27,7 @@ function isStructuredSession(session) {
 
 export default function StructuredRoom({ sessionId }) {
   const navigate = useNavigate()
-  const completePractice = useSessionStore((s) => s.completePractice)
-  const token = useAuthStore((s) => s.accessToken)
+  const { report, saveReport } = useInterviewReport(sessionId)
 
   const [session, setSession] = useState(null)
   const [qIndex, setQIndex] = useState(0)
@@ -51,7 +49,6 @@ export default function StructuredRoom({ sessionId }) {
   const ttsMutexRef = useRef(false)
   const lastSttFailedRef = useRef(false)
   const spokenRef = useRef(-1)
-  const autoEndedRef = useRef(false)
 
   const structured = session?.metadata?.structured || {}
   const kind = structured.kind || 'civil'
@@ -127,57 +124,36 @@ export default function StructuredRoom({ sessionId }) {
       const scored = aggregateSessionScore(userTexts)
       let score = computeWeightedRoundScore(rounds)
       if (scored.score_status === 'insufficient') score = null
-      try {
-        const completed = await completePractice(
-          sessionId,
-          {
-            score,
-            duration_minutes: Math.max(1, Math.floor(elapsed / 60)),
-            dimensions: scored.dimensions,
-            transcript: [],
-            messages: [],
-            metadata: {
-              rounds,
-              score_status: scored.score_status,
-              structured_summary: {
-                kind: structured.kind,
-                reason,
-              },
-            },
-          },
-          token,
-        )
-        if (!completed) return
-        navigate(`/analytics/report/${sessionId}`)
-      } catch (err) {
-        showToast(getErrorMessage(err, '保存结果失败'), 'error')
-      }
+      await saveReport({
+        score,
+        duration_minutes: Math.max(1, Math.floor(elapsed / 60)),
+        dimensions: scored.dimensions,
+        transcript: [],
+        messages: [],
+        metadata: {
+          rounds,
+          score_status: scored.score_status,
+          structured_summary: { kind: structured.kind, reason },
+        },
+      })
     },
-    [completePractice, elapsed, navigate, sessionId, structured.kind, token],
+    [elapsed, saveReport, structured.kind],
   )
 
   useEffect(() => {
-    if (!started || sessionRemaining == null) return undefined
-    if (kind !== 'civil') return undefined
-    const timer = setInterval(() => {
-      setSessionRemaining((prev) => {
-        if (prev == null) return prev
-        if (prev <= 1) {
-          clearInterval(timer)
-          if (!autoEndedRef.current) {
-            autoEndedRef.current = true
-            finishSession(session, 'time_up')
-          }
-          return 0
-        }
-        return prev - 1
-      })
-    }, 1000)
-    return () => clearInterval(timer)
-  }, [started, sessionRemaining, kind, session, finishSession])
+    if (!started || sessionRemaining == null || sessionRemaining <= 0 || kind !== 'civil' || report) return
+    const timer = setTimeout(() => setSessionRemaining(sessionRemaining - 1), 1000)
+    return () => clearTimeout(timer)
+  }, [started, sessionRemaining, kind, report])
 
   useEffect(() => {
-    if (!started || questionRemaining == null || kind !== 'soe') return undefined
+    if (started && kind === 'civil' && sessionRemaining === 0 && !submitting && !report) {
+      finishSession(session, 'time_up')
+    }
+  }, [started, kind, sessionRemaining, submitting, report, finishSession, session])
+
+  useEffect(() => {
+    if (!started || questionRemaining == null || kind !== 'soe' || report) return undefined
     const timer = setInterval(() => {
       setQuestionRemaining((prev) => {
         if (prev == null) return prev
@@ -190,7 +166,7 @@ export default function StructuredRoom({ sessionId }) {
       })
     }, 1000)
     return () => clearInterval(timer)
-  }, [started, questionRemaining, kind, qIndex])
+  }, [started, questionRemaining, kind, qIndex, report])
 
   const speakCurrentQuestion = useCallback(() => {
     if (!currentQ?.title) return
@@ -290,33 +266,33 @@ export default function StructuredRoom({ sessionId }) {
     }
   }
 
-  const handleFollowupSubmit = async () => {
-    setFollowupText('')
-    setFollowupAnswer('')
-    const updated = await getSession(sessionId, { skipErrorToast: true })
-    await advanceAfterPanel(updated)
-  }
-
   const handlePanelContinue = async () => {
-    setPanelView(null)
+    if (submitting) return
+    setSubmitting(true)
     const pending = pendingFollowupRef.current
     pendingFollowupRef.current = null
-    if (pending?.questionId) {
-      try {
+    try {
+      if (pending?.questionId) {
         const fu = await postQuestionFollowup(sessionId, pending.questionId, {
           answer_text: pending.answer,
           layer: 1,
-        })
+        }).catch(() => null)
         if (fu?.followup?.text) {
+          setPanelView(null)
           setFollowupText(fu.followup.text)
           return
         }
-      } catch {
-        /* skip */
       }
+      const updated = await getSession(sessionId, { skipErrorToast: true })
+      await advanceAfterPanel(updated)
+      setPanelView(null)
+      setFollowupText('')
+      setFollowupAnswer('')
+    } catch (err) {
+      showToast(getErrorMessage(err, '读取答题结果失败'), 'error')
+    } finally {
+      setSubmitting(false)
     }
-    const updated = await getSession(sessionId, { skipErrorToast: true })
-    await advanceAfterPanel(updated)
   }
 
   const formatClock = (sec) => {
@@ -335,6 +311,25 @@ export default function StructuredRoom({ sessionId }) {
         {loadError}
         <button type="button" onClick={retry}>
           重试
+        </button>
+      </div>
+    )
+  }
+
+  if (session?.status === 'completed' || report?.status === 'saved') {
+    return <Navigate to={`/analytics/report/${sessionId}`} replace={session?.status === 'completed'} />
+  }
+
+  if (report?.status === 'saving') {
+    return <div className={styles.loading} role="status">正在生成报告…</div>
+  }
+
+  if (report?.status === 'failed') {
+    return (
+      <div className={styles.error}>
+        <p role="alert">{report.error}</p>
+        <button type="button" onClick={() => saveReport(report.payload)}>
+          重试保存报告
         </button>
       </div>
     )
@@ -392,7 +387,7 @@ export default function StructuredRoom({ sessionId }) {
           )}
           <p className={styles['structure-tip']}>{panelView.structure_tip}</p>
           {!followupText && (
-            <button type="button" className={styles['btn-primary']} onClick={handlePanelContinue}>
+            <button type="button" className={styles['btn-primary']} disabled={submitting} onClick={handlePanelContinue}>
               下一题
             </button>
           )}
@@ -415,7 +410,7 @@ export default function StructuredRoom({ sessionId }) {
             placeholder="补充回答（可选，不计入模拟打分）"
             rows={5}
           />
-          <button type="button" className={styles['btn-primary']} onClick={handleFollowupSubmit}>
+          <button type="button" className={styles['btn-primary']} disabled={submitting} onClick={handlePanelContinue}>
             继续
           </button>
         </div>
