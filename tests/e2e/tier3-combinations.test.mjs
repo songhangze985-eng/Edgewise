@@ -3,6 +3,7 @@
  * 20 discrete tests verifying multi-module interactions, route guards, modal triggers, and store coherence.
  */
 
+import { activeConsentCycle } from '../../src/research/consent.js'
 import { getRouteLayout } from '../../src/components/Layout/routeLayout.js'
 import { createSuite, readSource, parseAppRoutes, assert } from './harness.mjs'
 
@@ -82,14 +83,14 @@ tier3Suite.test('T3.07: MicroSurveyGate strictly suppresses survey in interview 
 })
 
 tier3Suite.test('T3.08: MicroSurveyGate requires user research consent acceptance', () => {
-  function shouldTriggerSurvey(user) {
-    return Boolean(user?.researchConsent?.accepted)
-  }
-
-  assert.strictEqual(shouldTriggerSurvey(null), false, 'Not triggered when user is null')
-  assert.strictEqual(shouldTriggerSurvey({ researchConsent: null }), false, 'Not triggered without consent')
-  assert.strictEqual(shouldTriggerSurvey({ researchConsent: { accepted: false } }), false, 'Not triggered when rejected')
-  assert.strictEqual(shouldTriggerSurvey({ researchConsent: { accepted: true } }), true, 'Triggered when accepted')
+  const consent = { accepted: true, acceptedAt: 'current-cycle' }
+  assert.equal(activeConsentCycle({ id: 'u', researchConsent: consent }), 'current-cycle')
+  for (const user of [
+    null, {}, { id: 'u' }, { researchConsent: consent },
+    { id: 'u', researchConsent: { ...consent, accepted: false } },
+    { id: 'u', researchConsent: { ...consent, acceptedAt: null } },
+    { id: 'u', researchConsent: { ...consent, withdrawnAt: 'later' } },
+  ]) assert.equal(activeConsentCycle(user), null)
 })
 
 tier3Suite.test('T3.09: Research consent acceptance triggers pretest Survey B check', () => {

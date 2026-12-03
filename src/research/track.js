@@ -1,3 +1,4 @@
+import { activeConsentCycle } from './consent.js'
 import { readPersistedAuth } from '../stores/persistedAuth.js'
 import { postResearchEvents } from '../api/research'
 import { formatResearchEvent, normalizeResearchEvent, researchQueueKey } from './eventFormat'
@@ -7,7 +8,7 @@ let flushInFlight = false
 function currentAccount() {
   const state = readPersistedAuth()
   if (!state?.user?.id || !state.accessToken) return null
-  return { id: state.user.id, token: state.accessToken, consent: state.user.researchConsent }
+  return { id: state.user.id, token: state.accessToken, cycle: activeConsentCycle(state.user) }
 }
 
 function readOfflineQueue(key) {
@@ -78,10 +79,10 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
 export function trackResearchEvent(event, payload = {}) {
   if (typeof event !== 'string' || !event) return
   const account = currentAccount()
-  if (!account?.consent?.accepted || account.consent.withdrawnAt || !account.consent.acceptedAt) return
+  if (!account?.cycle) return
   const key = researchQueueKey(account.id)
   const queue = readOfflineQueue(key)
-  queue.push(formatResearchEvent(event, { ...payload, _consent_accepted_at: account.consent.acceptedAt }))
+  queue.push(formatResearchEvent(event, { ...payload, _consent_accepted_at: account.cycle }))
   if (writeOfflineQueue(key, queue)) flushOfflineResearchEvents().catch(() => {})
 }
 

@@ -8,6 +8,7 @@ import ErrorBoundary from '../ErrorBoundary/ErrorBoundary'
 import ResearchConsentModal from '../ResearchConsentModal/ResearchConsentModal'
 import ResearchExperimentOnboarding from '../ResearchExperimentOnboarding/ResearchExperimentOnboarding'
 import MicroSurveyModal from '../MicroSurveyModal/MicroSurveyModal'
+import { activeConsentCycle } from '../../research/consent'
 import useAuthStore from '../../stores/authStore'
 import useResearchStore from '../../stores/researchStore'
 import useSurveyStore from '../../stores/surveyStore'
@@ -66,10 +67,8 @@ function MicroSurveyGate({ isBlocked }) {
   const checkPending = useSurveyStore((s) => s.checkPending)
   const busy = useSurveyStore((s) => s.loading || s.submitting)
   const checkedScope = useRef(null)
-  const consent = user?.researchConsent
-  const scope = user?.id && consent?.accepted && !consent.withdrawnAt && consent.acceptedAt
-    ? `${user.id}:${consent.acceptedAt}`
-    : null
+  const cycle = activeConsentCycle(user)
+  const scope = cycle ? `${user.id}:${cycle}` : null
 
   useEffect(() => {
     if (!scope) checkedScope.current = null

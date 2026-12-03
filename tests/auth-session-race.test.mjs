@@ -198,3 +198,101 @@ test('coding and assessment follow-up writes use the initiating session', async 
     }
   }
 })
+
+test('new consent scopes can load and submit while old survey requests are outstanding', async t => {
+  const { server, store: auth, api } = await setup(t)
+  const { default: survey } = await server.ssrLoadModule('/src/stores/surveyStore.js')
+  const signIn = (id, cycle) => auth.setState({
+    user: { id, researchConsent: { accepted: true, acceptedAt: cycle } },
+    accessToken: id + '-token',
+    isAuthenticated: true,
+  })
+  const offer = (id, cycle) => ({
+    items: [{ id: 'A1', type: 'single' }], offer_event_id: id + '-' + cycle,
+    answer_context: { user_id: id, consent_accepted_at: cycle },
+  })
+  let nextOffer
+  let hold
+  const sent = []
+  api.defaults.adapter = async config => {
+    sent.push(config)
+    if (hold) {
+      const gate = hold
+      hold = null
+      gate.started.resolve()
+      return { config, status: 200, data: await gate.reply.promise }
+    }
+    return { config, status: 200, data: nextOffer }
+  }
+
+  for (const [action, resolveDuringBobLoad] of [
+    ['checkPending', true], ['checkPending', false], ['submitAnswers', false], ['skipAll', false],
+  ]) {
+    signIn('alice', 'one')
+    nextOffer = offer('alice', 'one')
+    if (action !== 'checkPending') await survey.getState().checkPending('home')
+    const gate = hold = { started: Promise.withResolvers(), reply: Promise.withResolvers() }
+    const late = survey.getState()[action](action === 'submitAnswers' ? { A1: 'old' } : undefined)
+    await gate.started.promise
+    assert.equal(sent.at(-1).headers.Authorization, 'Bearer alice-token')
+
+    signIn('bob', 'two')
+    assert.equal(survey.getState().isOpen, false)
+    assert.equal(survey.getState().loading || survey.getState().submitting, false, action)
+    nextOffer = offer('bob', 'two')
+    if (resolveDuringBobLoad) {
+      const bob = hold = { started: Promise.withResolvers(), reply: Promise.withResolvers() }
+      const pending = survey.getState().checkPending('home')
+      await bob.started.promise
+      gate.reply.resolve(offer('alice', 'one'))
+      await late
+      assert.equal(survey.getState().loading, true)
+      assert.equal(survey.getState().isOpen, false)
+      bob.reply.resolve(nextOffer)
+      await pending
+    } else {
+      await survey.getState().checkPending('home')
+    }
+    assert.equal(sent.at(-1).headers.Authorization, 'Bearer bob-token')
+    assert.equal(survey.getState().offerEventId, 'bob-two')
+
+    // Even returning to the identical account and cycle must invalidate the previous operation.
+    signIn('alice', 'one')
+    nextOffer = { ...offer('alice', 'one'), offer_event_id: 'new-offer' }
+    await survey.getState().checkPending('home')
+    gate.reply.resolve(offer('alice', 'one'))
+    await late
+    assert.equal(survey.getState().offerEventId, 'new-offer', action)
+    signIn('alice', 'new-consent')
+    assert.equal(survey.getState().isOpen, false)
+    const requestsBefore = sent.length
+    await survey.getState().submitAnswers({ A1: 'retired-offer' })
+    assert.equal(sent.length, requestsBefore)
+  }
+})
+
+test('survey submission preserves typed values and retries, while skipping dismisses on failure', async t => {
+  const { server, api, store: auth } = await setup(t)
+  const { default: survey } = await server.ssrLoadModule('/src/stores/surveyStore.js')
+  globalThis.window.setTimeout = () => 0
+  const answerContext = { user_id: 'alice', consent_accepted_at: 'cycle' }
+  auth.setState({ user: { id: 'alice', researchConsent: { accepted: true, acceptedAt: 'cycle' } }, accessToken: 'alice' })
+  const items = [{ id: 'rating', type: 'likert7' }, { id: 'text', type: 'single' }, { id: 'empty', type: 'single' }]
+  const writes = []
+  api.defaults.adapter = async config => {
+    if (config.method === 'get') return { config, status: 200, data: { items, answer_context: answerContext, offer_event_id: 'offer' } }
+    writes.push(JSON.parse(config.data))
+    throw new Error('offline')
+  }
+  await survey.getState().checkPending('home')
+  await survey.getState().submitAnswers({ rating: '4', text: ' yes ', empty: ' ' })
+  assert.equal(survey.getState().isOpen, true)
+  assert.equal(survey.getState().submitting, false)
+  assert.deepEqual(writes[0], { answer_context: answerContext, offer_event_id: 'offer', answers: [
+    { item_id: 'rating', value: 4, skipped: false }, { item_id: 'text', value: 'yes', skipped: false },
+    { item_id: 'empty', value: null, skipped: true },
+  ] })
+  await survey.getState().skipAll()
+  assert.equal(survey.getState().isOpen, false)
+  assert.deepEqual(writes[1].answers, items.map(item => ({ item_id: item.id, value: null, skipped: true })))
+})
