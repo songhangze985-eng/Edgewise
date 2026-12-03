@@ -4,7 +4,8 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from app.config import settings
-from app.core.redis_client import set_json
+from app.core.mongo_client import LocalMongoCollection, mongo_store
+from app.core.redis_client import get_json, set_json
 from app.services.seed_service import DEMO_EMAIL, seed_demo_user_if_needed
 
 
@@ -31,6 +32,9 @@ class FakeRedis:
 
 class TestDemoUserSeed(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
+        self.enterContext(patch.object(mongo_store, "_collections", {
+            name: LocalMongoCollection(name) for name in mongo_store._collections
+        }))
         self._app_env = settings.APP_ENV
 
     def tearDown(self) -> None:
@@ -62,22 +66,13 @@ class TestDemoUserSeed(unittest.IsolatedAsyncioTestCase):
         settings.APP_ENV = "production"
         redis = FakeRedis()
         user_id = "existing-demo-user"
-        await set_json(
-            redis,
-            f"user:{user_id}",
-            {
-                "id": user_id,
-                "email": DEMO_EMAIL,
-                "is_admin": True,
-                "research_consent": {"accepted": True, "version": "v"},
-                "experiment_assignment": {"arm": "00"},
-            },
-        )
+        existing = {"id": user_id, "email": DEMO_EMAIL, "is_admin": True}
+        await set_json(redis, f"user:{user_id}", existing)
         await redis.set(f"user:email:{DEMO_EMAIL}", user_id)
         with self._quiet_side_effects():
             loaded = await seed_demo_user_if_needed(redis)
-        self.assertEqual(loaded["id"], user_id)
-        self.assertTrue(loaded.get("is_admin") is True)
+        self.assertEqual(loaded, existing)
+        self.assertEqual(await get_json(redis, f"user:{user_id}"), existing)
 
     def _quiet_side_effects(self):
         return patch.multiple(
