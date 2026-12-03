@@ -88,6 +88,8 @@ async def exercise(websocket_url):
     async with websockets.connect(websocket_url, max_size=2**24) as ws:
         next_id = 0
         errors = []
+        report_url = None
+        report_submissions = []
 
         async def call(method, params=None):
             nonlocal next_id
@@ -96,6 +98,10 @@ async def exercise(websocket_url):
             await ws.send(json.dumps({"id": wanted, "method": method, "params": params or {}}))
             while True:
                 message = json.loads(await asyncio.wait_for(ws.recv(), 20))
+                if message.get("method") == "Network.requestWillBeSent":
+                    request = message["params"]["request"]
+                    if request["url"] == report_url and request["method"] == "POST":
+                        report_submissions.append(json.loads(request["postData"]))
                 if message.get("method") in ("Runtime.exceptionThrown", "Network.loadingFailed"):
                     errors.append(message.get("params", {}))
                 if message.get("id") == wanted:
@@ -410,15 +416,31 @@ async def exercise(websocket_url):
 
         await open_room_in_document(hr["id"])
         await start_question(hr["title"])
+        report_path = f"/api/v1/interview/sessions/{hr['id']}/complete"
+        report_url = await evaluate("location.origin") + report_path
+        proxy.fail_next_session = report_path
         await evaluate("document.querySelector('textarea').focus()")
         await call("Input.insertText", {"text": answer})
         await evaluate("document.querySelector('[aria-label=发送回答]').click()")
+        for _ in range(100):
+            if await evaluate("""[...document.querySelectorAll('button')].some(b =>
+                ['重试保存报告', '会修订'].includes(b.textContent.trim()))"""):
+                break
+            await asyncio.sleep(0.1)
+        assert proxy.fail_next_session is None
+        assert not await evaluate("document.body.innerText.includes('是否根据反馈修订回答？')"), "Research prompt appeared after a failed save"
+        assert (await read_session(hr["id"]))["status"] != "completed"
+        await click_button("重试保存报告")
         for _ in range(80):
             if (await read_session(hr["id"]))["status"] == "completed":
                 break
             await asyncio.sleep(0.1)
         else:
-            raise AssertionError("The same answer did not advance to completion in the active room")
+            raise AssertionError("Retry did not complete the active room")
+        assert len(report_submissions) == 2 and report_submissions[0] == report_submissions[1]
+        assert report_submissions[1]["transcript"][-1]["text"] == answer
+        await click_button("跳过")
+        assert await evaluate("location.pathname") == f"/analytics/report/{hr['id']}"
 
         await open_room_in_document(structured_id, "structured")
         await click_button("进入考场")

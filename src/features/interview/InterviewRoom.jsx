@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Navigate, useNavigate } from 'react-router-dom'
 import useSessionStore from '../../stores/sessionStore'
 import {
   getSession,
@@ -208,8 +208,8 @@ export default function InterviewRoom({ sessionId }) {
   const [elapsed, setElapsed] = useState(0)
   const [answerRemaining, setAnswerRemaining] = useState(HARD_ANSWER_SECONDS)
   const [showExit, setShowExit] = useState(false)
-  const [finished, setFinished] = useState(false)
-  const [showResearchFollowup, setShowResearchFollowup] = useState(false)
+  const [completion, setCompletion] = useState(null)
+  const finished = completion !== null
   const [questionFilterNotice, setQuestionFilterNotice] = useState('')
   const [sessionRounds, setSessionRounds] = useState(null)
   const [roundIndex, setRoundIndex] = useState(0)
@@ -564,7 +564,7 @@ export default function InterviewRoom({ sessionId }) {
       if (session.metadata?.participation_mode === 'demo') {
         setMessages(DEMO_SCRIPT)
         messagesRef.current = DEMO_SCRIPT
-        setFinished(false)
+        setCompletion(null)
         setCurrentQ(0)
       }
 
@@ -679,26 +679,19 @@ export default function InterviewRoom({ sessionId }) {
     })
   }, [isNegotiationRound, interviewStarted, demoMode, roundIndex, currentRound?.negotiation])
 
-  const persistScore = async (score, dimensions, transcript, extraMetadata = {}) => {
-    if (!sessionId || sessionId === 'new') return
-    const durationMinutes = Math.max(1, Math.floor(elapsed / 60))
-    try {
-      await completePractice(
-        sessionId,
-        {
-          score,
-          duration_minutes: durationMinutes,
-          dimensions,
-          messages: transcript,
-          transcript,
-          metadata: extraMetadata,
-        },
-        token,
-      )
-    } catch (err) {
-      showToast(getErrorMessage(err, '保存面试结果失败'), 'error')
+  const saveReport = useCallback(async (payload) => {
+    if (!sessionId || sessionId === 'new') {
+      setCompletion({ status: 'followup' })
+      return
     }
-  }
+    setCompletion({ status: 'saving' })
+    try {
+      const saved = await completePractice(sessionId, payload, token)
+      if (saved) setCompletion({ status: 'followup' })
+    } catch (err) {
+      setCompletion({ status: 'failed', payload, error: getErrorMessage(err, '保存面试结果失败') })
+    }
+  }, [completePractice, sessionId, token])
 
   const finishInterview = useCallback((transcriptSnapshot) => {
     if (!roomIsActive()) return
@@ -713,46 +706,32 @@ export default function InterviewRoom({ sessionId }) {
       return finalMessages
     })
     const roundsSnap = sessionRoundsRef.current
-    let score
-    let dimensions
-    const extraMetadata = {}
+    const userTexts = transcriptSnapshot.filter((m) => m.role === 'user').map((m) => m.text)
+    const scored = aggregateSessionScore(userTexts)
+    const metadata = { score_status: scored.score_status }
+    let dimensions = scored.dimensions
+    let score = scored.overall
     if (roundsSnap?.length) {
       const logicality = averageLogicalityFromRounds(roundsSnap)
-      const userTexts = transcriptSnapshot.filter((m) => m.role === 'user').map((m) => m.text)
-      const scored = aggregateSessionScore(userTexts)
-      score = computeWeightedRoundScore(roundsSnap)
-      if (scored.score_status === 'insufficient') {
-        score = null
-      } else if (score == null) {
-        score = scored.overall
-      }
-      dimensions = {
-        ...scored.dimensions,
-        logicality,
-        logic: scored.dimensions.logic ?? logicality,
-      }
-      extraMetadata.rounds = roundsSnap
-      extraMetadata.delivery_summary = aggregateDeliverySummary(roundsSnap)
-      extraMetadata.score_status = scored.score_status
-      if (scored.score_status === 'insufficient') {
-        trackResearchEvent('report.insufficient', { session_id: sessionId })
-      }
-    } else {
-      const userTexts = transcriptSnapshot.filter((m) => m.role === 'user').map((m) => m.text)
-      const scored = aggregateSessionScore(userTexts)
-      score = scored.score_status === 'insufficient' ? null : scored.overall
-      dimensions = scored.dimensions
-      extraMetadata.score_status = scored.score_status
-      if (scored.score_status === 'insufficient') {
-        trackResearchEvent('report.insufficient', { session_id: sessionId })
-      }
+      score = computeWeightedRoundScore(roundsSnap) ?? score
+      dimensions = { ...dimensions, logicality, logic: dimensions.logic ?? logicality }
+      metadata.rounds = roundsSnap
+      metadata.delivery_summary = aggregateDeliverySummary(roundsSnap)
     }
-    setFinished(true)
+    if (scored.score_status === 'insufficient') {
+      score = null
+      trackResearchEvent('report.insufficient', { session_id: sessionId })
+    }
     setShowRoundTransition(false)
-    persistScore(score, dimensions, transcriptSnapshot, extraMetadata).then(() => {
-      if (ownsSession(token)) setShowResearchFollowup(true)
+    saveReport({
+      score,
+      duration_minutes: Math.max(1, Math.floor(elapsed / 60)),
+      dimensions,
+      messages: transcriptSnapshot,
+      transcript: transcriptSnapshot,
+      metadata,
     })
-  }, [completePractice, elapsed, roomIsActive, sessionId, stopAnswerFlow, token])
+  }, [elapsed, roomIsActive, saveReport, sessionId, stopAnswerFlow])
 
   const finishRoundOrInterview = useCallback(
     (baseMessages) => {
@@ -1615,12 +1594,28 @@ export default function InterviewRoom({ sessionId }) {
     )
   }
 
+  if (completion?.status === 'done') {
+    const meta = sessionMeta?.metadata
+    const destination = meta?.task_continuity === 'linked' && meta?.source === 'experiment_assigned_practice'
+      ? '/interview/lobby?continuity=1'
+      : `/analytics/report/${sessionId}`
+    return <Navigate to={destination} />
+  }
+
   return (
     <div className={`${styles.room} ${highPressure ? styles['room-pressure'] : ''} ${isShaking ? styles['room-shake'] : ''}`}>
       <div className="sr-only" aria-live="polite">
         {answerCountdownAnnounce}
       </div>
       <div className={cardClass}>
+        {completion?.status === 'failed' && (
+          <div className={styles['filter-notice']} role="alert">
+            <span>{completion.error}</span>
+            <button type="button" className={styles['modal-confirm']} onClick={() => saveReport(completion.payload)}>
+              重试保存报告
+            </button>
+          </div>
+        )}
         {questionFilterNotice && !demoMode && (
           <div className={styles['filter-notice']} role="status">
             {questionFilterNotice}
@@ -2010,20 +2005,8 @@ export default function InterviewRoom({ sessionId }) {
         />
       )}
 
-      {showResearchFollowup && finished && !demoMode && (
-        <ResearchFollowupCard
-          sessionId={sessionId}
-          onDone={() => {
-            setShowResearchFollowup(false)
-            const linked = sessionMeta?.metadata?.task_continuity === 'linked'
-            const assigned = sessionMeta?.metadata?.source === 'experiment_assigned_practice'
-            if (linked && assigned) {
-              navigate('/interview/lobby?continuity=1')
-              return
-            }
-            navigate(`/analytics/report/${sessionId}`)
-          }}
-        />
+      {completion?.status === 'followup' && !demoMode && (
+        <ResearchFollowupCard sessionId={sessionId} onDone={() => setCompletion({ status: 'done' })} />
       )}
 
       <KeyboardShortcutsHelp open={showKeyboardHelp} onClose={() => setShowKeyboardHelp(false)} />
