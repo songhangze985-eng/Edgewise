@@ -1947,10 +1947,26 @@ with tempfile.TemporaryDirectory(prefix="edgewise-smoke-") as tmp:
     if mongo_uri:
         env.update({"MONGODB_URI": mongo_uri, "MONGODB_DB_NAME": mongo_db_name, "MONGODB_STRICT_LIVE": "true"})
         os.environ.update({"MONGODB_URI": mongo_uri, "MONGODB_DB_NAME": mongo_db_name, "MONGODB_STRICT_LIVE": "true"})
+    admin_login = {"email": "smoke-admin@example.test", "password": uuid4().hex}
+    env["SMOKE_ADMIN_LOGIN"] = json.dumps(admin_login)
     api_fixture = """
+import json
+import os
 import sys
 import uvicorn
+from app import main
+from app.core.document_updates import update_cached_document
+from app.models.schemas import UserRegister
 from app.services import research_service
+from app.services.auth_service import register_user
+from app.services.seed_service import seed_all
+
+async def seed_smoke_data(redis):
+    await seed_all(redis)
+    user = await register_user(redis, UserRegister(name="Smoke Admin", **json.loads(os.environ["SMOKE_ADMIN_LOGIN"])))
+    await update_cached_document(redis, f"user:{user.id}", lambda record: record.update(is_admin=True))
+
+main.seed_all = seed_smoke_data
 
 # Wait for a real due date in both storage modes.
 research_service.POSTTEST_DAYS = 2 / 86400
@@ -2123,7 +2139,7 @@ uvicorn.run("app.main:app", host="127.0.0.1", port=int(sys.argv[1]))
         assert posttest["status"] == "completed", posttest
         assert request(api_port, base + "/research/posttest/submit", posttest_payload, token) == posttest
         assert request(api_port, base + "/research/survey/answer", posttest_survey, token)["saved"] == 1
-        admin = request(api_port, base + "/auth/login", {"email": "demo@edgewise.ai", "password": "Demo1234!"})
+        admin = request(api_port, base + "/auth/login", admin_login)
         admin_token = admin["access_token"]
         admin_id = admin["user"]["id"]
         request(api_port, base + "/research/consent", {"accepted": True}, admin_token)

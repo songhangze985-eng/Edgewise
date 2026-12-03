@@ -128,14 +128,6 @@ const useAuthStore = create(
         return ownsSession(null)
       },
 
-      updateCredits(delta) {
-        set((state) => ({
-          user: state.user
-            ? { ...state.user, credits: state.user.credits + delta }
-            : null,
-        }))
-      },
-
       getErrorMessage,
     }),
     {

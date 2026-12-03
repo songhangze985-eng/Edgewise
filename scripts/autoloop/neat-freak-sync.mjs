@@ -104,7 +104,7 @@ export function runNeatFreakCheck() {
     'src/features/resume/Resume.jsx',
     'src/features/schedule/Schedule.jsx',
     'src/features/analytics/Analytics.jsx',
-    'src/api/stt.js',
+    'src/utils/browserSpeech.js',
   ]
 
   for (const fp of featurePaths) {

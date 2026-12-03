@@ -42,7 +42,6 @@ from app.services.research_service import (
     export_research_jsonl,
     get_experiment_context,
     get_posttest_status,
-    get_research_consent,
     get_research_invite,
     set_research_consent,
     submit_posttest_answer,

@@ -95,19 +95,6 @@ async def load_cohort(redis: Redis, filters: StatsFilters) -> tuple[list[dict[st
     return rows, meta
 
 
-def cohort_to_dataframe(rows: list[dict[str, Any]]):
-    import pandas as pd
-
-    if not rows:
-        return pd.DataFrame()
-    flat = []
-    for row in rows:
-        base = {k: row[k] for k in ("user_hash", "arm", "zc", "zp", "consent_at", "entry_channel", "institution_id")}
-        base.update({f"auto.{k}": v for k, v in (row.get("auto") or {}).items()})
-        flat.append(base)
-    return pd.DataFrame(flat)
-
-
 async def load_user_timeline(redis: Redis, user_id: str) -> list[dict[str, Any]]:
     user = await get_durable_json(redis, f"user:{user_id}") or {}
     consent = user.get("research_consent") or {}

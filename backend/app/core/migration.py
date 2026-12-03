@@ -120,6 +120,16 @@ async def _migrate_survey_transient(
     pairs = await redis.zrange(redis_key, 0, -1, withscores=True)
     if not pairs:
         return False
+    if kind == "shown":
+        items = {}
+        for item_id, score in pairs:
+            field = str(item_id)
+            if not field or field.startswith("$") or "." in field or "\x00" in field:
+                logger.warning("Skipping invalid survey shown item key %r for user %s", field, user_id)
+                continue
+            items[field] = float(score)
+        return await _import_missing_survey_fields(store, key, user_id, doc_type, items, nested_attr="items")
+
     payload = {
         "_cache_key": key, "_collection": "surveys", "user_id": user_id,
         "doc_type": doc_type, "items": {str(item_id): float(score) for item_id, score in pairs},
@@ -128,9 +138,8 @@ async def _migrate_survey_transient(
     if await collection.insert_if_absent(key, payload):
         return True
     # Once MongoDB versions these snapshots, legacy Redis is only a fallback.
-    version_field = "queue_version" if kind == "queue" else "offer_version"
     result = await collection.update_one(
-        {"_id": key, version_field: None}, {"$set": payload}, upsert=False,
+        {"_id": key, "queue_version": None}, {"$set": payload}, upsert=False,
     )
     return bool(result["matched_count"])
 

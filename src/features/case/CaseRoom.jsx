@@ -159,7 +159,7 @@ export default function CaseRoom() {
         },
       }, token)
       if (!completed) return
-      navigate(`/analytics/session/${sessionId}`)
+      navigate(`/analytics/report/${sessionId}`)
     } catch (err) {
       showToast(getErrorMessage(err, '结束练习失败'), 'error')
     } finally {

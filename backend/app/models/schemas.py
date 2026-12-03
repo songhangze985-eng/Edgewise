@@ -528,17 +528,6 @@ class QuestionRelatedItem(APIModel):
     title: str
 
 
-class QuestionCreate(APIModel):
-    id: str | None = Field(default=None, max_length=50)
-    title: str = Field(min_length=4, max_length=300)
-    category: str = Field(min_length=2, max_length=50)
-    difficulty: str = Field(min_length=1, max_length=50)
-    ideal: str | None = Field(default=None, max_length=5000)
-    star: QuestionStar | None = None
-    tags: list[str] = Field(default_factory=list)
-    related: list[QuestionRelatedItem] = Field(default_factory=list)
-
-
 class QuestionResponse(APIModel):
     id: str
     title: str

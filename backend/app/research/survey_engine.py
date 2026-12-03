@@ -50,23 +50,6 @@ _SURVEY_NOOP_EVENTS = REVISION_ACTION_EVENTS | REVISION_PROBE_EVENTS | {
     REVISION_FEEDBACK_SHOWN_EVENT, REFERRAL_BOUND_EVENT, REFERRAL_QUALIFIED_ACTIVATION_EVENT,
 }
 
-TRIGGER_EVENT_MAP = {
-    "research.consent.granted": "consent_granted",
-    "feedback.view": "feedback_view_first",
-    "report.view": "report_view_first",
-    "report.dwell": "report_dwell_or_reopen",
-    "report.reopen": "report_dwell_or_reopen",
-    "interview.complete": "second_session_complete",
-    "share.click": "share_click",
-    "inactive.3d": "inactive_3d",
-    POSTTEST_OPEN_EVENT: "posttest_day7",
-    "channel.creator_video": "channel_creator_video",
-    "channel.creator_video_day2": "channel_creator_video_day2",
-    "channel.agent": "channel_agent",
-    "institution": "institution",
-}
-
-
 @lru_cache(maxsize=1)
 def load_survey_items() -> list[dict[str, Any]]:
     with SURVEY_YAML.open(encoding="utf-8") as handle:
