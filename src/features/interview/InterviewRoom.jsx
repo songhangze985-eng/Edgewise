@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback, useMemo } from 'react'
+import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import useSessionStore from '../../stores/sessionStore'
 import {
@@ -182,6 +182,21 @@ export default function InterviewRoom({ sessionId }) {
   const navigate = useNavigate()
   const completePractice = useSessionStore((s) => s.completePractice)
   const token = useAuthStore((s) => s.accessToken)
+  const acceptingAnswers = useRef(false)
+  const advanceTimer = useRef(null)
+  const stopAnswerFlow = useCallback(() => {
+    acceptingAnswers.current = false
+    clearTimeout(advanceTimer.current)
+  }, [])
+  useLayoutEffect(() => {
+    acceptingAnswers.current = true
+    return stopAnswerFlow
+  }, [stopAnswerFlow])
+  const roomIsActive = useCallback(() => acceptingAnswers.current && ownsSession(token), [token])
+  const roomRequest = useMemo(() => ({
+    skipErrorToast: true,
+    headers: { Authorization: `Bearer ${token}` },
+  }), [token])
   const [sessionMeta, setSessionMeta] = useState(null)
   const [questions, setQuestions] = useState([])
   const [questionsLoading, setQuestionsLoading] = useState(true)
@@ -471,10 +486,12 @@ export default function InterviewRoom({ sessionId }) {
       pitch: 1,
       ...opts,
       onChunkStart: (index) => {
+        if (!roomIsActive()) return
         setCaptionSentenceIndex(index)
         opts.onChunkStart?.(index)
       },
       onstart: () => {
+        if (!roomIsActive()) return
         if (sttListeningRef.current) {
           sttResumeRef.current = true
           stopStt()
@@ -484,6 +501,7 @@ export default function InterviewRoom({ sessionId }) {
         opts.onstart?.()
       },
       onend: () => {
+        if (!roomIsActive()) return
         if (sttResumeRef.current) {
           startStt()
           sttResumeRef.current = false
@@ -491,7 +509,7 @@ export default function InterviewRoom({ sessionId }) {
         opts.onend?.()
       },
     }),
-    [interviewLang, startStt, stopStt, ttsRate, ttsVoiceURI],
+    [interviewLang, roomIsActive, startStt, stopStt, ttsRate, ttsVoiceURI],
   )
 
   const speakWithCaption = useCallback(
@@ -682,6 +700,8 @@ export default function InterviewRoom({ sessionId }) {
   }
 
   const finishInterview = useCallback((transcriptSnapshot) => {
+    if (!roomIsActive()) return
+    stopAnswerFlow()
     const closing = [
       { role: 'interviewer', text: '好的，感谢你的回答。今天的面试到此结束，我们会尽快给你反馈。祝你一切顺利！' },
       { role: 'system', text: '面试结束。正在生成复盘报告...' },
@@ -731,7 +751,7 @@ export default function InterviewRoom({ sessionId }) {
     persistScore(score, dimensions, transcriptSnapshot, extraMetadata).then(() => {
       if (ownsSession(token)) setShowResearchFollowup(true)
     })
-  }, [completePractice, elapsed, sessionId, token])
+  }, [completePractice, elapsed, roomIsActive, sessionId, stopAnswerFlow, token])
 
   const finishRoundOrInterview = useCallback(
     (baseMessages) => {
@@ -776,6 +796,7 @@ export default function InterviewRoom({ sessionId }) {
 
   const proceedAfterAnswer = useCallback(
     async (baseMessages) => {
+      if (!roomIsActive()) return
       const currentQMeta = multiRound ? sessionRoundsRef.current?.[roundIndex]?.questions?.[qIndex] : null
       const currentTax = classifySingleInterviewQuestion(activeQuestions[qIndex], currentQMeta)
       const roundHasExplicitLgdProbe = Boolean(
@@ -805,12 +826,13 @@ export default function InterviewRoom({ sessionId }) {
                 candidate_answer: lastUserMsg,
                 position: sessionMeta?.position || 'AI 产品经理 / Agent 应用工程师',
               },
-              { skipErrorToast: true },
+              roomRequest,
             )
           } catch {
             handoffBundle = null
           }
         }
+        if (!roomIsActive()) return
         if (!handoffBundle) {
           handoffBundle = generateLocalPostDeepDiveProbes({
             candidateAnswer: lastUserMsg,
@@ -864,6 +886,8 @@ export default function InterviewRoom({ sessionId }) {
       maybeShowReverseQa(baseMessages)
     },
     [
+      roomIsActive,
+      roomRequest,
       activeQuestions,
       demoMode,
       effectiveTtsEnabled,
@@ -880,28 +904,29 @@ export default function InterviewRoom({ sessionId }) {
     ],
   )
 
+  const scheduleAdvance = useCallback((messages, delay) => {
+    if (!roomIsActive()) return
+    clearTimeout(advanceTimer.current)
+    advanceTimer.current = setTimeout(() => proceedAfterAnswer(messages), delay)
+  }, [proceedAfterAnswer, roomIsActive])
+
+  const refreshRounds = useCallback(async () => {
+    if (!roomIsActive()) return
+    const refreshed = await getSession(sessionId, roomRequest)
+    if (roomIsActive() && refreshed.rounds) {
+      sessionRoundsRef.current = refreshed.rounds
+      setSessionRounds(refreshed.rounds)
+    }
+  }, [roomIsActive, roomRequest, sessionId])
+
   const beginFollowupChain = useCallback(
     async (baseMessages, qMeta, ri, qi) => {
-      if (
-        !qMeta
-        || !sessionId
-        || sessionId === 'new'
-        || demoMode
-        || !armPolicy.followupEnabled()
-        || followupIntensityOff(sessionMeta)
-      ) {
-        setTimeout(() => proceedAfterAnswer(baseMessages), 2000)
-        return
-      }
-      const openType = qMeta.type === 'general' || qMeta.type === 'resume_specific'
-      if (!openType) {
-        setTimeout(() => proceedAfterAnswer(baseMessages), 2000)
-        return
-      }
-
+      if (!roomIsActive()) return
+      const openType = qMeta?.type === 'general' || qMeta?.type === 'resume_specific'
       const maxLayers = followupDisplayMax(sessionMeta, armPolicy)
-      if (maxLayers <= 0) {
-        setTimeout(() => proceedAfterAnswer(baseMessages), 2000)
+      if (!openType || !sessionId || sessionId === 'new' || demoMode ||
+          !armPolicy.followupEnabled() || followupIntensityOff(sessionMeta) || maxLayers <= 0) {
+        scheduleAdvance(baseMessages, 2000)
         return
       }
 
@@ -910,17 +935,19 @@ export default function InterviewRoom({ sessionId }) {
         window.setTimeout(resolve, 1000 + Math.random() * 1000)
       })
 
+      if (!roomIsActive()) return
       try {
         const resp = await postQuestionFollowup(
           sessionId,
           qMeta.id,
           { round_index: ri, question_index: qi },
-          { skipErrorToast: true },
+          roomRequest,
         )
+        if (!roomIsActive()) return
         if (!resp?.followup?.text) {
           setIsThinking(false)
           advanceLockRef.current = false
-          setTimeout(() => proceedAfterAnswer(baseMessages), 800)
+          scheduleAdvance(baseMessages, 800)
           return
         }
         const layer = resp.followup.layer || 1
@@ -948,13 +975,14 @@ export default function InterviewRoom({ sessionId }) {
           text: resp.followup.text,
         })
       } catch {
+        if (!roomIsActive()) return
         trackResearchEvent('followup.skipped', {
           session_id: sessionId,
           question_id: qMeta.id,
           round_index: ri,
           reason: 'generate_failed',
         })
-        setTimeout(() => proceedAfterAnswer(baseMessages), 800)
+        scheduleAdvance(baseMessages, 800)
       } finally {
         setIsThinking(false)
         advanceLockRef.current = false
@@ -964,12 +992,13 @@ export default function InterviewRoom({ sessionId }) {
       armPolicy,
       demoMode,
       effectiveTtsEnabled,
-      proceedAfterAnswer,
+      roomIsActive,
+      roomRequest,
+      scheduleAdvance,
       sessionId,
       sessionMeta,
-      speak,
+      speakWithCaption,
       ttsSupported,
-      wrapTtsOpts,
     ],
   )
 
@@ -979,11 +1008,7 @@ export default function InterviewRoom({ sessionId }) {
     pendingAdvanceRef.current = null
     if (sessionId && sessionId !== 'new') {
       try {
-        const refreshed = await getSession(sessionId, { skipErrorToast: true })
-        if (refreshed.rounds) {
-          sessionRoundsRef.current = refreshed.rounds
-          setSessionRounds(refreshed.rounds)
-        }
+        await refreshRounds()
       } catch {
         /* best-effort */
       }
@@ -996,11 +1021,12 @@ export default function InterviewRoom({ sessionId }) {
           : null)
       await beginFollowupChain(messages, qMeta, ri, qi)
     }
-  }, [beginFollowupChain, sessionId])
+  }, [beginFollowupChain, refreshRounds, sessionId])
 
   const advanceInterview = useCallback(async (answerText, { timedOut = false } = {}) => {
     if (
-      advanceLockRef.current
+      !roomIsActive()
+      || advanceLockRef.current
       || isThinking
       || finished
       || questionsLoading
@@ -1037,6 +1063,7 @@ export default function InterviewRoom({ sessionId }) {
         await new Promise((resolve) => {
           window.setTimeout(resolve, 850)
         })
+        if (!roomIsActive()) return
         const probe2 = activeHandoff.nextProbe
         trackResearchEvent('interview.handoff_probe.shown', {
           session_id: sessionId,
@@ -1063,9 +1090,7 @@ export default function InterviewRoom({ sessionId }) {
       }
 
       setActiveHandoffProbe(null)
-      setTimeout(() => {
-        proceedAfterAnswer(userMessages)
-      }, 650)
+      scheduleAdvance(userMessages, 650)
       return
     }
 
@@ -1097,18 +1122,16 @@ export default function InterviewRoom({ sessionId }) {
             stt_failed: lastSttFailedRef.current,
             ...deliveryBody,
           },
-          { skipErrorToast: true },
+          roomRequest,
         )
         lastSttFailedRef.current = false
-        const refreshed = await getSession(sessionId, { skipErrorToast: true })
-        if (refreshed.rounds) {
-          sessionRoundsRef.current = refreshed.rounds
-          setSessionRounds(refreshed.rounds)
-        }
+        await refreshRounds()
+        if (!roomIsActive()) return
         if (resp?.followup?.text) {
           await new Promise((resolve) => {
             window.setTimeout(resolve, 1000 + Math.random() * 1000)
           })
+          if (!roomIsActive()) return
           const layer = resp.followup.layer || activeFollowup.layer + 1
           const line = formatFollowupMessage(layer, activeFollowup.maxLayers, resp.followup.text)
           trackResearchEvent('followup.shown', {
@@ -1135,6 +1158,7 @@ export default function InterviewRoom({ sessionId }) {
           proceedAfterAnswer(userMessages)
         }
       } catch {
+        if (!roomIsActive()) return
         trackResearchEvent('followup.skipped', {
           session_id: sessionId,
           question_id: activeFollowup.questionId,
@@ -1184,72 +1208,36 @@ export default function InterviewRoom({ sessionId }) {
       const openType = qMeta?.type === 'general' || qMeta?.type === 'resume_specific'
       if (qMeta) {
         try {
-          if (openType) {
-            const deliveryBody = buildDeliveryBody(trimmed)
-            const attempt = await postQuestionAttempt(
-              sessionId,
-              qMeta.id,
-              {
-                round_index: roundIndex,
-                question_index: qIndex,
-                answer_text: trimmed,
-                stt_failed: lastSttFailedRef.current,
-                ...deliveryBody,
-              },
-              { skipErrorToast: true },
-            )
-            if (deliveryBody.delivery) {
-              qMeta.delivery = deliveryBody.delivery
-              if (deliveryBody.speech) qMeta.speech = deliveryBody.speech
-            }
-            lastSttFailedRef.current = false
-            const refreshed = await getSession(sessionId, { skipErrorToast: true })
-            if (refreshed.rounds) {
-              sessionRoundsRef.current = refreshed.rounds
-              setSessionRounds(refreshed.rounds)
-            }
-            if (attempt.feedback) {
-              const assigned = Boolean(attempt.assigned)
-              const mode = armPolicy.revisionParticipationMode()
-              if (mode === 'demo') {
-                revisionUi = {
-                  kind: 'demo',
-                  questionId: qMeta.id,
-                }
-              } else {
-                revisionUi = {
+          const deliveryBody = buildDeliveryBody(trimmed)
+          const payload = {
+            round_index: roundIndex,
+            question_index: qIndex,
+            answer_text: trimmed,
+            stt_failed: lastSttFailedRef.current,
+            ...deliveryBody,
+          }
+          const response = openType
+            ? await postQuestionAttempt(sessionId, qMeta.id, payload, roomRequest)
+            : await scoreInterviewAnswer(sessionId, payload, roomRequest)
+          if (!roomIsActive()) return
+          if (deliveryBody.delivery) {
+            qMeta.delivery = deliveryBody.delivery
+            if (deliveryBody.speech) qMeta.speech = deliveryBody.speech
+          }
+          lastSttFailedRef.current = false
+          await refreshRounds()
+          if (openType && response.feedback) {
+            const mode = armPolicy.revisionParticipationMode()
+            revisionUi = mode === 'demo'
+              ? { kind: 'demo', questionId: qMeta.id }
+              : {
                   kind: 'revision',
                   questionId: qMeta.id,
-                  feedback: attempt.feedback,
+                  feedback: response.feedback,
                   initialAnswer: trimmed,
                   required: mode === 'active',
-                  assigned,
+                  assigned: Boolean(response.assigned),
                 }
-              }
-            }
-          } else {
-            const deliveryBody = buildDeliveryBody(trimmed)
-            await scoreInterviewAnswer(
-              sessionId,
-              {
-                round_index: roundIndex,
-                question_index: qIndex,
-                answer_text: trimmed,
-                stt_failed: lastSttFailedRef.current,
-                ...deliveryBody,
-              },
-              { skipErrorToast: true },
-            )
-            if (deliveryBody.delivery) {
-              qMeta.delivery = deliveryBody.delivery
-              if (deliveryBody.speech) qMeta.speech = deliveryBody.speech
-            }
-            lastSttFailedRef.current = false
-            const refreshed = await getSession(sessionId, { skipErrorToast: true })
-            if (refreshed.rounds) {
-              sessionRoundsRef.current = refreshed.rounds
-              setSessionRounds(refreshed.rounds)
-            }
           }
         } catch {
           lastSttFailedRef.current = false
@@ -1258,6 +1246,7 @@ export default function InterviewRoom({ sessionId }) {
       }
     }
 
+    if (!roomIsActive()) return
     if (revisionUi) {
       pendingAdvanceRef.current = {
         messages: baseMessages,
@@ -1282,15 +1271,16 @@ export default function InterviewRoom({ sessionId }) {
       return
     }
 
-    setTimeout(() => {
-      proceedAfterAnswer(baseMessages)
-    }, 2000)
+    scheduleAdvance(baseMessages, 2000)
   }, [
     armPolicy,
     beginFollowupChain,
     demoMode,
     effectiveTtsEnabled,
-    finishInterview,
+    roomIsActive,
+    roomRequest,
+    refreshRounds,
+    scheduleAdvance,
     finished,
     isThinking,
     proceedAfterAnswer,
@@ -1299,9 +1289,8 @@ export default function InterviewRoom({ sessionId }) {
     questionsLoading,
     sessionId,
     showRoundTransition,
-    speak,
+    speakWithCaption,
     ttsSupported,
-    wrapTtsOpts,
     buildDeliveryBody,
   ])
 
@@ -1318,23 +1307,22 @@ export default function InterviewRoom({ sessionId }) {
       const resp = await submitReverseQa(
         sessionId,
         { round_index: roundIndex, questions },
-        { skipErrorToast: true },
+        roomRequest,
       )
+      if (!roomIsActive()) return
       trackResearchEvent('reverse_qa.count', {
         session_id: sessionId,
         round_index: roundIndex,
         count: questions.length,
         skipped: resp?.skipped,
       })
-      const refreshed = await getSession(sessionId, { skipErrorToast: true })
-      if (refreshed.rounds) {
-        sessionRoundsRef.current = refreshed.rounds
-        setSessionRounds(refreshed.rounds)
-      }
+      await refreshRounds()
+      if (!roomIsActive()) return
       if (resp?.skipped && resp?.items?.length) {
         showToast('未反问：可参考示例问题，本次不扣分', 'info')
       }
     } catch (err) {
+      if (!roomIsActive()) return
       showToast(getErrorMessage(err, '保存反问失败'), 'error')
     }
     setShowReverseQa(false)
@@ -1354,8 +1342,9 @@ export default function InterviewRoom({ sessionId }) {
       const resp = await postNegotiationTurn(
         sessionId,
         { round_index: roundIndex, message: trimmed },
-        { skipErrorToast: true },
+        roomRequest,
       )
+      if (!roomIsActive()) return
       const hrText = resp?.hr_reply || '收到，请继续说明你的期望。'
       const withHr = [...baseMessages, { role: 'interviewer', text: hrText }]
       setMessages(withHr)
@@ -1377,6 +1366,7 @@ export default function InterviewRoom({ sessionId }) {
         maybeShowReverseQa(withHr)
       }
     } catch (err) {
+      if (!roomIsActive()) return
       showToast(getErrorMessage(err, '谈薪回合提交失败'), 'error')
     } finally {
       setNegotiationBusy(false)
@@ -1404,13 +1394,9 @@ export default function InterviewRoom({ sessionId }) {
             answer_text: '',
             declined_personal: true,
           },
-          { skipErrorToast: true },
+          roomRequest,
         )
-        const refreshed = await getSession(sessionId, { skipErrorToast: true })
-        if (refreshed.rounds) {
-          sessionRoundsRef.current = refreshed.rounds
-          setSessionRounds(refreshed.rounds)
-        }
+        await refreshRounds()
       }
       proceedAfterAnswer(baseMessages)
     } catch {

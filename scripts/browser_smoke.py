@@ -357,11 +357,27 @@ async def exercise(websocket_url):
         hr = config["hr_session"]
         await open_room_in_document(hr["id"])
         await start_question(hr["title"])
-        draft = await evaluate("document.querySelector('textarea').value")
-        assert draft == "", draft
-        await evaluate("history.back()")
-        await start_question(question["title"])
         assert await evaluate("document.querySelector('textarea').value") == ""
+        write_path = f"/api/v1/interview/sessions/{hr['id']}/score-answer"
+        proxy.delayed_session = write_path
+        proxy.session_read = threading.Event()
+        proxy.release_session = threading.Event()
+        answer = "我先核对项目范围，和同事确认需求，再按期完成交付。"
+        try:
+            await evaluate("document.querySelector('textarea').focus()")
+            await call("Input.insertText", {"text": answer})
+            await evaluate("document.querySelector('[aria-label=发送回答]').click()")
+            assert await asyncio.to_thread(proxy.session_read.wait, 5), write_path
+            await evaluate("history.back()")
+            await start_question(question["title"])
+        finally:
+            proxy.release_session.set()
+            proxy.delayed_session = None
+        assert await evaluate("document.querySelector('textarea').value") == ""
+        await asyncio.sleep(2.5)
+        left_room = await read_session(hr["id"])
+        assert left_room["rounds"][0]["questions"][0]["answer"] == answer
+        assert left_room["status"] != "completed", "A late answer acknowledgement completed the room after exit"
 
         structured_id = config["structured_id"]
         async def check_late_room_redirect(target_id, mode, expected_id):
@@ -391,6 +407,18 @@ async def exercise(websocket_url):
         await check_late_room_redirect(structured_id, "room", session_id)
         for mode in ("structured", "oneway"):
             await check_late_room_redirect(hr["id"], mode, session_id)
+
+        await open_room_in_document(hr["id"])
+        await start_question(hr["title"])
+        await evaluate("document.querySelector('textarea').focus()")
+        await call("Input.insertText", {"text": answer})
+        await evaluate("document.querySelector('[aria-label=发送回答]').click()")
+        for _ in range(80):
+            if (await read_session(hr["id"]))["status"] == "completed":
+                break
+            await asyncio.sleep(0.1)
+        else:
+            raise AssertionError("The same answer did not advance to completion in the active room")
 
         await open_room_in_document(structured_id, "structured")
         await click_button("进入考场")
