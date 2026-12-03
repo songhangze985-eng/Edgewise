@@ -238,6 +238,8 @@ async def seed_questions_if_needed(redis: Redis) -> None:
 
 async def seed_demo_user_if_needed(redis: Redis) -> dict | None:
     existing_id = await lookup_user_id_by_email(redis, DEMO_EMAIL)
+    if not settings.is_development:
+        return await get_json(redis, f"user:{existing_id}") if existing_id else None
     if existing_id:
         user = await get_json(redis, f"user:{existing_id}")
         if user and not user.get("research_consent"):
@@ -265,7 +267,7 @@ async def seed_demo_user_if_needed(redis: Redis) -> dict | None:
         "tier_label": "黄金专业版",
         "credits": 1280,
         "join_date": now[:10],
-        "is_admin": True,
+        "is_admin": False,
         "created_at": now,
         "updated_at": now,
         "password_hash": hash_password(DEMO_PASSWORD),
