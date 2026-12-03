@@ -19,14 +19,13 @@
 
 import catalog from '../../backend/app/data/single_interview_taxonomy.json' with { type: 'json' }
 
+import { LGD_HANDOFF_KEY, readLgdData, writeLgdData } from '../stores/lgdBrowserStorage.js'
 import rules from '../../backend/app/data/interview_classification.json' with { type: 'json' }
 
 const classificationRules = rules.map(rule => ({
   ...rule,
   titlePattern: new RegExp([rule.pattern, rule.browser_pattern].filter(Boolean).join('|'), rule.ignore_case ? 'i' : ''),
 }))
-
-export const LGD_REPORT_HANDOFF_STORAGE_KEY = 'edgewise.context_handoff.lgd_report.v1'
 
 function lobbyTypes(group) {
   return catalog[group].map(({ lobby, interviewer, ...definition }) => ({
@@ -163,27 +162,13 @@ export function synthesizeLgdReportFromSession({
   }
 }
 
-export function saveLgdReportHandoff(lgdReport) {
-  if (!lgdReport) return null
-  try {
-    localStorage.setItem(LGD_REPORT_HANDOFF_STORAGE_KEY, JSON.stringify(lgdReport))
-  } catch {
-    /* ignore */
-  }
-  return lgdReport
+export function saveLgdReportHandoff(lgdReport, token) {
+  if (lgdReport) writeLgdData(LGD_HANDOFF_KEY, lgdReport, token)
 }
 
 export function loadLgdReportHandoff() {
-  try {
-    const raw = localStorage.getItem(LGD_REPORT_HANDOFF_STORAGE_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw)
-      if (parsed && Array.isArray(parsed.behavior_slices)) return parsed
-    }
-  } catch {
-    /* ignore */
-  }
-  return synthesizeLgdReportFromSession()
+  const report = readLgdData(LGD_HANDOFF_KEY)
+  return Array.isArray(report?.behavior_slices) ? report : synthesizeLgdReportFromSession()
 }
 
 export function buildResumeHandoffJson(resumeState = {}, position = 'AI 产品经理 / Agent 应用工程师') {

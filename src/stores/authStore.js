@@ -1,8 +1,8 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import { AUTH_STORAGE_KEY, readPersistedToken } from './persistedAuth.js'
-import * as authApi from '../api/auth'
-import { getErrorMessage } from '../api/client'
+import * as authApi from '../api/auth.js'
+import { getErrorMessage } from '../api/client.js'
 
 function mapUser(user) {
   if (!user) return null

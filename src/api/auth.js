@@ -1,4 +1,4 @@
-import api from './client'
+import api from './client.js'
 
 export function register({ email, password, name }) {
   return api.post('/auth/register', { email, password, name }).then((r) => r.data)

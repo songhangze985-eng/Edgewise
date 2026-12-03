@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { listRooms, createRoom, listTopics, listLgdScripts, getLgdMemory, saveLgdMemory } from '../../api/lgd'
 import { getErrorMessage } from '../../api/client'
 import PageBar from '../../components/ui/PageBar'
+import useAuthStore, { ownsSession, requestForSession } from '../../stores/authStore'
 import useLgdStore from '../../stores/lgdStore'
 import { USER_ROLES, FAST_TRAINING_SCRIPTS, ROLE_LABELS, getScriptById } from './lgdScripts'
 import styles from './LGDLobby.module.css'
@@ -19,6 +20,7 @@ const DURATION_OPTIONS = [
 
 export default function LGDLobby() {
   const navigate = useNavigate()
+  const token = useAuthStore((s) => s.accessToken)
   const memorySnapshot = useLgdStore((s) => s.memorySnapshot)
   const updateMemorySnapshot = useLgdStore((s) => s.updateMemorySnapshot)
   const llmConfig = useLgdStore((s) => s.llmConfig)
@@ -56,21 +58,22 @@ export default function LGDLobby() {
     if (mem.advancement_quota) setAdvancementQuota(Number(mem.advancement_quota))
   }
 
-  const loadRooms = async () => {
+  const loadRooms = async (signal) => {
     setLoading(true)
     setError('')
     try {
       const [roomData, topicData, remoteMem] = await Promise.all([
         listRooms(),
         listTopics(),
-        getLgdMemory().catch(() => null),
+        requestForSession(token, config => getLgdMemory({ ...config, signal })).catch(() => null),
         listLgdScripts().catch(() => null),
       ])
+      if (signal.aborted || !ownsSession(token)) return
       setRooms(roomData)
       setTopics(topicData)
       const mergedMem = remoteMem?.last_topic || remoteMem?.topic_id ? remoteMem : memorySnapshot
       if (mergedMem) {
-        updateMemorySnapshot(mergedMem)
+        updateMemorySnapshot(mergedMem, token)
         if (mergedMem.memory_enabled !== false) {
           applyMemoryToForm(mergedMem, topicData)
         }
@@ -79,15 +82,17 @@ export default function LGDLobby() {
         setSelectedTopicId(topicData[0].id)
       }
     } catch (err) {
-      setError(getErrorMessage(err, '加载房间失败'))
+      if (!signal.aborted && ownsSession(token)) setError(getErrorMessage(err, '加载房间失败'))
     } finally {
-      setLoading(false)
+      if (!signal.aborted && ownsSession(token)) setLoading(false)
     }
   }
 
   useEffect(() => {
-    loadRooms()
-  }, [])
+    const controller = new AbortController()
+    loadRooms(controller.signal)
+    return () => controller.abort()
+  }, [token])
 
   const handleEnterRoom = (roomId) => {
     navigate(`/lgd/room/${roomId}`)
@@ -142,8 +147,8 @@ export default function LGDLobby() {
         notes: memorySnapshot?.notes || '',
       }
       if (memoryEnabled) {
-        updateMemorySnapshot(memRecord)
-        saveLgdMemory(memRecord).catch(() => {})
+        updateMemorySnapshot(memRecord, token)
+        requestForSession(token, config => saveLgdMemory(memRecord, config)).catch(() => {})
       }
 
       const room = await createRoom({
@@ -222,7 +227,7 @@ export default function LGDLobby() {
                 onClick={() => {
                   const next = !memoryEnabled
                   setMemoryEnabled(next)
-                  updateMemorySnapshot({ memory_enabled: next })
+                  updateMemorySnapshot({ memory_enabled: next }, token)
                 }}
               >
                 <span className={styles['memory-switch-dot']} />
@@ -239,7 +244,7 @@ export default function LGDLobby() {
               value={scriptId}
               onChange={(e) => {
                 setScriptId(e.target.value)
-                if (memoryEnabled) updateMemorySnapshot({ script_id: e.target.value })
+                if (memoryEnabled) updateMemorySnapshot({ script_id: e.target.value }, token)
               }}
               aria-label="快训练脚本"
             >
@@ -261,12 +266,12 @@ export default function LGDLobby() {
                   const picked = v.slice(5)
                   setRoleMode('pick')
                   setUserRole(picked)
-                  if (memoryEnabled) updateMemorySnapshot({ role_mode: 'pick', user_role: picked })
+                  if (memoryEnabled) updateMemorySnapshot({ role_mode: 'pick', user_role: picked }, token)
                 } else {
                   setRoleMode(v)
                   const nextRole = v === 'undetermined' ? 'undetermined' : 'member'
                   setUserRole(nextRole)
-                  if (memoryEnabled) updateMemorySnapshot({ role_mode: v, user_role: nextRole })
+                  if (memoryEnabled) updateMemorySnapshot({ role_mode: v, user_role: nextRole }, token)
                 }
               }}
               aria-label="席位随机与身份模式"
@@ -287,7 +292,7 @@ export default function LGDLobby() {
               value={apiMode}
               onChange={(e) => {
                 setApiMode(e.target.value)
-                if (memoryEnabled) updateMemorySnapshot({ api_mode: e.target.value })
+                if (memoryEnabled) updateMemorySnapshot({ api_mode: e.target.value }, token)
               }}
               aria-label="多Agent模式"
             >

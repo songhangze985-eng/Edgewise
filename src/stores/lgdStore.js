@@ -8,27 +8,10 @@ import {
   mapIdentityToScorerRole,
 } from '../features/lgd/lgdScripts.js'
 import { createInitialVisualBoard } from '../features/lgd/visualBoardModels.js'
+import useAuthStore, { ownsSession } from './authStore.js'
+import { LGD_MEMORY_KEY, readLgdData, writeLgdData } from './lgdBrowserStorage.js'
 
-const LGD_MEMORY_STORAGE_KEY = 'edgewise.lgd.memory.v1'
 const LGD_API_CONFIG_KEY = 'edgewise.lgd.api_config.v1'
-
-function loadLocalMemory() {
-  try {
-    const raw = localStorage.getItem(LGD_MEMORY_STORAGE_KEY)
-    if (!raw) return null
-    return JSON.parse(raw)
-  } catch {
-    return null
-  }
-}
-
-function saveLocalMemory(data) {
-  try {
-    localStorage.setItem(LGD_MEMORY_STORAGE_KEY, JSON.stringify(data))
-  } catch {
-    /* ignore */
-  }
-}
 
 function loadLocalApiConfig() {
   try {
@@ -106,7 +89,7 @@ const INITIAL_STATE = {
 
 const useLgdStore = create((set, get) => ({
   ...INITIAL_STATE,
-  memorySnapshot: loadLocalMemory(),
+  memorySnapshot: readLgdData(LGD_MEMORY_KEY, useAuthStore.getState().user?.id ?? null),
   llmConfig: loadLocalApiConfig(),
 
   initRoom(topic, material, options = {}) {
@@ -323,13 +306,14 @@ const useLgdStore = create((set, get) => ({
     set({ lastSandboxMeta: meta })
   },
 
-  updateMemorySnapshot(patch) {
+  updateMemorySnapshot(patch, token) {
+    if (!token || !ownsSession(token)) return null
     const next = {
       ...(get().memorySnapshot || {}),
       ...patch,
       updatedAt: new Date().toISOString(),
     }
-    saveLocalMemory(next)
+    writeLgdData(LGD_MEMORY_KEY, next, token)
     set({ memorySnapshot: next })
     return next
   },
@@ -509,5 +493,15 @@ const useLgdStore = create((set, get) => ({
     }))
   },
 }))
+
+const unsubscribe = useAuthStore.subscribe((current, previous) => {
+  if (current.user?.id === previous.user?.id && current.accessToken === previous.accessToken) return
+  const userId = current.accessToken ? current.user?.id : null
+  useLgdStore.setState({
+    ...INITIAL_STATE,
+    memorySnapshot: readLgdData(LGD_MEMORY_KEY, userId ?? null),
+  })
+})
+if (import.meta.hot) import.meta.hot.dispose(unsubscribe)
 
 export default useLgdStore

@@ -22,7 +22,7 @@ import { showToast } from '../../stores/toastStore'
 import ResearchFollowupCard from '../../components/ResearchFollowupCard/ResearchFollowupCard'
 import useTTS from '../../hooks/useTTS'
 import useSettingsStore from '../../stores/settingsStore'
-import useAuthStore, { ownsSession } from '../../stores/authStore'
+import useAuthStore, { ownsSession, requestForSession } from '../../stores/authStore'
 import { getArmForcedTtsEnabled } from '../../config/tts'
 import { buildAgentTtsProfiles, computePsycholinguisticSpeechTempo } from '../../utils/lgdAgentTts'
 import { trackResearchEvent } from '../../research/track'
@@ -667,8 +667,8 @@ function RoomSession({ roomId }) {
       userRole: role,
       userSeat: lgdState.userSeat || 4,
     })
-    saveLgdReportHandoff(lgdReportJson)
-    saveLgdHandoffReport(lgdReportJson).catch(() => {})
+    saveLgdReportHandoff(lgdReportJson, token)
+    requestForSession(token, config => saveLgdHandoffReport(lgdReportJson, config)).catch(() => {})
 
     if (lgdState.memoryEnabled) {
       const weakDims = []
@@ -686,8 +686,8 @@ function RoomSession({ roomId }) {
         last_score: generatedScore.overall,
         notes: lgdState.notes || '',
       }
-      lgdState.updateMemorySnapshot(memUpdate)
-      saveLgdMemory(memUpdate).catch(() => {})
+      lgdState.updateMemorySnapshot(memUpdate, token)
+      requestForSession(token, config => saveLgdMemory(memUpdate, config)).catch(() => {})
     }
 
     const dimensions = {

@@ -31,12 +31,12 @@ export function listLgdScripts() {
   return api.get('/lgd/scripts').then((r) => r.data)
 }
 
-export function getLgdMemory() {
-  return api.get('/lgd/memory').then((r) => r.data)
+export function getLgdMemory(config) {
+  return api.get('/lgd/memory', config).then((r) => r.data)
 }
 
-export function saveLgdMemory(payload) {
-  return api.post('/lgd/memory', payload).then((r) => r.data)
+export function saveLgdMemory(payload, config) {
+  return api.post('/lgd/memory', payload, config).then((r) => r.data)
 }
 
 export function requestLgdAgentTurn(payload) {
@@ -60,7 +60,7 @@ export function getLgdHandoffReport() {
   return api.get('/lgd/handoff', { skipErrorToast: true }).then((r) => r.data)
 }
 
-export function saveLgdHandoffReport(payload) {
-  return api.post('/lgd/handoff', payload, { skipErrorToast: true }).then((r) => r.data)
+export function saveLgdHandoffReport(payload, config = { skipErrorToast: true }) {
+  return api.post('/lgd/handoff', payload, config).then((r) => r.data)
 }
 

@@ -296,3 +296,38 @@ test('survey submission preserves typed values and retries, while skipping dismi
   assert.equal(survey.getState().isOpen, false)
   assert.deepEqual(writes[1].answers, items.map(item => ({ item_id: item.id, value: null, skipped: true })))
 })
+
+test('LGD memory and report handoff follow the account across sign-in changes', async t => {
+  const { server, store, signIn } = await setup(t)
+  localStorage.setItem('edgewise.lgd.memory.v1', JSON.stringify({ last_topic: 'unowned legacy topic' }))
+  localStorage.setItem('edgewise.context_handoff.lgd_report.v1', JSON.stringify({
+    topic: 'unowned legacy report', behavior_slices: [],
+  }))
+  const { default: lgd } = await server.ssrLoadModule('/src/stores/lgdStore.js')
+  const { saveLgdReportHandoff, loadLgdReportHandoff } = await server.ssrLoadModule('/src/utils/singleInterviewTaxonomy.js')
+  assert.equal(lgd.getState().memorySnapshot, null)
+  const aliceReport = { topic: 'Alice report', behavior_slices: [] }
+
+  signIn('alice')
+  assert.notEqual(loadLgdReportHandoff().topic, 'unowned legacy report')
+  lgd.getState().updateMemorySnapshot({ last_topic: 'Alice topic', notes: 'Alice notes' }, 'alice')
+  saveLgdReportHandoff(aliceReport, 'alice')
+  assert.deepEqual(loadLgdReportHandoff(), aliceReport)
+
+  signIn('bob')
+  assert.equal(lgd.getState().memorySnapshot, null)
+  assert.notEqual(loadLgdReportHandoff().topic, aliceReport.topic)
+  lgd.getState().updateMemorySnapshot({ last_topic: 'Bob topic' }, 'bob')
+  lgd.getState().updateMemorySnapshot({ last_topic: 'Late Alice topic' }, 'alice')
+  saveLgdReportHandoff(aliceReport, 'alice')
+  assert.equal(lgd.getState().memorySnapshot.last_topic, 'Bob topic')
+  assert.notEqual(loadLgdReportHandoff().topic, aliceReport.topic)
+
+  store.getState().clearSession()
+  assert.equal(lgd.getState().memorySnapshot, null)
+  signIn('alice')
+  assert.equal(lgd.getState().memorySnapshot.notes, 'Alice notes')
+  assert.deepEqual(loadLgdReportHandoff(), aliceReport)
+  assert.equal(JSON.parse(localStorage.getItem('edgewise.lgd.memory.v1')).last_topic, 'unowned legacy topic')
+  assert.equal(JSON.parse(localStorage.getItem('edgewise.context_handoff.lgd_report.v1')).topic, 'unowned legacy report')
+})
