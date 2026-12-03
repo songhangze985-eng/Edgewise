@@ -6,7 +6,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from redis.asyncio import Redis
 
-from app.api.deps import get_current_admin, get_current_user, get_redis
+from app.api.deps import get_current_user, get_redis
 from app.core.index_store import get_all_question_ids, index_add_question_id
 from app.core.mongo_client import mongo_store
 from app.core.redis_client import (
@@ -17,7 +17,6 @@ from app.core.redis_client import (
     set_json,
 )
 from app.models.schemas import (
-    QuestionCreate,
     QuestionRelatedItem,
     QuestionResponse,
     QuestionStar,

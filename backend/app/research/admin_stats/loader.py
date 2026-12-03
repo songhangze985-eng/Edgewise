@@ -7,40 +7,14 @@ from typing import Any
 from redis.asyncio import Redis
 
 from app.core.index_store import get_all_user_ids
-from app.core.mongo_client import mongo_store
 from app.core.redis_client import get_json
 from app.research.admin_stats.filters import StatsFilters, row_matches_filters
 from app.research.admin_stats.privacy import user_hash
 from app.research.events import current_cycle_posttest_dates, event_times_in_consent_cycle, read_event_stream, user_has_research_consent
 from app.research.derive import get_report_auto_fields
-from app.research.keys import (
-    RULE_VERSION,
-    SURVEY_ITEMS_VERSION,
-    auto_hash_key,
-    auto_meta_key,
-    survey_hash_key,
-    survey_queue_key,
-    survey_shown_key,
-)
+from app.research.keys import RULE_VERSION, SURVEY_ITEMS_VERSION
 from app.research.survey_engine import _get_state, get_current_survey_answers, load_survey_items
 
-
-def _condition_matches(condition: str | None, auto: dict[str, Any], state: dict[str, Any]) -> bool:
-    if not condition:
-        return True
-    entry = auto.get("B1") or auto.get("entry_channel")
-    institution = auto.get("institution_id") or auto.get("I5-auto")
-    if condition.startswith("entry_channel_in:"):
-        allowed = condition.split(":", 1)[1].split(",")
-        return str(entry) in allowed
-    if condition.startswith("entry_channel_eq:"):
-        expected = condition.split(":", 1)[1]
-        return str(entry) == expected
-    if condition == "institution_id_present":
-        return bool(institution)
-    if condition == "entry_channel_eq:agent OR agent_used":
-        return str(entry) == "agent" or state.get("agent_used") is True
-    return True
 
 TRIGGER_ROWS = [
     ("consent_granted", "① 同意后前测"),
@@ -53,17 +27,6 @@ TRIGGER_ROWS = [
     ("institution", "⑧ 机构"),
     ("posttest_day7", "⑨ 7日后测"),
 ]
-
-
-def _parse_json_val(raw: Any) -> Any:
-    if raw is None:
-        return None
-    if isinstance(raw, (dict, list, int, float, bool)):
-        return raw
-    try:
-        return json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
-        return raw
 
 
 async def load_cohort(redis: Redis, filters: StatsFilters) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -131,19 +94,6 @@ async def load_cohort(redis: Redis, filters: StatsFilters) -> tuple[list[dict[st
         "item_defs": item_defs,
     }
     return rows, meta
-
-
-def cohort_to_dataframe(rows: list[dict[str, Any]]):
-    import pandas as pd
-
-    if not rows:
-        return pd.DataFrame()
-    flat = []
-    for row in rows:
-        base = {k: row[k] for k in ("user_hash", "arm", "zc", "zp", "consent_at", "entry_channel", "institution_id")}
-        base.update({f"auto.{k}": v for k, v in (row.get("auto") or {}).items()})
-        flat.append(base)
-    return pd.DataFrame(flat)
 
 
 async def load_user_timeline(redis: Redis, user_id: str) -> list[dict[str, Any]]:
@@ -215,49 +165,6 @@ def summarize_event_identifiers(timeline: list[dict[str, Any]]) -> dict[str, int
         "repeated_id_groups": len(repeated),
         "conflicting_id_groups": sum(len(set(items)) > 1 for items in repeated),
         "event_limit": 500,
-    }
-
-
-async def trigger_stats_for_user(
-    redis: Redis,
-    user_id: str,
-    trigger: str,
-    item_ids: list[str],
-    item_defs: dict[str, Any],
-    auto: dict[str, Any],
-    state: dict[str, Any],
-) -> dict[str, int]:
-    eligible = 1
-    for item_id in item_ids:
-        definition = item_defs.get(item_id)
-        if definition and not _condition_matches(definition.get("condition"), auto, state):
-            eligible = 0
-            break
-    queued = await redis.zscore(survey_queue_key(user_id), item_ids[0]) if item_ids else None
-    triggered = 1 if queued is not None else 0
-    shown = int(await redis.zcard(survey_shown_key(user_id))) > 0
-    answered = skipped = declined = 0
-    for item_id in item_ids:
-        rec = await redis.hget(survey_hash_key(user_id), item_id)
-        if not rec:
-            continue
-        parsed = _parse_json_val(rec)
-        if not isinstance(parsed, dict):
-            continue
-        status = parsed.get("status")
-        if status == "answered":
-            answered += 1
-        elif status == "declined":
-            declined += 1
-        elif status in ("skipped", "no_response"):
-            skipped += 1
-    return {
-        "eligible": eligible,
-        "triggered": triggered if eligible else 0,
-        "shown": 1 if shown and eligible else 0,
-        "answered": answered,
-        "skipped": skipped,
-        "declined": declined,
     }
 
 
